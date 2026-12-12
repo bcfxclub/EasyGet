@@ -1,7 +1,4 @@
-using System;
 using System.Timers;
-using CommunityToolkit.Mvvm.ComponentModel;
-using CommunityToolkit.Mvvm.Input;
 
 namespace EasyGet.ViewModels;
 

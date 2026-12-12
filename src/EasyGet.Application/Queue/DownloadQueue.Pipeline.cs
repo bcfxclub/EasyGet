@@ -1,5 +1,3 @@
-using EasyGet.Models;
-
 namespace EasyGet.Services;
 
 public partial class DownloadQueue
@@ -7,7 +5,8 @@ public partial class DownloadQueue
     private bool StartEnqueuedAttempt(
         DownloadTask task,
         DownloadAttempt attempt,
-        VideoInfo? resolvedInfo = null)
+        VideoInfo? resolvedInfo = null,
+        bool reuseMetadata = false)
     {
         if (Volatile.Read(ref _disposed) != 0)
         {
@@ -31,15 +30,11 @@ public partial class DownloadQueue
                 // Fail fast before a route starts network work when the target is a file,
                 // inaccessible, or otherwise cannot be used as a download directory.
                 Directory.CreateDirectory(task.OutputDirectory);
-                metadataResolved = PrepareAttemptForPipeline(task, resolvedInfo);
+                metadataResolved = reuseMetadata || PrepareAttemptForPipeline(task, resolvedInfo);
             }
             catch (Exception ex)
             {
-                FinishAttempt(attempt, currentTask =>
-                {
-                    currentTask.Status = DownloadStatus.Failed;
-                    currentTask.ErrorMessage = "准备下载任务失败，请检查输出目录后重试";
-                });
+                FailAttempt(attempt, "准备下载任务失败，请检查输出目录后重试");
                 System.Diagnostics.Debug.WriteLine(
                     $"[DownloadQueue] Download preparation failed: {ex.Message}");
                 return true;
@@ -51,18 +46,14 @@ public partial class DownloadQueue
                 return true;
             }
 
-            LogReceived?.Invoke($"[{DateTime.Now:HH:mm:ss}] 正在解析: {task.Url}");
+            Log($"正在解析: {task.Url}");
 
             _ = _metadataQueue.SubmitAsync(attempt);
             return true;
         }
         catch
         {
-            FinishAttempt(attempt, currentTask =>
-            {
-                currentTask.Status = DownloadStatus.Failed;
-                currentTask.ErrorMessage = "启动下载任务失败，请重试";
-            });
+            FailAttempt(attempt, "启动下载任务失败，请重试");
             throw;
         }
     }
@@ -93,177 +84,111 @@ public partial class DownloadQueue
         return true;
     }
 
-    private void FailMetadataAttempt(DownloadAttempt attempt, string message)
-    {
-        if (attempt.Token.IsCancellationRequested)
-        {
-            FinishAttempt(attempt, currentTask => ApplyCancellationStatus(attempt, currentTask));
-            return;
-        }
+    private void FailMetadataAttempt(DownloadAttempt attempt, string message) => FailAttempt(attempt, message);
 
-        FinishAttempt(attempt, currentTask =>
+    private bool FailAttempt(DownloadAttempt attempt, string message, bool cancelled = false)
+        => FinishAttempt(attempt, task =>
         {
-            currentTask.Status = DownloadStatus.Failed;
-            currentTask.ErrorMessage = message;
+            if (cancelled || attempt.IsCancellationRequested || attempt.Token.IsCancellationRequested)
+                ApplyCancellationStatus(attempt, task);
+            else
+            {
+                task.Status = DownloadStatus.Failed;
+                task.ErrorMessage = message;
+            }
         });
-    }
 
     private async Task ResolveMetadataAsync(DownloadAttempt attempt)
     {
-        var task = attempt.Task;
         try
         {
-            var info = await _executionService.GetVideoInfoAsync(
-                task.Url,
-                attempt.Token);
-            if (info != null
-                && !TryUpdateCurrentAttempt(
-                    attempt,
-                    currentTask => ApplyVideoInfoMetadata(currentTask, info)))
+            var info = await _executionService.GetVideoInfoAsync(attempt.Task.Url, attempt.Token);
+            if (info != null && !TryUpdateCurrentAttempt(attempt, task => ApplyVideoInfoMetadata(task, info)))
             {
                 FinishAttempt(attempt);
                 return;
             }
         }
-        catch (OperationCanceledException)
-        {
-            FinishAttempt(attempt, currentTask => ApplyCancellationStatus(attempt, currentTask));
-            return;
-        }
         catch (Exception ex)
         {
-            if (attempt.Token.IsCancellationRequested)
+            var failure = ex as MediaMetadataException;
+            var message = failure == null ? "解析失败，请检查链接、网络或登录状态后重试" : $"解析失败: {ex.Message}";
+            if (FailAttempt(attempt, message, ex is OperationCanceledException)
+                && attempt.Task.Status == DownloadStatus.Failed)
             {
-                FinishAttempt(
-                    attempt,
-                    currentTask => ApplyCancellationStatus(attempt, currentTask));
+                Log(message);
+                if (failure != null)
+                    foreach (var line in failure.DiagnosticLines)
+                        Log(line);
             }
-            else
-            {
-                var message = ex is MediaMetadataException
-                    ? $"解析失败: {ex.Message}"
-                    : "解析失败，请检查链接、网络或登录状态后重试";
-                var isCurrent = FinishAttempt(attempt, currentTask =>
-                {
-                    currentTask.Status = DownloadStatus.Failed;
-                    currentTask.ErrorMessage = message;
-                });
-                if (isCurrent)
-                {
-                    LogReceived?.Invoke($"[{DateTime.Now:HH:mm:ss}] {message}");
-                    if (ex is MediaMetadataException metadataFailure)
-                    {
-                        foreach (var line in metadataFailure.DiagnosticLines)
-                            LogReceived?.Invoke($"[{DateTime.Now:HH:mm:ss}] {line}");
-                    }
-                }
-            }
-            return;
-        }
-        if (!TryUpdateCurrentAttempt(attempt, currentTask => currentTask.Status = DownloadStatus.Waiting))
-        {
-            FinishAttempt(attempt);
             return;
         }
 
-        _ = ProcessDownloadAsync(attempt);
+        if (TryUpdateCurrentAttempt(attempt, task => task.Status = DownloadStatus.Waiting))
+            _ = ProcessDownloadAsync(attempt);
+        else
+            FinishAttempt(attempt);
     }
 
     private async Task ProcessDownloadAsync(DownloadAttempt attempt)
     {
         var task = attempt.Task;
-        // 等待并发位
+        var acquired = false;
+        string? failure = null;
+        var cancelled = false;
         try
         {
             await _downloadGate.WaitAsync(attempt.Token);
-        }
-        catch (OperationCanceledException)
-        {
-            var isCurrent = FinishAttempt(
-                attempt,
-                currentTask => ApplyCancellationStatus(attempt, currentTask));
-            if (isCurrent && task.Status == DownloadStatus.Cancelled)
-            {
-                LogReceived?.Invoke($"[{DateTime.Now:HH:mm:ss}] 已取消: {task.Title}");
-            }
-            return;
-        }
-        catch (Exception)
-        {
-            if (attempt.Token.IsCancellationRequested)
-            {
-                FinishAttempt(
-                    attempt,
-                    currentTask => ApplyCancellationStatus(attempt, currentTask));
-            }
-            else
-            {
-                FinishAttempt(attempt, currentTask =>
-                {
-                    currentTask.Status = DownloadStatus.Failed;
-                    currentTask.ErrorMessage = "等待下载队列失败，请重试";
-                });
-            }
-            return;
-        }
-
-        var cancelled = false;
-        var failed = false;
-        try
-        {
-            var progress = new Progress<DownloadProgress>(p =>
-            {
-                TryUpdateCurrentAttempt(
-                    attempt,
-                    currentTask => ApplyProgress(currentTask, p));
-            });
-
-            await _executionService.DownloadAsync(
-                task,
-                progress,
-                line => LogReceived?.Invoke($"[{DateTime.Now:HH:mm:ss}] {line}"),
-                attempt.Token);
+            acquired = true;
+            var progress = new AttemptProgress(this, attempt);
+            await _executionService.DownloadAsync(task, progress, Log, attempt.Token);
             if (IsCurrentAttempt(attempt))
                 await _historyRecorder.SaveIfCompletedAsync(task);
         }
-        catch (OperationCanceledException)
+        catch (Exception ex)
         {
-            cancelled = true;
-        }
-        catch (Exception)
-        {
-            if (attempt.Token.IsCancellationRequested)
-                cancelled = true;
-            else
-                failed = true;
+            cancelled = ex is OperationCanceledException || attempt.Token.IsCancellationRequested;
+            failure = acquired ? "下载失败，请检查网络、登录状态或输出目录后重试" : "等待下载队列失败，请重试";
         }
         finally
         {
-            _downloadGate.Release();
-            var isCurrent = FinishAttempt(attempt, currentTask =>
-            {
-                if (cancelled || attempt.IsCancellationRequested)
+            if (acquired)
+                _downloadGate.Release();
+            if (failure == null)
+                FinishAttempt(attempt, current =>
                 {
-                    ApplyCancellationStatus(attempt, currentTask);
-                }
-                else if (failed)
-                {
-                    currentTask.Status = DownloadStatus.Failed;
-                    currentTask.ErrorMessage = "下载失败，请检查网络、登录状态或输出目录后重试";
-                }
-            });
-
-            if (isCurrent && cancelled)
-            {
-                var action = task.Status == DownloadStatus.Cancelled ? "已取消" : "已暂停";
-                LogReceived?.Invoke($"[{DateTime.Now:HH:mm:ss}] {action}: {task.Title}");
-            }
-            else if (isCurrent && failed)
-            {
-                LogReceived?.Invoke($"[{DateTime.Now:HH:mm:ss}] 下载失败，请检查网络、登录状态或输出目录后重试");
-            }
+                    if (attempt.IsCancellationRequested)
+                        ApplyCancellationStatus(attempt, current);
+                });
+            else if (FailAttempt(attempt, failure, cancelled))
+                Log(task.Status == DownloadStatus.Failed ? failure : $"{task.StatusText}: {task.Title}");
         }
     }
+
+    // One dispatcher post per pending update. Guards reject stale callbacks from replaced attempts.
+    private sealed class AttemptProgress(DownloadQueue owner, DownloadAttempt attempt) : IProgress<DownloadProgress>
+    {
+        private DownloadProgress? _latest;
+
+        public void Report(DownloadProgress value)
+        {
+            if (Interlocked.Exchange(ref _latest, value) == null)
+                owner._dispatcher.Post(Flush);
+        }
+
+        private void Flush()
+        {
+            if (Interlocked.Exchange(ref _latest, null) is { } value)
+                owner.TryUpdateCurrentAttempt(attempt, task =>
+                {
+                    // A final report may arrive after the engine has completed, while history is saving.
+                    if (task.Status == DownloadStatus.Downloading)
+                        ApplyProgress(task, value);
+                });
+        }
+    }
+
+    private void Log(string message) => LogReceived?.Invoke($"[{DateTime.Now:HH:mm:ss}] {message}");
 
     private static void ApplyProgress(DownloadTask task, DownloadProgress progress)
     {
@@ -300,7 +225,7 @@ public partial class DownloadQueue
             if (!string.IsNullOrWhiteSpace(info.Extension))
                 task.Format = info.Extension;
         }
-        LogReceived?.Invoke($"[{DateTime.Now:HH:mm:ss}] 标题: {task.Title}");
-        LogReceived?.Invoke($"[{DateTime.Now:HH:mm:ss}] 平台: {info.Platform} | 时长: {task.DurationText}");
+        Log($"标题: {task.Title}");
+        Log($"平台: {info.Platform} | 时长: {task.DurationText}");
     }
 }

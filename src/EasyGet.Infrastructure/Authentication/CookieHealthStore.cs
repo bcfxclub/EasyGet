@@ -1,4 +1,3 @@
-using System.IO;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -67,77 +66,47 @@ public sealed class CookieHealthStore : ICookieHealthStore
     public IReadOnlyList<CookieHealthRecord> Snapshot()
         => Volatile.Read(ref _records).ToArray();
 
-    public async Task RecordSuccessAsync(
-        string platformId,
-        CookieSourceKind source,
-        BrowserProfile? profile,
-        CancellationToken cancellationToken)
+    public Task RecordSuccessAsync(string platformId, CookieSourceKind source,
+        BrowserProfile? profile, CancellationToken cancellationToken)
+        => RecordAsync(platformId, source, profile, null, cancellationToken);
+
+    public Task RecordFailureAsync(string platformId, CookieSourceKind source,
+        BrowserProfile? profile, CookieFailureCategory category, CancellationToken cancellationToken)
+        => RecordAsync(platformId, source, profile, category, cancellationToken);
+
+    private Task RecordAsync(string platformId, CookieSourceKind source, BrowserProfile? profile,
+        CookieFailureCategory? failure, CancellationToken token)
     {
-        CookieStorageKey.ValidatePlatformId(platformId);
-        var sourceId = GetSourceId(source, profile);
-        await _gate.WaitAsync(cancellationToken);
-        try
+        var id = GetSourceId(source, profile);
+        return UpdateAsync(platformId, current =>
         {
+            var index = Array.FindIndex(current, r => r.PlatformId == platformId && r.Source == source && r.SourceId == id);
+            var previous = index >= 0 ? current[index] : null;
+            var next = new CookieHealthRecord[current.Length + (index < 0 ? 1 : 0)];
+            current.CopyTo(next, 0);
             var now = DateTime.UtcNow;
-            var records = _records.ToList();
-            var index = FindRecordIndex(records, platformId, source, sourceId);
-            var previous = index >= 0 ? records[index] : null;
-            var updated = new CookieHealthRecord(
-                platformId,
-                source,
-                sourceId,
-                now,
-                previous?.LastFailureUtc,
-                0,
-                CookieFailureCategory.None);
-
-            if (index >= 0)
-                records[index] = updated;
-            else
-                records.Add(updated);
-
-            await PersistAsync(records, cancellationToken);
-            Volatile.Write(ref _records, records.ToArray());
-        }
-        finally
-        {
-            _gate.Release();
-        }
+            var failures = Math.Clamp(previous?.ConsecutiveFailures ?? 0, 0, int.MaxValue - 1);
+            next[index < 0 ? current.Length : index] = failure is { } category
+                ? new(platformId, source, id, previous?.LastSuccessUtc, now, failures + 1, category)
+                : new(platformId, source, id, now, previous?.LastFailureUtc, 0, CookieFailureCategory.None);
+            return next;
+        }, token);
     }
 
-    public async Task RecordFailureAsync(
-        string platformId,
-        CookieSourceKind source,
-        BrowserProfile? profile,
-        CookieFailureCategory category,
-        CancellationToken cancellationToken)
+    public Task ClearPlatformAsync(string platformId, CancellationToken cancellationToken)
+        => UpdateAsync(platformId, rows => [.. rows.Where(r => r.PlatformId != platformId)], cancellationToken);
+
+    private async Task UpdateAsync(string platformId, Func<CookieHealthRecord[], CookieHealthRecord[]> update,
+        CancellationToken token)
     {
         CookieStorageKey.ValidatePlatformId(platformId);
-        var sourceId = GetSourceId(source, profile);
-        await _gate.WaitAsync(cancellationToken);
+        await _gate.WaitAsync(token);
         try
         {
-            var now = DateTime.UtcNow;
-            var records = _records.ToList();
-            var index = FindRecordIndex(records, platformId, source, sourceId);
-            var previous = index >= 0 ? records[index] : null;
-            var previousFailures = Math.Max(0, previous?.ConsecutiveFailures ?? 0);
-            var updated = new CookieHealthRecord(
-                platformId,
-                source,
-                sourceId,
-                previous?.LastSuccessUtc,
-                now,
-                previousFailures == int.MaxValue ? int.MaxValue : previousFailures + 1,
-                category);
-
-            if (index >= 0)
-                records[index] = updated;
-            else
-                records.Add(updated);
-
-            await PersistAsync(records, cancellationToken);
-            Volatile.Write(ref _records, records.ToArray());
+            var next = update(_records);
+            if (!SessionOnly)
+                await PersistAsync(next, token);
+            Volatile.Write(ref _records, next);
         }
         finally
         {
@@ -145,65 +114,9 @@ public sealed class CookieHealthStore : ICookieHealthStore
         }
     }
 
-    public async Task ClearPlatformAsync(
-        string platformId,
-        CancellationToken cancellationToken)
-    {
-        CookieStorageKey.ValidatePlatformId(platformId);
-        await _gate.WaitAsync(cancellationToken);
-        try
-        {
-            var records = _records
-                .Where(record => !string.Equals(
-                    record.PlatformId,
-                    platformId,
-                    StringComparison.Ordinal))
-                .ToArray();
-            await PersistAsync(records, cancellationToken);
-            Volatile.Write(ref _records, records);
-        }
-        finally
-        {
-            _gate.Release();
-        }
-    }
-
-    private async Task PersistAsync(
-        IReadOnlyList<CookieHealthRecord> records,
-        CancellationToken cancellationToken)
-    {
-        if (SessionOnly)
-            return;
-
-        var directory = Path.GetDirectoryName(_filePath)!;
-        Directory.CreateDirectory(directory);
-        var temporaryPath = $"{_filePath}.{Guid.NewGuid():N}.tmp";
-        try
-        {
-            await using (var stream = new FileStream(
-                             temporaryPath,
-                             FileMode.CreateNew,
-                             FileAccess.Write,
-                             FileShare.None,
-                             bufferSize: 4096,
-                             FileOptions.Asynchronous | FileOptions.WriteThrough))
-            {
-                await JsonSerializer.SerializeAsync(
-                    stream,
-                    records,
-                    JsonOptions,
-                    cancellationToken);
-                await stream.FlushAsync(cancellationToken);
-            }
-
-            File.Move(temporaryPath, _filePath, overwrite: true);
-        }
-        catch
-        {
-            TryDelete(temporaryPath);
-            throw;
-        }
-    }
+    private Task PersistAsync(IReadOnlyList<CookieHealthRecord> records, CancellationToken token)
+        => StorageFiles.SaveAsync(_filePath,
+            (stream, ct) => JsonSerializer.SerializeAsync(stream, records, JsonOptions, ct), token);
 
     private static CookieHealthRecord[] LoadRecords(string filePath)
     {
@@ -225,42 +138,9 @@ public sealed class CookieHealthStore : ICookieHealthStore
         }
     }
 
-    private static int FindRecordIndex(
-        IReadOnlyList<CookieHealthRecord> records,
-        string platformId,
-        CookieSourceKind source,
-        string sourceId)
-    {
-        for (var index = 0; index < records.Count; index++)
-        {
-            var record = records[index];
-            if (string.Equals(record.PlatformId, platformId, StringComparison.Ordinal)
-                && record.Source == source
-                && string.Equals(record.SourceId, sourceId, StringComparison.Ordinal))
-            {
-                return index;
-            }
-        }
-
-        return -1;
-    }
-
     private static string GetSourceId(CookieSourceKind source, BrowserProfile? profile)
         => source == CookieSourceKind.Browser
             ? profile?.StableId
               ?? throw new ArgumentNullException(nameof(profile), "Browser health requires a profile.")
             : source.ToString();
-
-    private static void TryDelete(string path)
-    {
-        try
-        {
-            File.Delete(path);
-        }
-        catch (Exception ex) when (ex is IOException
-                                   or UnauthorizedAccessException
-                                   or System.Security.SecurityException)
-        {
-        }
-    }
 }

@@ -1,4 +1,4 @@
-using System.IO;
+using System.Runtime.CompilerServices;
 using System.Security;
 using System.Security.Cryptography;
 using System.Text;
@@ -16,19 +16,17 @@ public sealed record BrowserProfile(
 {
     public string YtDlpArgument => $"{BrowserId}:{ProfilePath}";
 
-    public string StableId
+    // A profile is immutable, but a record copy may have a different path. Cache by
+    // object identity to avoid recomputing SHA-256 for each sort, match and health write.
+    private static readonly ConditionalWeakTable<BrowserProfile, string> StableIds = new();
+    public string StableId => StableIds.GetValue(this, static profile =>
     {
-        get
-        {
-            var normalizedPath = Path.GetFullPath(ProfilePath)
-                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-            if (OperatingSystem.IsWindows())
-                normalizedPath = normalizedPath.ToUpperInvariant();
-
-            return Convert.ToHexString(
-                SHA256.HashData(Encoding.UTF8.GetBytes($"{BrowserId}|{normalizedPath}")));
-        }
-    }
+        var path = Path.GetFullPath(profile.ProfilePath)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (OperatingSystem.IsWindows())
+            path = path.ToUpperInvariant();
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"{profile.BrowserId}|{path}")));
+    });
 }
 
 public interface IBrowserProfileDiscoveryService
@@ -86,11 +84,8 @@ public sealed class BrowserProfileDiscoveryService : IBrowserProfileDiscoverySer
 
     public IReadOnlyList<BrowserProfile> Discover()
     {
-        var defaultBrowserId = ResolveDefaultBrowserId();
-
-        return DiscoverChromiumProfiles(defaultBrowserId)
-            .Concat(DiscoverFirefoxProfiles(defaultBrowserId))
-            .Concat(DiscoverOperaProfiles(defaultBrowserId))
+        var defaultBrowserId = TryRead(() => MapProgIdToBrowserId(_defaultBrowserProgId()));
+        return DiscoverProfiles(defaultBrowserId)
             .OrderByDescending(profile => profile.IsDefaultBrowser)
             .ThenByDescending(profile => profile.LastActivityUtc)
             .ThenBy(profile => profile.BrowserName, StringComparer.Ordinal)
@@ -99,65 +94,29 @@ public sealed class BrowserProfileDiscoveryService : IBrowserProfileDiscoverySer
             .ToArray();
     }
 
-    private IEnumerable<BrowserProfile> DiscoverChromiumProfiles(string? defaultBrowserId)
+    private IEnumerable<BrowserProfile> DiscoverProfiles(string? defaultBrowserId)
     {
         foreach (var browser in ChromiumBrowsers)
         {
-            var userDataRoot = Path.Combine(_localAppData, browser.RelativeRoot);
-            foreach (var profilePath in EnumerateDirectoriesSafely(userDataRoot))
+            foreach (var path in Directories(Path.Combine(_localAppData, browser.RelativeRoot)))
             {
-                var displayName = Path.GetFileName(profilePath);
-                if (!IsChromiumProfileName(displayName)
-                    || !TryGetCookieActivity(profilePath, out var lastActivityUtc))
-                {
-                    continue;
-                }
-
-                yield return new BrowserProfile(
-                    browser.Id,
-                    browser.Name,
-                    displayName,
-                    profilePath,
-                    lastActivityUtc,
-                    string.Equals(browser.Id, defaultBrowserId, StringComparison.Ordinal));
+                var name = Path.GetFileName(path);
+                if (IsChromiumProfileName(name) && GetCookieActivity(path) is { } timestamp)
+                    yield return new(browser.Id, browser.Name, name, path, timestamp, browser.Id == defaultBrowserId);
             }
         }
-    }
 
-    private IEnumerable<BrowserProfile> DiscoverFirefoxProfiles(string? defaultBrowserId)
-    {
-        var profilesRoot = Path.Combine(_roamingAppData, "Mozilla", "Firefox", "Profiles");
-        foreach (var profilePath in EnumerateDirectoriesSafely(profilesRoot))
+        foreach (var path in Directories(Path.Combine(_roamingAppData, "Mozilla", "Firefox", "Profiles")))
         {
-            var cookieDatabase = Path.Combine(profilePath, "cookies.sqlite");
-            if (!TryGetLastWriteTimeUtc(cookieDatabase, out var lastActivityUtc))
-                continue;
-
-            yield return new BrowserProfile(
-                "firefox",
-                "Firefox",
-                Path.GetFileName(profilePath),
-                profilePath,
-                lastActivityUtc,
-                string.Equals("firefox", defaultBrowserId, StringComparison.Ordinal));
+            if (LastWrite(Path.Combine(path, "cookies.sqlite")) is { } timestamp)
+                yield return new("firefox", "Firefox", Path.GetFileName(path), path, timestamp, defaultBrowserId == "firefox");
         }
-    }
 
-    private IEnumerable<BrowserProfile> DiscoverOperaProfiles(string? defaultBrowserId)
-    {
         foreach (var browser in OperaBrowsers)
         {
-            var profilePath = Path.Combine(_roamingAppData, browser.RelativeRoot);
-            if (!TryGetCookieActivity(profilePath, out var lastActivityUtc))
-                continue;
-
-            yield return new BrowserProfile(
-                "opera",
-                browser.Name,
-                browser.DisplayName,
-                profilePath,
-                lastActivityUtc,
-                string.Equals("opera", defaultBrowserId, StringComparison.Ordinal));
+            var path = Path.Combine(_roamingAppData, browser.RelativeRoot);
+            if (GetCookieActivity(path) is { } timestamp)
+                yield return new("opera", browser.Name, browser.DisplayName, path, timestamp, defaultBrowserId == "opera");
         }
     }
 
@@ -166,88 +125,38 @@ public sealed class BrowserProfileDiscoveryService : IBrowserProfileDiscoverySer
            || (displayName.StartsWith("Profile ", StringComparison.OrdinalIgnoreCase)
                && displayName.Length > "Profile ".Length);
 
-    private static bool TryGetCookieActivity(string profilePath, out DateTime lastActivityUtc)
+    private static DateTime? GetCookieActivity(string profilePath)
     {
-        lastActivityUtc = default;
-        var found = false;
+        var network = Latest(Path.Combine(profilePath, "Network", "Cookies"));
+        var local = Latest(Path.Combine(profilePath, "Cookies"));
+        return Nullable.Compare(network, local) >= 0 ? network : local;
 
-        foreach (var cookieDatabase in new[]
-                 {
-                     Path.Combine(profilePath, "Network", "Cookies"),
-                     Path.Combine(profilePath, "Cookies")
-                 })
+        static DateTime? Latest(string path)
         {
-            if (!TryGetLastWriteTimeUtc(cookieDatabase, out var writeTimeUtc))
-                continue;
-
-            if (TryGetLastWriteTimeUtc($"{cookieDatabase}-wal", out var walWriteTimeUtc)
-                && walWriteTimeUtc > writeTimeUtc)
-            {
-                writeTimeUtc = walWriteTimeUtc;
-            }
-
-            if (!found || writeTimeUtc > lastActivityUtc)
-                lastActivityUtc = writeTimeUtc;
-            found = true;
-        }
-
-        return found;
-    }
-
-    private static bool TryGetLastWriteTimeUtc(string path, out DateTime lastWriteTimeUtc)
-    {
-        try
-        {
-            if (!File.Exists(path))
-            {
-                lastWriteTimeUtc = default;
-                return false;
-            }
-
-            lastWriteTimeUtc = File.GetLastWriteTimeUtc(path);
-            return true;
-        }
-        catch (Exception ex) when (ex is IOException
-                                   or UnauthorizedAccessException
-                                   or SecurityException
-                                   or ArgumentException
-                                   or NotSupportedException)
-        {
-            lastWriteTimeUtc = default;
-            return false;
+            var timestamp = LastWrite(path);
+            if (timestamp == null)
+                return null;
+            var journal = LastWrite($"{path}-wal");
+            return journal > timestamp ? journal : timestamp;
         }
     }
 
-    private static IReadOnlyList<string> EnumerateDirectoriesSafely(string root)
+    private static DateTime? LastWrite(string path) => TryRead<DateTime?>(() =>
     {
-        try
-        {
-            return Directory.Exists(root)
-                ? Directory.GetDirectories(root)
-                : Array.Empty<string>();
-        }
-        catch (Exception ex) when (ex is IOException
-                                   or UnauthorizedAccessException
-                                   or SecurityException
-                                   or ArgumentException
-                                   or NotSupportedException)
-        {
-            return Array.Empty<string>();
-        }
-    }
+        var info = new FileInfo(path);
+        return info.Exists ? info.LastWriteTimeUtc : null;
+    });
 
-    private string? ResolveDefaultBrowserId()
+    private static string[] Directories(string root)
+        => TryRead(() => Directory.Exists(root) ? Directory.GetDirectories(root) : []) ?? [];
+
+    private static T? TryRead<T>(Func<T> read)
     {
-        try
+        try { return read(); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException
+                                   or SecurityException or ArgumentException or NotSupportedException)
         {
-            return MapProgIdToBrowserId(_defaultBrowserProgId());
-        }
-        catch (Exception ex) when (ex is IOException
-                                   or UnauthorizedAccessException
-                                   or SecurityException
-                                   or ArgumentException)
-        {
-            return null;
+            return default;
         }
     }
 

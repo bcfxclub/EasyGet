@@ -1,9 +1,5 @@
 using System.Collections.ObjectModel;
 using System.ComponentModel;
-using System.IO;
-using CommunityToolkit.Mvvm.ComponentModel;
-using EasyGet.Models;
-using EasyGet.Services;
 
 namespace EasyGet.ViewModels;
 

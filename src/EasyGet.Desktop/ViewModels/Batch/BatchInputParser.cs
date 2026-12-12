@@ -1,6 +1,3 @@
-using System.IO;
-using EasyGet.Services;
-
 namespace EasyGet.ViewModels;
 
 internal sealed record ParsedBatchInput(string Url, string Title, bool HasProvidedTitle);
@@ -69,18 +66,32 @@ internal static class BatchInputParser
 
     internal static List<ParsedBatchInput> Parse(string text, out string summary)
     {
-        var rows = ParseInputRows(text).ToList();
-        var items = rows.Select(row => row.Item).OfType<ParsedBatchInput>().ToList();
-        var distinct = items.GroupBy(item => item.Url, StringComparer.Ordinal)
-            .Select(group => group.FirstOrDefault(item => item.HasProvidedTitle) ?? group.First())
-            .ToList();
-        var hints = new List<string>();
-        if (items.Count > distinct.Count)
-            hints.Add($"{items.Count - distinct.Count} 个重复");
-        if (rows.Count > items.Count)
-            hints.Add($"{rows.Count - items.Count} 行无效");
-        summary = hints.Count > 0 ? $"将跳过 {string.Join(" · ", hints)}"
-            : distinct.Count > 0 ? "Ctrl+Enter 解析名称" : "支持同一行粘贴多个链接";
+        var distinct = new List<ParsedBatchInput>();
+        var positions = new Dictionary<string, int>(StringComparer.Ordinal);
+        int invalid = 0, duplicates = 0;
+        foreach (var (_, item) in ParseInputRows(text))
+        {
+            if (item is null)
+                invalid++;
+            else if (positions.TryGetValue(item.Url, out var index))
+            {
+                duplicates++;
+                if (item.HasProvidedTitle && !distinct[index].HasProvidedTitle)
+                    distinct[index] = item;
+            }
+            else
+            {
+                positions.Add(item.Url, distinct.Count);
+                distinct.Add(item);
+            }
+        }
+        summary = (duplicates, invalid) switch
+        {
+            (0, 0) => distinct.Count > 0 ? "Ctrl+Enter 解析名称" : "支持同一行粘贴多个链接",
+            (0, _) => $"将跳过 {invalid} 行无效",
+            (_, 0) => $"将跳过 {duplicates} 个重复",
+            _ => $"将跳过 {duplicates} 个重复 · {invalid} 行无效"
+        };
         return distinct;
     }
 
@@ -92,19 +103,25 @@ internal static class BatchInputParser
             if (string.IsNullOrWhiteSpace(line))
                 continue;
 
-            var urls = ShareUrlExtractor.EnumerateValidUrls(line).ToArray();
-            if (urls.Length == 0)
+            var offset = 0;
+            var first = ShareUrlExtractor.Next(line, ref offset);
+            if (first == null)
                 yield return (line, null);
-            else if (urls.Length == 1)
-                yield return (line, ParseTitledLink(line, urls[0]));
+            else if (ShareUrlExtractor.Next(line, ref offset) is not { } next)
+                yield return (line, ParseTitledLink(line, first));
             else
-                foreach (var url in urls)
-                    yield return (url, new ParsedBatchInput(url, "", false));
+            {
+                yield return (first, new ParsedBatchInput(first, "", false));
+                do { yield return (next, new ParsedBatchInput(next, "", false)); }
+                while ((next = ShareUrlExtractor.Next(line, ref offset)) != null);
+            }
         }
     }
 
     private static ParsedBatchInput ParseTitledLink(string trimmed, string extractedUrl)
     {
+        if (trimmed.Length == extractedUrl.Length)
+            return new(extractedUrl, "", false);
         var urlIndex = trimmed.IndexOf(extractedUrl, StringComparison.Ordinal);
         if (urlIndex > 0)
         {

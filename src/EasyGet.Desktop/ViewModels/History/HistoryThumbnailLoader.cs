@@ -1,6 +1,4 @@
 using System.Diagnostics;
-using EasyGet.Models;
-using EasyGet.Services;
 
 namespace EasyGet.ViewModels;
 
@@ -62,7 +60,7 @@ internal sealed class HistoryThumbnailLoader(HistoryThumbnailService thumbnailSe
             var orderedItems = items
                 .Select(item => (
                     Item: item,
-                    Paths: LocalHistoryFiles.Enumerate(item).ToArray()))
+                    Paths: item.EnumerateOutputFilePaths().ToArray()))
                 .Where(candidate => candidate.Paths.Length > 0)
                 .OrderBy(candidate => string.IsNullOrWhiteSpace(candidate.Item.ThumbnailUrl) ? 0 : 1)
                 .ToList();

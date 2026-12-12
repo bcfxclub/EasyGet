@@ -1,5 +1,3 @@
-using EasyGet.Services;
-
 namespace EasyGet.ViewModels;
 
 public interface IVideoInfoProvider
@@ -7,14 +5,9 @@ public interface IVideoInfoProvider
     Task<VideoInfo?> GetVideoInfoAsync(string url, CancellationToken cancellationToken);
 }
 
-public sealed class YtDlpVideoInfoProvider : IVideoInfoProvider
+public sealed class YtDlpVideoInfoProvider(YtDlpService ytDlpService) : IVideoInfoProvider
 {
-    private readonly YtDlpService _ytDlpService;
-
-    public YtDlpVideoInfoProvider(YtDlpService ytDlpService)
-    {
-        _ytDlpService = ytDlpService;
-    }
+    private readonly YtDlpService _ytDlpService = ytDlpService;
 
     public Task<VideoInfo?> GetVideoInfoAsync(string url, CancellationToken cancellationToken)
         => _ytDlpService.GetVideoInfoAsync(url, cancellationToken);

@@ -7,21 +7,13 @@ namespace EasyGet.Services;
 /// </summary>
 internal static class DownloadConcurrencyPolicy
 {
-    internal static int ResolvePerTaskConnections(
-        int configuredConnections,
-        int maxConcurrentDownloads)
-    {
-        var connections = Math.Clamp(
-            configuredConnections,
-            AppConfig.MinConcurrentFragments,
-            AppConfig.MaxConcurrentFragments);
-        var concurrentDownloads = Math.Clamp(
-            maxConcurrentDownloads,
-            AppConfig.MinConcurrentDownloadLimit,
-            AppConfig.MaxConcurrentDownloadLimit);
+    internal static int ClampFragments(int value)
+        => Math.Clamp(value, AppConfig.MinConcurrentFragments, AppConfig.MaxConcurrentFragments);
 
-        return concurrentDownloads >= 8
-            ? Math.Min(connections, 4)
-            : connections;
-    }
+    internal static int ClampDownloads(int value)
+        => Math.Clamp(value, AppConfig.MinConcurrentDownloadLimit, AppConfig.MaxConcurrentDownloadLimit);
+
+    internal static int ResolvePerTaskConnections(int configuredConnections, int maxConcurrentDownloads)
+        => maxConcurrentDownloads >= 8 ? Math.Min(ClampFragments(configuredConnections), 4)
+            : ClampFragments(configuredConnections);
 }

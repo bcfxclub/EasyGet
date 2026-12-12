@@ -106,88 +106,35 @@ internal static partial class YtDlpOutputParser
     private static double ParseSpeed(string speedStr)
     {
         var speed = speedStr.AsSpan().Trim();
-        if (speed.Equals("Unknown B/s", StringComparison.OrdinalIgnoreCase)
-            || !speed.EndsWith("/s", StringComparison.OrdinalIgnoreCase))
-        {
-            return 0;
-        }
-
-        speed = speed[..^2];
-        var unitStart = 0;
-        while (unitStart < speed.Length
-            && (char.IsDigit(speed[unitStart]) || speed[unitStart] == '.'))
-        {
-            unitStart++;
-        }
-
-        if (unitStart == 0 || unitStart >= speed.Length)
+        var unit = speed.IndexOfAnyExcept("0123456789.");
+        if (unit <= 0 || !speed.EndsWith("/s", StringComparison.OrdinalIgnoreCase)
+            || !double.TryParse(speed[..unit], NumberStyles.Float, CultureInfo.InvariantCulture, out var value))
             return 0;
 
-        var valueSpan = speed[..unitStart];
-        if (!double.TryParse(
-                valueSpan,
-                NumberStyles.Float,
-                CultureInfo.InvariantCulture,
-                out var value))
+        return speed[unit..^2] switch
         {
-            return 0;
-        }
-
-        var unit = speed[unitStart..];
-        if (unit.Equals("KiB", StringComparison.OrdinalIgnoreCase))
-            return value * 1024;
-
-        if (unit.Equals("MiB", StringComparison.OrdinalIgnoreCase))
-            return value * 1024 * 1024;
-
-        if (unit.Equals("GiB", StringComparison.OrdinalIgnoreCase))
-            return value * 1024 * 1024 * 1024;
-
-        return value;
+            "KiB" => value * 1024,
+            "MiB" => value * 1024 * 1024,
+            "GiB" => value * 1024 * 1024 * 1024,
+            "TiB" => value * 1024 * 1024 * 1024 * 1024,
+            _ => value
+        };
     }
 
     private static double ParseEta(string etaStr)
     {
-        if (etaStr == "Unknown" || string.IsNullOrWhiteSpace(etaStr))
-            return 0;
-
         var eta = etaStr.AsSpan().Trim();
-        Span<int> parts = stackalloc int[3];
-        var partCount = 0;
-
-        while (true)
+        Span<Range> parts = stackalloc Range[3];
+        var count = eta.Split(parts, ':');
+        double seconds = 0;
+        foreach (var part in parts[..count])
         {
-            if (partCount == parts.Length)
+            if (!int.TryParse(eta[part], NumberStyles.None, CultureInfo.InvariantCulture, out var value))
                 return 0;
-
-            var separator = eta.IndexOf(':');
-            var part = separator >= 0 ? eta[..separator] : eta;
-            if (!TryParseEtaPart(part, out parts[partCount]))
-                return 0;
-
-            partCount++;
-
-            if (separator < 0)
-                break;
-
-            eta = eta[(separator + 1)..];
+            seconds = seconds * 60 + value;
         }
-
-        return partCount switch
-        {
-            3 => parts[0] * 3600 + parts[1] * 60 + parts[2],
-            2 => parts[0] * 60 + parts[1],
-            1 => parts[0],
-            _ => 0
-        };
+        return seconds;
     }
-
-    private static bool TryParseEtaPart(ReadOnlySpan<char> value, out int result)
-        => int.TryParse(
-            value,
-            NumberStyles.None,
-            CultureInfo.InvariantCulture,
-            out result);
 
     private static string? ParseOutputPath(string line)
     {

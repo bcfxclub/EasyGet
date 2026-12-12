@@ -346,6 +346,10 @@
         <Setter Property="VerticalAlignment" Value="Center"/>
     </Style>
 
+    <DataTemplate x:Key="SmallGlyph">
+        <TextBlock Text="{Binding}" Style="{StaticResource IconGlyph}" FontSize="{StaticResource IconSizeSmall}"/>
+    </DataTemplate>
+
     <!-- ========== Motion system: short, spatial and interruptible ========== -->
     <Duration x:Key="MotionDurationFast">0:0:0.14</Duration>
     <Duration x:Key="MotionDurationMedium">0:0:0.24</Duration>
@@ -353,7 +357,6 @@
 
     <!-- ========== Soft elevation shadows ========== -->
     <DropShadowEffect x:Key="SoftShadow" BlurRadius="20" ShadowDepth="3" Direction="270" Color="Black" Opacity="0.28"/>
-    <DropShadowEffect x:Key="HoverShadow" BlurRadius="28" ShadowDepth="8" Direction="270" Color="Black" Opacity="0.38"/>
     <DropShadowEffect x:Key="PopupShadow" BlurRadius="36" ShadowDepth="12" Direction="270" Color="Black" Opacity="0.52"/>
 
     <!-- ========== Console expander with one predictable disclosure glyph ========== -->
@@ -452,6 +455,36 @@
     </Style>
 
     <!-- ========== 工具面板样式 ========== -->
+    <Style x:Key="PerformanceSummary" TargetType="ContentControl">
+        <Setter Property="MinHeight" Value="34"/>
+        <Setter Property="Padding" Value="12,5"/>
+        <Setter Property="Foreground" Value="{StaticResource SuccessBrush}"/>
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="ContentControl">
+                    <Border Background="{DynamicResource BgSurfaceHighBrush}" Padding="{TemplateBinding Padding}"
+                            BorderBrush="{TemplateBinding Foreground}" BorderThickness="1" CornerRadius="9">
+                        <DockPanel>
+                            <Ellipse Width="8" Height="8" Margin="0,0,8,0"
+                                     Fill="{TemplateBinding Foreground}" VerticalAlignment="Center"/>
+                            <TextBlock Text="{Binding PerformanceStatusText}" TextWrapping="Wrap"
+                                       Style="{StaticResource TextCaption}" FontWeight="SemiBold"
+                                       Foreground="{TemplateBinding Foreground}"/>
+                        </DockPanel>
+                    </Border>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+        <Style.Triggers>
+            <DataTrigger Binding="{Binding PerformanceRiskLevel}" Value="Warning">
+                <Setter Property="Foreground" Value="{StaticResource WarningBrush}"/>
+            </DataTrigger>
+            <DataTrigger Binding="{Binding PerformanceRiskLevel}" Value="Critical">
+                <Setter Property="Foreground" Value="{StaticResource ErrorBrush}"/>
+            </DataTrigger>
+        </Style.Triggers>
+    </Style>
+
     <Style x:Key="ToolPanelBorder" TargetType="Border">
         <Setter Property="Background" Value="{StaticResource BgSurfaceBrush}"/>
         <Setter Property="BorderBrush" Value="{StaticResource BorderPrimaryBrush}"/>
@@ -465,13 +498,6 @@
                 <TranslateTransform Y="0"/>
             </Setter.Value>
         </Setter>
-    </Style>
-
-    <Style x:Key="QuietPanelBorder" TargetType="Border" BasedOn="{StaticResource ToolPanelBorder}">
-        <Setter Property="Background" Value="{StaticResource BgSurfaceHighBrush}"/>
-        <Setter Property="BorderBrush" Value="{StaticResource BorderSubtleBrush}"/>
-        <Setter Property="CornerRadius" Value="12"/>
-        <Setter Property="Padding" Value="14"/>
     </Style>
 
     <Style x:Key="ToastCardBorder" TargetType="Border">
@@ -552,118 +578,76 @@
     </Style>
 
     <!-- ========== Button 样式 ========== -->
-    <Style x:Key="AccentButton" TargetType="Button">
-        <Setter Property="Background" Value="{DynamicResource AccentButtonBrush}"/>
-        <Setter Property="Foreground" Value="{StaticResource OnAccentBrush}"/>
-        <Setter Property="FontWeight" Value="SemiBold"/>
-        <Setter Property="FontSize" Value="{StaticResource FontSizeBody}"/>
-        <Setter Property="FontFamily" Value="{StaticResource FontFamilyUI}"/>
-        <Setter Property="Height" Value="{StaticResource ControlHeightDefault}"/>
-        <Setter Property="MinHeight" Value="32"/>
-        <Setter Property="Padding" Value="16,8"/>
-        <Setter Property="FocusVisualStyle" Value="{StaticResource ControlFocusVisual}"/>
-        <Setter Property="Cursor" Value="Hand"/>
-        <Setter Property="Template">
-            <Setter.Value>
-                <ControlTemplate TargetType="Button">
-                    <Border x:Name="border"
-                            Background="{TemplateBinding Background}"
-                            TextElement.Foreground="{TemplateBinding Foreground}"
-                            CornerRadius="12"
-                            RenderTransformOrigin="0.5,0.5"
-                            SnapsToDevicePixels="True">
-                        <Border.RenderTransform>
-                            <ScaleTransform x:Name="ButtonScale" ScaleX="1" ScaleY="1"/>
-                        </Border.RenderTransform>
-                        <Grid>
-                            <Border x:Name="HoverOverlay" Background="White" Opacity="0" CornerRadius="12" IsHitTestVisible="False"/>
-                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"
-                                              Margin="{TemplateBinding Padding}"/>
-                        </Grid>
-                    </Border>
-                    <ControlTemplate.Triggers>
-                        <!-- Hover 动画 -->
-                        <EventTrigger RoutedEvent="MouseEnter">
-                            <BeginStoryboard>
-                                <Storyboard>
-                                    <DoubleAnimation Storyboard.TargetName="HoverOverlay"
-                                                     Storyboard.TargetProperty="Opacity"
-                                                     To="0.12"
-                                                     Duration="{StaticResource MotionDurationFast}"
-                                                     EasingFunction="{StaticResource MotionEaseOut}"/>
-                                </Storyboard>
-                            </BeginStoryboard>
-                        </EventTrigger>
-                        <EventTrigger RoutedEvent="MouseLeave">
-                            <BeginStoryboard>
-                                <Storyboard>
-                                    <DoubleAnimation Storyboard.TargetName="HoverOverlay"
-                                                     Storyboard.TargetProperty="Opacity"
-                                                     To="0"
-                                                     Duration="{StaticResource MotionDurationMedium}"
-                                                     EasingFunction="{StaticResource MotionEaseOut}"/>
-                                    <DoubleAnimation Storyboard.TargetName="ButtonScale"
-                                                     Storyboard.TargetProperty="ScaleX"
-                                                     To="1"
-                                                     Duration="{StaticResource MotionDurationFast}"
-                                                     EasingFunction="{StaticResource MotionEaseOut}"/>
-                                    <DoubleAnimation Storyboard.TargetName="ButtonScale"
-                                                     Storyboard.TargetProperty="ScaleY"
-                                                     To="1"
-                                                     Duration="{StaticResource MotionDurationFast}"
-                                                     EasingFunction="{StaticResource MotionEaseOut}"/>
-                                </Storyboard>
-                            </BeginStoryboard>
-                        </EventTrigger>
-                        <EventTrigger RoutedEvent="PreviewMouseDown">
-                            <BeginStoryboard>
-                                <Storyboard>
-                                    <DoubleAnimation Storyboard.TargetName="ButtonScale"
-                                                     Storyboard.TargetProperty="ScaleX"
-                                                     To="0.97"
-                                                     Duration="{StaticResource MotionDurationFast}"
-                                                     EasingFunction="{StaticResource MotionEaseOut}"/>
-                                    <DoubleAnimation Storyboard.TargetName="ButtonScale"
-                                                     Storyboard.TargetProperty="ScaleY"
-                                                     To="0.97"
-                                                     Duration="{StaticResource MotionDurationFast}"
-                                                     EasingFunction="{StaticResource MotionEaseOut}"/>
-                                </Storyboard>
-                            </BeginStoryboard>
-                        </EventTrigger>
-                        <EventTrigger RoutedEvent="PreviewMouseUp">
-                            <BeginStoryboard>
-                                <Storyboard>
-                                    <DoubleAnimation Storyboard.TargetName="ButtonScale"
-                                                     Storyboard.TargetProperty="ScaleX"
-                                                     To="1"
-                                                     Duration="{StaticResource MotionDurationFast}"
-                                                     EasingFunction="{StaticResource MotionEaseOut}"/>
-                                    <DoubleAnimation Storyboard.TargetName="ButtonScale"
-                                                     Storyboard.TargetProperty="ScaleY"
-                                                     To="1"
-                                                     Duration="{StaticResource MotionDurationFast}"
-                                                     EasingFunction="{StaticResource MotionEaseOut}"/>
-                                </Storyboard>
-                            </BeginStoryboard>
-                        </EventTrigger>
-                        <!-- 按下状态 -->
-                        <Trigger Property="IsPressed" Value="True">
-                            <Setter TargetName="HoverOverlay" Property="Background" Value="Black"/>
-                            <Setter TargetName="HoverOverlay" Property="Opacity" Value="0.15"/>
-                        </Trigger>
-                        <Trigger Property="IsEnabled" Value="False">
-                            <Setter Property="Opacity" Value="0.45"/>
-                            <Setter Property="Cursor" Value="Arrow"/>
-                            <Setter TargetName="HoverOverlay" Property="Opacity" Value="0"/>
-                        </Trigger>
-                    </ControlTemplate.Triggers>
-                </ControlTemplate>
-            </Setter.Value>
-        </Setter>
-    </Style>
+    <!-- All press animations use IsPressed so keyboard activation and lost capture reset scale too. -->
+    <Storyboard x:Key="HoverIn">
+        <DoubleAnimation Storyboard.TargetName="HoverOverlay"
+                         Storyboard.TargetProperty="Opacity"
+                         To="0.05"
+                         Duration="{StaticResource MotionDurationFast}"
+                         EasingFunction="{StaticResource MotionEaseOut}"/>
+    </Storyboard>
+    <Storyboard x:Key="ButtonHoverIn">
+        <DoubleAnimation Storyboard.TargetName="HoverOverlay"
+                         Storyboard.TargetProperty="Opacity"
+                         To="0.12"
+                         Duration="{StaticResource MotionDurationFast}"
+                         EasingFunction="{StaticResource MotionEaseOut}"/>
+    </Storyboard>
+    <Storyboard x:Key="HoverOut">
+        <DoubleAnimation Storyboard.TargetName="HoverOverlay"
+                         Storyboard.TargetProperty="Opacity"
+                         To="0"
+                         Duration="{StaticResource MotionDurationFast}"
+                         EasingFunction="{StaticResource MotionEaseOut}"/>
+    </Storyboard>
+    <Storyboard x:Key="ButtonHoverOut">
+        <DoubleAnimation Storyboard.TargetName="HoverOverlay"
+                         Storyboard.TargetProperty="Opacity"
+                         To="0"
+                         Duration="{StaticResource MotionDurationMedium}"
+                         EasingFunction="{StaticResource MotionEaseOut}"/>
+    </Storyboard>
+    <Storyboard x:Key="PressControl">
+        <DoubleAnimation Storyboard.TargetName="PressScale"
+                         Storyboard.TargetProperty="ScaleX"
+                         To="0.97"
+                         Duration="{StaticResource MotionDurationFast}"
+                         EasingFunction="{StaticResource MotionEaseOut}"/>
+        <DoubleAnimation Storyboard.TargetName="PressScale"
+                         Storyboard.TargetProperty="ScaleY"
+                         To="0.97"
+                         Duration="{StaticResource MotionDurationFast}"
+                         EasingFunction="{StaticResource MotionEaseOut}"/>
+    </Storyboard>
+    <Storyboard x:Key="PressToolbarToggle">
+        <DoubleAnimation Storyboard.TargetName="PressScale"
+                         Storyboard.TargetProperty="ScaleX"
+                         To="0.94"
+                         Duration="{StaticResource MotionDurationFast}"
+                         EasingFunction="{StaticResource MotionEaseOut}"/>
+        <DoubleAnimation Storyboard.TargetName="PressScale"
+                         Storyboard.TargetProperty="ScaleY"
+                         To="0.94"
+                         Duration="{StaticResource MotionDurationFast}"
+                         EasingFunction="{StaticResource MotionEaseOut}"/>
+    </Storyboard>
+    <Storyboard x:Key="ReleaseControl">
+        <DoubleAnimation Storyboard.TargetName="PressScale"
+                         Storyboard.TargetProperty="ScaleX"
+                         To="1"
+                         Duration="{StaticResource MotionDurationFast}"
+                         EasingFunction="{StaticResource MotionEaseOut}"/>
+        <DoubleAnimation Storyboard.TargetName="PressScale"
+                         Storyboard.TargetProperty="ScaleY"
+                         To="1"
+                         Duration="{StaticResource MotionDurationFast}"
+                         EasingFunction="{StaticResource MotionEaseOut}"/>
+    </Storyboard>
 
     <Style x:Key="SurfaceButton" TargetType="Button">
+        <Style.Resources>
+            <SolidColorBrush x:Key="ButtonHighlight" Color="White" Opacity="0.5"/>
+        </Style.Resources>
         <Setter Property="Background" Value="{StaticResource BgSurfaceHighBrush}"/>
         <Setter Property="Foreground" Value="{StaticResource TextPrimaryBrush}"/>
         <Setter Property="BorderBrush" Value="{StaticResource BorderStrongBrush}"/>
@@ -689,85 +673,34 @@
                             RenderTransformOrigin="0.5,0.5"
                             SnapsToDevicePixels="True">
                         <Border.RenderTransform>
-                            <ScaleTransform x:Name="ButtonScale" ScaleX="1" ScaleY="1"/>
+                            <ScaleTransform x:Name="PressScale" ScaleX="1" ScaleY="1"/>
                         </Border.RenderTransform>
                         <Grid>
-                            <Border x:Name="HoverOverlay" Background="White" Opacity="0" CornerRadius="12" IsHitTestVisible="False"/>
+                            <Border x:Name="HoverOverlay" Background="{DynamicResource ButtonHighlight}" Opacity="0" CornerRadius="12" IsHitTestVisible="False"/>
                             <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
                                               VerticalAlignment="{TemplateBinding VerticalContentAlignment}"
                                               Margin="{TemplateBinding Padding}"/>
                         </Grid>
                     </Border>
                     <ControlTemplate.Triggers>
+                        <!-- Hover 动画 -->
                         <EventTrigger RoutedEvent="MouseEnter">
-                            <BeginStoryboard>
-                                <Storyboard>
-                                    <DoubleAnimation Storyboard.TargetName="HoverOverlay"
-                                                     Storyboard.TargetProperty="Opacity"
-                                                     To="0.06"
-                                                     Duration="{StaticResource MotionDurationFast}"
-                                                     EasingFunction="{StaticResource MotionEaseOut}"/>
-                                </Storyboard>
-                            </BeginStoryboard>
+                            <BeginStoryboard Storyboard="{StaticResource ButtonHoverIn}"/>
                         </EventTrigger>
                         <EventTrigger RoutedEvent="MouseLeave">
-                            <BeginStoryboard>
-                                <Storyboard>
-                                    <DoubleAnimation Storyboard.TargetName="HoverOverlay"
-                                                     Storyboard.TargetProperty="Opacity"
-                                                     To="0"
-                                                     Duration="{StaticResource MotionDurationMedium}"
-                                                     EasingFunction="{StaticResource MotionEaseOut}"/>
-                                    <DoubleAnimation Storyboard.TargetName="ButtonScale"
-                                                     Storyboard.TargetProperty="ScaleX"
-                                                     To="1"
-                                                     Duration="{StaticResource MotionDurationFast}"
-                                                     EasingFunction="{StaticResource MotionEaseOut}"/>
-                                    <DoubleAnimation Storyboard.TargetName="ButtonScale"
-                                                     Storyboard.TargetProperty="ScaleY"
-                                                     To="1"
-                                                     Duration="{StaticResource MotionDurationFast}"
-                                                     EasingFunction="{StaticResource MotionEaseOut}"/>
-                                </Storyboard>
-                            </BeginStoryboard>
-                        </EventTrigger>
-                        <EventTrigger RoutedEvent="PreviewMouseDown">
-                            <BeginStoryboard>
-                                <Storyboard>
-                                    <DoubleAnimation Storyboard.TargetName="ButtonScale"
-                                                     Storyboard.TargetProperty="ScaleX"
-                                                     To="0.97"
-                                                     Duration="{StaticResource MotionDurationFast}"
-                                                     EasingFunction="{StaticResource MotionEaseOut}"/>
-                                    <DoubleAnimation Storyboard.TargetName="ButtonScale"
-                                                     Storyboard.TargetProperty="ScaleY"
-                                                     To="0.97"
-                                                     Duration="{StaticResource MotionDurationFast}"
-                                                     EasingFunction="{StaticResource MotionEaseOut}"/>
-                                </Storyboard>
-                            </BeginStoryboard>
-                        </EventTrigger>
-                        <EventTrigger RoutedEvent="PreviewMouseUp">
-                            <BeginStoryboard>
-                                <Storyboard>
-                                    <DoubleAnimation Storyboard.TargetName="ButtonScale"
-                                                     Storyboard.TargetProperty="ScaleX"
-                                                     To="1"
-                                                     Duration="{StaticResource MotionDurationFast}"
-                                                     EasingFunction="{StaticResource MotionEaseOut}"/>
-                                    <DoubleAnimation Storyboard.TargetName="ButtonScale"
-                                                     Storyboard.TargetProperty="ScaleY"
-                                                     To="1"
-                                                     Duration="{StaticResource MotionDurationFast}"
-                                                     EasingFunction="{StaticResource MotionEaseOut}"/>
-                                </Storyboard>
-                            </BeginStoryboard>
+                            <BeginStoryboard Storyboard="{StaticResource ButtonHoverOut}"/>
                         </EventTrigger>
                         <Trigger Property="IsMouseOver" Value="True">
                             <Setter TargetName="border" Property="BorderBrush" Value="{StaticResource BorderPrimaryBrush}"/>
-                            <Setter Property="Foreground" Value="{StaticResource TextPrimaryBrush}"/>
                         </Trigger>
+                        <!-- 按下状态 -->
                         <Trigger Property="IsPressed" Value="True">
+                            <Trigger.EnterActions>
+                                <BeginStoryboard Storyboard="{StaticResource PressControl}"/>
+                            </Trigger.EnterActions>
+                            <Trigger.ExitActions>
+                                <BeginStoryboard Storyboard="{StaticResource ReleaseControl}"/>
+                            </Trigger.ExitActions>
                             <Setter TargetName="HoverOverlay" Property="Background" Value="Black"/>
                             <Setter TargetName="HoverOverlay" Property="Opacity" Value="0.15"/>
                         </Trigger>
@@ -782,7 +715,20 @@
         </Setter>
     </Style>
 
+    <Style x:Key="AccentButton" TargetType="Button" BasedOn="{StaticResource SurfaceButton}">
+        <Style.Resources>
+            <SolidColorBrush x:Key="ButtonHighlight" Color="White"/>
+        </Style.Resources>
+        <Setter Property="Background" Value="{DynamicResource AccentButtonBrush}"/>
+        <Setter Property="Foreground" Value="{StaticResource OnAccentBrush}"/>
+        <Setter Property="FontWeight" Value="SemiBold"/>
+        <Setter Property="BorderThickness" Value="0"/>
+        <Setter Property="MinHeight" Value="32"/>
+        <Setter Property="Padding" Value="16,8"/>
+    </Style>
+
     <Style x:Key="WindowControlButton" TargetType="Button">
+        <Setter Property="ContentTemplate" Value="{StaticResource SmallGlyph}"/>
         <Setter Property="Width" Value="40"/>
         <Setter Property="Height" Value="34"/>
         <Setter Property="Background" Value="Transparent"/>
@@ -809,91 +755,35 @@
                     </Border>
                     <ControlTemplate.Triggers>
                         <EventTrigger RoutedEvent="MouseEnter">
-                            <BeginStoryboard>
-                                <Storyboard>
-                                    <DoubleAnimation Storyboard.TargetName="HoverOverlay"
-                                                     Storyboard.TargetProperty="Opacity"
-                                                     To="0.05"
-                                                     Duration="{StaticResource MotionDurationFast}"
-                                                     EasingFunction="{StaticResource MotionEaseOut}"/>
-                                </Storyboard>
-                            </BeginStoryboard>
+                            <BeginStoryboard Storyboard="{StaticResource HoverIn}"/>
                         </EventTrigger>
                         <EventTrigger RoutedEvent="MouseLeave">
-                            <BeginStoryboard>
-                                <Storyboard>
-                                    <DoubleAnimation Storyboard.TargetName="HoverOverlay"
-                                                     Storyboard.TargetProperty="Opacity"
-                                                     To="0"
-                                                     Duration="{StaticResource MotionDurationFast}"
-                                                     EasingFunction="{StaticResource MotionEaseOut}"/>
-                                </Storyboard>
-                            </BeginStoryboard>
+                            <BeginStoryboard Storyboard="{StaticResource HoverOut}"/>
                         </EventTrigger>
-                        <Trigger Property="IsMouseOver" Value="True">
-                            <Setter TargetName="border" Property="Background" Value="{StaticResource BgSurfaceHighBrush}"/>
-                            <Setter Property="Foreground" Value="{StaticResource TextPrimaryBrush}"/>
-                        </Trigger>
-                        <Trigger Property="IsPressed" Value="True">
-                            <Setter TargetName="border" Property="Background" Value="{StaticResource BgSurfaceHighestBrush}"/>
-                        </Trigger>
                     </ControlTemplate.Triggers>
                 </ControlTemplate>
             </Setter.Value>
         </Setter>
+        <Style.Triggers>
+            <Trigger Property="IsMouseOver" Value="True">
+                <Setter Property="Background" Value="{StaticResource BgSurfaceHighBrush}"/>
+                <Setter Property="Foreground" Value="{StaticResource TextPrimaryBrush}"/>
+            </Trigger>
+            <Trigger Property="IsPressed" Value="True">
+                <Setter Property="Background" Value="{StaticResource BgSurfaceHighestBrush}"/>
+            </Trigger>
+        </Style.Triggers>
     </Style>
 
     <Style x:Key="WindowCloseButton" TargetType="Button" BasedOn="{StaticResource WindowControlButton}">
-        <Setter Property="Template">
-            <Setter.Value>
-                <ControlTemplate TargetType="Button">
-                    <Border x:Name="border"
-                            Width="40"
-                            Height="34"
-                            CornerRadius="9"
-                            Background="{TemplateBinding Background}"
-                            HorizontalAlignment="Center"
-                            VerticalAlignment="Center">
-                        <Grid>
-                            <Border x:Name="HoverOverlay" Background="{StaticResource ErrorBrush}" CornerRadius="9" Opacity="0" IsHitTestVisible="False"/>
-                            <ContentPresenter HorizontalAlignment="Center"
-                                              VerticalAlignment="Center"/>
-                        </Grid>
-                    </Border>
-                    <ControlTemplate.Triggers>
-                        <EventTrigger RoutedEvent="MouseEnter">
-                            <BeginStoryboard>
-                                <Storyboard>
-                                    <DoubleAnimation Storyboard.TargetName="HoverOverlay"
-                                                     Storyboard.TargetProperty="Opacity"
-                                                     To="0.12"
-                                                     Duration="{StaticResource MotionDurationFast}"
-                                                     EasingFunction="{StaticResource MotionEaseOut}"/>
-                                </Storyboard>
-                            </BeginStoryboard>
-                        </EventTrigger>
-                        <EventTrigger RoutedEvent="MouseLeave">
-                            <BeginStoryboard>
-                                <Storyboard>
-                                    <DoubleAnimation Storyboard.TargetName="HoverOverlay"
-                                                     Storyboard.TargetProperty="Opacity"
-                                                     To="0"
-                                                     Duration="{StaticResource MotionDurationFast}"
-                                                     EasingFunction="{StaticResource MotionEaseOut}"/>
-                                </Storyboard>
-                            </BeginStoryboard>
-                        </EventTrigger>
-                        <Trigger Property="IsMouseOver" Value="True">
-                            <Setter TargetName="border" Property="Background" Value="{StaticResource WindowCloseHoverBrush}"/>
-                            <Setter Property="Foreground" Value="{StaticResource TextPrimaryBrush}"/>
-                        </Trigger>
-                        <Trigger Property="IsPressed" Value="True">
-                            <Setter TargetName="border" Property="Background" Value="{StaticResource WindowClosePressedBrush}"/>
-                        </Trigger>
-                    </ControlTemplate.Triggers>
-                </ControlTemplate>
-            </Setter.Value>
-        </Setter>
+        <Style.Triggers>
+            <Trigger Property="IsMouseOver" Value="True">
+                <Setter Property="Background" Value="{StaticResource WindowCloseHoverBrush}"/>
+            </Trigger>
+            <Trigger Property="IsPressed" Value="True">
+                <Setter Property="Background" Value="{StaticResource WindowClosePressedBrush}"/>
+            </Trigger>
+        </Style.Triggers>
     </Style>
 
     <!-- ========== ComboBox 内部 ToggleButton ========== -->
@@ -1161,36 +1051,6 @@
     </Style>
 
     <!-- ========== 导航按钮样式 ========== -->
-    <Style x:Key="NavButton" TargetType="Button">
-        <Setter Property="Background" Value="Transparent"/>
-        <Setter Property="Foreground" Value="{StaticResource TextMutedBrush}"/>
-        <Setter Property="FontSize" Value="{StaticResource FontSizeNavigation}"/>
-        <Setter Property="FontWeight" Value="{StaticResource FontWeightSemiBold}"/>
-        <Setter Property="FontFamily" Value="{StaticResource FontFamilyUI}"/>
-        <Setter Property="Padding" Value="13,10"/>
-        <Setter Property="FocusVisualStyle" Value="{StaticResource ControlFocusVisual}"/>
-        <Setter Property="HorizontalContentAlignment" Value="Left"/>
-        <Setter Property="Cursor" Value="Hand"/>
-        <Setter Property="Template">
-            <Setter.Value>
-                <ControlTemplate TargetType="Button">
-                    <Border x:Name="border"
-                            Background="{TemplateBinding Background}"
-                            CornerRadius="12"
-                            SnapsToDevicePixels="True">
-                        <ContentPresenter HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
-                                          VerticalAlignment="Center"
-                                          Margin="{TemplateBinding Padding}"/>
-                    </Border>
-                    <ControlTemplate.Triggers>
-                        <Trigger Property="IsMouseOver" Value="True">
-                            <Setter TargetName="border" Property="Background" Value="{StaticResource BgHoverBrush}"/>
-                        </Trigger>
-                    </ControlTemplate.Triggers>
-                </ControlTemplate>
-            </Setter.Value>
-        </Setter>
-    </Style>
 
     <!-- ========== Fluent labeled sidebar selection ========== -->
     <Style x:Key="NavRadioButton" TargetType="RadioButton">
@@ -1212,7 +1072,7 @@
                           RenderTransformOrigin="0.5,0.5"
                           SnapsToDevicePixels="True">
                         <Grid.RenderTransform>
-                            <ScaleTransform x:Name="NavScale" ScaleX="1" ScaleY="1"/>
+                            <ScaleTransform x:Name="PressScale" ScaleX="1" ScaleY="1"/>
                         </Grid.RenderTransform>
                         <Border x:Name="border"
                                 Background="{TemplateBinding Background}"
@@ -1244,69 +1104,19 @@
                     </Grid>
                     <ControlTemplate.Triggers>
                         <EventTrigger RoutedEvent="MouseEnter">
-                            <BeginStoryboard>
-                                <Storyboard>
-                                    <DoubleAnimation Storyboard.TargetName="HoverOverlay"
-                                                     Storyboard.TargetProperty="Opacity"
-                                                     To="0.05"
-                                                     Duration="{StaticResource MotionDurationFast}"
-                                                     EasingFunction="{StaticResource MotionEaseOut}"/>
-                                </Storyboard>
-                            </BeginStoryboard>
+                            <BeginStoryboard Storyboard="{StaticResource HoverIn}"/>
                         </EventTrigger>
                         <EventTrigger RoutedEvent="MouseLeave">
-                            <BeginStoryboard>
-                                <Storyboard>
-                                    <DoubleAnimation Storyboard.TargetName="HoverOverlay"
-                                                     Storyboard.TargetProperty="Opacity"
-                                                     To="0"
-                                                     Duration="{StaticResource MotionDurationFast}"
-                                                     EasingFunction="{StaticResource MotionEaseOut}"/>
-                                    <DoubleAnimation Storyboard.TargetName="NavScale"
-                                                     Storyboard.TargetProperty="ScaleX"
-                                                     To="1"
-                                                     Duration="{StaticResource MotionDurationFast}"
-                                                     EasingFunction="{StaticResource MotionEaseOut}"/>
-                                    <DoubleAnimation Storyboard.TargetName="NavScale"
-                                                     Storyboard.TargetProperty="ScaleY"
-                                                     To="1"
-                                                     Duration="{StaticResource MotionDurationFast}"
-                                                     EasingFunction="{StaticResource MotionEaseOut}"/>
-                                </Storyboard>
-                            </BeginStoryboard>
+                            <BeginStoryboard Storyboard="{StaticResource HoverOut}"/>
                         </EventTrigger>
-                        <EventTrigger RoutedEvent="PreviewMouseDown">
-                            <BeginStoryboard>
-                                <Storyboard>
-                                    <DoubleAnimation Storyboard.TargetName="NavScale"
-                                                     Storyboard.TargetProperty="ScaleX"
-                                                     To="0.97"
-                                                     Duration="{StaticResource MotionDurationFast}"
-                                                     EasingFunction="{StaticResource MotionEaseOut}"/>
-                                    <DoubleAnimation Storyboard.TargetName="NavScale"
-                                                     Storyboard.TargetProperty="ScaleY"
-                                                     To="0.97"
-                                                     Duration="{StaticResource MotionDurationFast}"
-                                                     EasingFunction="{StaticResource MotionEaseOut}"/>
-                                </Storyboard>
-                            </BeginStoryboard>
-                        </EventTrigger>
-                        <EventTrigger RoutedEvent="PreviewMouseUp">
-                            <BeginStoryboard>
-                                <Storyboard>
-                                    <DoubleAnimation Storyboard.TargetName="NavScale"
-                                                     Storyboard.TargetProperty="ScaleX"
-                                                     To="1"
-                                                     Duration="{StaticResource MotionDurationFast}"
-                                                     EasingFunction="{StaticResource MotionEaseOut}"/>
-                                    <DoubleAnimation Storyboard.TargetName="NavScale"
-                                                     Storyboard.TargetProperty="ScaleY"
-                                                     To="1"
-                                                     Duration="{StaticResource MotionDurationFast}"
-                                                     EasingFunction="{StaticResource MotionEaseOut}"/>
-                                </Storyboard>
-                            </BeginStoryboard>
-                        </EventTrigger>
+                        <Trigger Property="IsPressed" Value="True">
+                            <Trigger.EnterActions>
+                                <BeginStoryboard Storyboard="{StaticResource PressControl}"/>
+                            </Trigger.EnterActions>
+                            <Trigger.ExitActions>
+                                <BeginStoryboard Storyboard="{StaticResource ReleaseControl}"/>
+                            </Trigger.ExitActions>
+                        </Trigger>
                         <Trigger Property="IsMouseOver" Value="True">
                             <Setter TargetName="border" Property="Background" Value="{StaticResource BgHoverBrush}"/>
                             <Setter Property="Foreground" Value="{StaticResource TextPrimaryBrush}"/>
@@ -1370,9 +1180,6 @@
             <Setter.Value>
                 <ControlTemplate TargetType="RadioButton">
                     <Grid RenderTransformOrigin="0.5,0.5" SnapsToDevicePixels="True">
-                        <Grid.RenderTransform>
-                            <ScaleTransform x:Name="TabScale" ScaleX="1" ScaleY="1"/>
-                        </Grid.RenderTransform>
                         <Border x:Name="border"
                                 Background="{TemplateBinding Background}"
                                 CornerRadius="9"
@@ -1389,36 +1196,10 @@
                     </Grid>
                     <ControlTemplate.Triggers>
                         <EventTrigger RoutedEvent="MouseEnter">
-                            <BeginStoryboard>
-                                <Storyboard>
-                                    <DoubleAnimation Storyboard.TargetName="HoverOverlay"
-                                                     Storyboard.TargetProperty="Opacity"
-                                                     To="0.05"
-                                                     Duration="{StaticResource MotionDurationFast}"
-                                                     EasingFunction="{StaticResource MotionEaseOut}"/>
-                                </Storyboard>
-                            </BeginStoryboard>
+                            <BeginStoryboard Storyboard="{StaticResource HoverIn}"/>
                         </EventTrigger>
                         <EventTrigger RoutedEvent="MouseLeave">
-                            <BeginStoryboard>
-                                <Storyboard>
-                                    <DoubleAnimation Storyboard.TargetName="HoverOverlay"
-                                                     Storyboard.TargetProperty="Opacity"
-                                                     To="0"
-                                                     Duration="{StaticResource MotionDurationFast}"
-                                                     EasingFunction="{StaticResource MotionEaseOut}"/>
-                                    <DoubleAnimation Storyboard.TargetName="TabScale"
-                                                     Storyboard.TargetProperty="ScaleX"
-                                                     To="1"
-                                                     Duration="{StaticResource MotionDurationFast}"
-                                                     EasingFunction="{StaticResource MotionEaseOut}"/>
-                                    <DoubleAnimation Storyboard.TargetName="TabScale"
-                                                     Storyboard.TargetProperty="ScaleY"
-                                                     To="1"
-                                                     Duration="{StaticResource MotionDurationFast}"
-                                                     EasingFunction="{StaticResource MotionEaseOut}"/>
-                                </Storyboard>
-                            </BeginStoryboard>
+                            <BeginStoryboard Storyboard="{StaticResource HoverOut}"/>
                         </EventTrigger>
                         <Trigger Property="IsMouseOver" Value="True">
                             <Setter TargetName="border" Property="Background" Value="{StaticResource BgSurfaceHighBrush}"/>
@@ -1486,6 +1267,7 @@
     </Style>
 
     <Style x:Key="ToolbarIconButton" TargetType="Button" BasedOn="{StaticResource SurfaceButton}">
+        <Setter Property="ContentTemplate" Value="{StaticResource SmallGlyph}"/>
         <Setter Property="Width" Value="{StaticResource ControlHeightSmall}"/>
         <Setter Property="MinWidth" Value="{StaticResource ControlHeightSmall}"/>
         <Setter Property="Height" Value="{StaticResource ControlHeightSmall}"/>
@@ -1494,6 +1276,7 @@
     </Style>
 
     <Style x:Key="ToolbarToggleButton" TargetType="ToggleButton">
+        <Setter Property="ContentTemplate" Value="{StaticResource SmallGlyph}"/>
         <Setter Property="MinWidth" Value="{StaticResource ControlHeightSmall}"/>
         <Setter Property="MinHeight" Value="{StaticResource ControlHeightSmall}"/>
         <Setter Property="Height" Value="{StaticResource ControlHeightSmall}"/>
@@ -1515,43 +1298,19 @@
                             CornerRadius="9"
                             RenderTransformOrigin="0.5,0.5">
                         <Border.RenderTransform>
-                            <ScaleTransform x:Name="ToggleScale" ScaleX="1" ScaleY="1"/>
+                            <ScaleTransform x:Name="PressScale" ScaleX="1" ScaleY="1"/>
                         </Border.RenderTransform>
                         <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
                     </Border>
                     <ControlTemplate.Triggers>
-                        <EventTrigger RoutedEvent="PreviewMouseDown">
-                            <BeginStoryboard>
-                                <Storyboard>
-                                    <DoubleAnimation Storyboard.TargetName="ToggleScale"
-                                                     Storyboard.TargetProperty="ScaleX"
-                                                     To="0.94"
-                                                     Duration="{StaticResource MotionDurationFast}"
-                                                     EasingFunction="{StaticResource MotionEaseOut}"/>
-                                    <DoubleAnimation Storyboard.TargetName="ToggleScale"
-                                                     Storyboard.TargetProperty="ScaleY"
-                                                     To="0.94"
-                                                     Duration="{StaticResource MotionDurationFast}"
-                                                     EasingFunction="{StaticResource MotionEaseOut}"/>
-                                </Storyboard>
-                            </BeginStoryboard>
-                        </EventTrigger>
-                        <EventTrigger RoutedEvent="PreviewMouseUp">
-                            <BeginStoryboard>
-                                <Storyboard>
-                                    <DoubleAnimation Storyboard.TargetName="ToggleScale"
-                                                     Storyboard.TargetProperty="ScaleX"
-                                                     To="1"
-                                                     Duration="{StaticResource MotionDurationFast}"
-                                                     EasingFunction="{StaticResource MotionEaseOut}"/>
-                                    <DoubleAnimation Storyboard.TargetName="ToggleScale"
-                                                     Storyboard.TargetProperty="ScaleY"
-                                                     To="1"
-                                                     Duration="{StaticResource MotionDurationFast}"
-                                                     EasingFunction="{StaticResource MotionEaseOut}"/>
-                                </Storyboard>
-                            </BeginStoryboard>
-                        </EventTrigger>
+                        <Trigger Property="IsPressed" Value="True">
+                            <Trigger.EnterActions>
+                                <BeginStoryboard Storyboard="{StaticResource PressToolbarToggle}"/>
+                            </Trigger.EnterActions>
+                            <Trigger.ExitActions>
+                                <BeginStoryboard Storyboard="{StaticResource ReleaseControl}"/>
+                            </Trigger.ExitActions>
+                        </Trigger>
                         <Trigger Property="IsMouseOver" Value="True">
                             <Setter TargetName="ToggleBorder" Property="Background" Value="{StaticResource BgSurfaceHighestBrush}"/>
                             <Setter TargetName="ToggleBorder" Property="BorderBrush" Value="{StaticResource BorderPrimaryBrush}"/>

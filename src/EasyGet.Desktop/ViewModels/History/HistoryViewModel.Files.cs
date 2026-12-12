@@ -1,8 +1,4 @@
 using System.Diagnostics;
-using System.IO;
-using CommunityToolkit.Mvvm.Input;
-using EasyGet.Models;
-using EasyGet.Services;
 
 namespace EasyGet.ViewModels;
 
@@ -10,184 +6,83 @@ public partial class HistoryViewModel
 {
     public void RefreshStorageStatus()
     {
-        var downloadPath = _configService.Config.DefaultDownloadPath;
-
+        var path = _configService.Config.DefaultDownloadPath;
         _ = Task.Run(() =>
         {
-            var status = DescribeStorageStatus(downloadPath);
-            var percentage = GetStorageFreePercentage(downloadPath);
-            var dispatcher = System.Windows.Application.Current?.Dispatcher;
-            if (dispatcher is null || dispatcher.CheckAccess())
+            var (label, free) = ReadStorage(path);
+            UiDispatcher.Post(() =>
             {
-                StorageStatusText = status;
-                StorageFreePercentage = percentage;
-            }
-            else
-            {
-                dispatcher.InvokeAsync(() =>
-                {
-                    StorageStatusText = status;
-                    StorageFreePercentage = percentage;
-                });
-            }
+                if (path != _configService.Config.DefaultDownloadPath)
+                    return;
+                StorageStatusText = label;
+                StorageFreePercentage = free;
+            });
         });
     }
 
-    private static double GetStorageFreePercentage(string downloadPath)
+    private static (string Label, double Free) ReadStorage(string path)
     {
         try
         {
-            var fullPath = Path.GetFullPath(downloadPath);
-            var root = Path.GetPathRoot(fullPath);
-            if (string.IsNullOrWhiteSpace(root))
-                return 0;
-
-            var drive = new DriveInfo(root);
-            if (!drive.IsReady || drive.TotalSize <= 0)
-                return 0;
-
-            return ((double)drive.AvailableFreeSpace / drive.TotalSize) * 100.0;
-        }
-        catch
-        {
-            return 0;
-        }
-    }
-
-    [RelayCommand]
-    private async Task OpenDirectory(string directory)
-    {
-        if (string.IsNullOrWhiteSpace(directory))
-            return;
-
-        await Task.Run(() =>
-        {
-            try
+            if (Path.GetPathRoot(Path.GetFullPath(path)) is { Length: > 0 } root)
             {
-                if (!Directory.Exists(directory))
-                    return;
-
-                _startProcess(new ProcessStartInfo
+                var drive = new DriveInfo(root);
+                if (drive.IsReady)
                 {
-                    FileName = directory,
-                    UseShellExecute = true
-                });
-            }
-            catch
-            {
-            }
-        });
-    }
-
-    /// <summary>
-    /// 打开文件所在文件夹
-    /// </summary>
-    [RelayCommand]
-    private async Task OpenFolder(string filePath)
-    {
-        if (string.IsNullOrEmpty(filePath)) return;
-
-        // 放到后台线程去查询目录和启动 Explorer，避免卡死 UI 线程
-        await Task.Run(() =>
-        {
-            try
-            {
-                var dir = System.IO.Path.GetDirectoryName(filePath);
-                if (dir != null && System.IO.Directory.Exists(dir))
-                {
-                    _startProcess(CreateOpenFolderStartInfo(filePath));
+                    var free = drive.AvailableFreeSpace;
+                    var total = drive.TotalSize;
+                    return ($"{drive.Name} {FormatAvailableSpace(free)}", total > 0 ? free * 100d / total : 0);
                 }
             }
-            catch { }
-        });
+        }
+        catch (Exception ex) when (ex is IOException or ArgumentException or UnauthorizedAccessException
+                                   or NotSupportedException or System.Security.SecurityException) { }
+        return ("磁盘空间不可用", 0);
     }
 
-    [RelayCommand]
-    private async Task PreviewFile(string filePath)
-    {
-        if (string.IsNullOrWhiteSpace(filePath)) return;
-
-        await Task.Run(() =>
-        {
-            try
-            {
-                var targetPath = MediaPreviewFileResolver.Resolve(filePath);
-                if (!System.IO.File.Exists(targetPath))
-                    return;
-
-                _startProcess(new ProcessStartInfo
-                {
-                    FileName = targetPath,
-                    UseShellExecute = true,
-                    WorkingDirectory = System.IO.Path.GetDirectoryName(targetPath) ?? ""
-                });
-            }
-            catch
-            {
-            }
-        });
-    }
-
-    [RelayCommand(CanExecute = nameof(CanOpenSourceUrl))]
-    private async Task OpenSourceUrl(string url)
-    {
-        if (!CanOpenSourceUrl(url)) return;
-
-        await Task.Run(() =>
-        {
-            try
-            {
-                _startProcess(new ProcessStartInfo
-                {
-                    FileName = url,
-                    UseShellExecute = true
-                });
-            }
-            catch
-            {
-            }
-        });
-    }
-
-    private static bool CanOpenSourceUrl(string url)
-    {
-        return Uri.TryCreate(url, UriKind.Absolute, out var uri)
-            && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps);
-    }
-
-    private static void StartProcess(ProcessStartInfo startInfo)
-    {
-        Process.Start(startInfo);
-    }
-
-    internal static ProcessStartInfo CreateOpenFolderStartInfo(string filePath)
-        => new()
-        {
-            FileName = "explorer.exe",
-            Arguments = $"/select,\"{filePath}\"",
-            UseShellExecute = true
-        };
-
-    private static string DescribeStorageStatus(string downloadPath)
+    // File and network-share probes must stay off the UI thread.
+    private Task OpenAsync(Func<ProcessStartInfo?> resolve) => Task.Run(() =>
     {
         try
         {
-            var fullPath = Path.GetFullPath(downloadPath);
-            var root = Path.GetPathRoot(fullPath);
-            if (string.IsNullOrWhiteSpace(root))
-                return "磁盘空间不可用";
-
-            var drive = new DriveInfo(root);
-            if (!drive.IsReady)
-                return "磁盘空间不可用";
-
-            return $"{drive.Name} {FormatAvailableSpace(drive.AvailableFreeSpace)}";
+            if (resolve() is { } start)
+                _startProcess(start);
         }
-        catch
+        catch (Exception ex)
         {
-            return "磁盘空间不可用";
+            Debug.WriteLine($"[History] Could not open item: {ex.GetType().Name}");
         }
-    }
+    });
+
+    [RelayCommand]
+    private Task OpenDirectory(string directory) => OpenAsync(() =>
+        Directory.Exists(directory) ? new ProcessStartInfo(directory) { UseShellExecute = true } : null);
+
+    [RelayCommand]
+    private Task OpenFolder(string filePath) => OpenAsync(() =>
+        Directory.Exists(Path.GetDirectoryName(filePath)) ? CreateOpenFolderStartInfo(filePath) : null);
+
+    [RelayCommand]
+    private Task PreviewFile(string filePath) => OpenAsync(() =>
+    {
+        var target = MediaPreviewFileResolver.Resolve(filePath);
+        return File.Exists(target) ? new ProcessStartInfo(target)
+        {
+            UseShellExecute = true, WorkingDirectory = Path.GetDirectoryName(target) ?? ""
+        } : null;
+    });
+
+    [RelayCommand(CanExecute = nameof(CanOpenSourceUrl))]
+    private Task OpenSourceUrl(string url) => OpenAsync(() =>
+        CanOpenSourceUrl(url) ? new ProcessStartInfo(url) { UseShellExecute = true } : null);
+
+    private static bool CanOpenSourceUrl(string url) =>
+        Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.Scheme is "http" or "https";
+
+    private static void StartProcess(ProcessStartInfo startInfo) => Process.Start(startInfo);
+
+    internal static ProcessStartInfo CreateOpenFolderStartInfo(string filePath)
+        => new("explorer.exe", $"/select,\"{filePath}\"") { UseShellExecute = true };
 
     internal static string FormatAvailableSpace(long bytes)
         => ByteSizeFormatter.FormatClampZero(bytes, " 可用");

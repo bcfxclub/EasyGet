@@ -1,6 +1,5 @@
-using System.IO;
 using System.Text.Json;
-using EasyGet.Models;
+using static EasyGet.Services.MediaJson;
 
 namespace EasyGet.Services;
 
@@ -57,21 +56,10 @@ internal static class YtDlpMetadataParser
     private static string GetThumbnail(JsonElement root)
     {
         var thumbnail = GetOptionalString(root, "thumbnail");
-        if (!string.IsNullOrWhiteSpace(thumbnail)
-            || !root.TryGetProperty("thumbnails", out var thumbnails)
-            || thumbnails.ValueKind != JsonValueKind.Array)
-        {
+        if (!string.IsNullOrWhiteSpace(thumbnail))
             return thumbnail;
-        }
-
-        foreach (var item in thumbnails.EnumerateArray())
-        {
-            var candidate = GetOptionalString(item, "url");
-            if (!string.IsNullOrWhiteSpace(candidate))
-                thumbnail = candidate;
-        }
-
-        return thumbnail;
+        return root.Objects("thumbnails").Select(t => GetOptionalString(t, "url"))
+            .LastOrDefault(url => !string.IsNullOrWhiteSpace(url)) ?? thumbnail;
     }
 
     private static long GetFileSize(JsonElement root)
@@ -135,49 +123,16 @@ internal static class YtDlpMetadataParser
            && formatId.All(character => char.IsAsciiLetterOrDigit(character)
                                         || character is '.' or '_' or '-');
 
-    private static string GetOptionalString(JsonElement element, string propertyName)
-    {
-        if (element.ValueKind != JsonValueKind.Object
-            || !element.TryGetProperty(propertyName, out var value)
-            || value.ValueKind != JsonValueKind.String)
-        {
-            return "";
-        }
+    private static long GetOptionalInt64(JsonElement element, string name)
+        => element.Field(name) is { ValueKind: JsonValueKind.Number } value && value.TryGetInt64(out var number)
+            ? Math.Max(0, number) : 0;
 
-        return value.GetString() ?? "";
-    }
+    private static int GetOptionalInt32(JsonElement element, string name)
+        => (int)Math.Min(GetOptionalInt64(element, name), int.MaxValue);
 
-    private static long GetOptionalInt64(JsonElement element, string propertyName)
-    {
-        if (element.ValueKind != JsonValueKind.Object
-            || !element.TryGetProperty(propertyName, out var value)
-            || value.ValueKind != JsonValueKind.Number
-            || !value.TryGetInt64(out var number))
-        {
-            return 0;
-        }
-
-        return Math.Max(0, number);
-    }
-
-    private static int GetOptionalInt32(JsonElement element, string propertyName)
-    {
-        var number = GetOptionalInt64(element, propertyName);
-        return number > int.MaxValue ? int.MaxValue : (int)number;
-    }
-
-    private static double GetOptionalDouble(JsonElement element, string propertyName)
-    {
-        if (element.ValueKind != JsonValueKind.Object
-            || !element.TryGetProperty(propertyName, out var value)
-            || value.ValueKind != JsonValueKind.Number
-            || !value.TryGetDouble(out var number))
-        {
-            return 0;
-        }
-
-        return double.IsFinite(number) ? Math.Max(0, number) : 0;
-    }
+    private static double GetOptionalDouble(JsonElement element, string name)
+        => element.Field(name) is { ValueKind: JsonValueKind.Number } value && value.TryGetDouble(out var number)
+           && double.IsFinite(number) ? Math.Max(0, number) : 0;
 
     internal static PlaylistFetchResult ParsePlaylistFetchOutput(
         string standardOutput,
@@ -247,39 +202,31 @@ internal static class YtDlpMetadataParser
         var playlistEntries = new List<PlaylistEntryInfo>();
         var knownEntries = new HashSet<string>(StringComparer.Ordinal);
 
-        if (root.TryGetProperty("entries", out var entries)
-            && entries.ValueKind == JsonValueKind.Array)
+        foreach (var entry in root.Objects("entries"))
         {
-            foreach (var entry in entries.EnumerateArray())
+            var videoUrl = ExtractPlaylistUrl(entry);
+            if (string.IsNullOrWhiteSpace(videoUrl))
+                continue;
+            var index = GetOptionalInt32(entry, "playlist_index");
+            var item = new PlaylistEntryInfo
             {
-                var videoUrl = ExtractPlaylistUrl(entry);
-                if (!string.IsNullOrWhiteSpace(videoUrl))
-                {
-                    var fallbackIndex = playlistEntries.Count + 1;
-                    var originalIndex = GetOptionalInt32(entry, "playlist_index");
-                    var playlistEntry = new PlaylistEntryInfo
-                    {
-                        Id = GetOptionalString(entry, "id").Trim(),
-                        IeKey = GetOptionalString(entry, "ie_key").Trim(),
-                        ExtractorKey = GetOptionalString(entry, "extractor_key").Trim(),
-                        Url = videoUrl,
-                        OriginalTitle = NormalizeMetadataTitle(GetOptionalString(entry, "title")),
-                        OriginalIndex = originalIndex > 0 ? originalIndex : fallbackIndex,
-                        SectionTitle = NormalizeMetadataTitle(
-                            GetOptionalString(entry, "section_title")),
-                        ParentTitle = NormalizeMetadataTitle(
-                            GetOptionalString(entry, "chapter")),
-                        Level = GetOptionalInt32(entry, "level"),
-                        Kind = ResolvePlaylistEntryKind(entry),
-                        Resources = ParsePlaylistResources(entry)
-                    };
-                    if (!knownEntries.Add(playlistEntry.StableKey))
-                        continue;
+                Id = GetOptionalString(entry, "id").Trim(),
+                IeKey = GetOptionalString(entry, "ie_key").Trim(),
+                ExtractorKey = GetOptionalString(entry, "extractor_key").Trim(),
+                Url = videoUrl,
+                OriginalTitle = NormalizeMetadataTitle(GetOptionalString(entry, "title")),
+                OriginalIndex = index > 0 ? index : playlistEntries.Count + 1,
+                SectionTitle = NormalizeMetadataTitle(GetOptionalString(entry, "section_title")),
+                ParentTitle = NormalizeMetadataTitle(GetOptionalString(entry, "chapter")),
+                Level = GetOptionalInt32(entry, "level"),
+                Kind = ResolvePlaylistEntryKind(entry),
+                Resources = ParsePlaylistResources(entry)
+            };
+            if (!knownEntries.Add(item.StableKey))
+                continue;
 
-                    playlistEntries.Add(playlistEntry);
-                    urls.Add(videoUrl);
-                }
-            }
+            playlistEntries.Add(item);
+            urls.Add(videoUrl);
         }
 
         return new PlaylistInfo
@@ -295,56 +242,42 @@ internal static class YtDlpMetadataParser
 
     private static PlaylistEntryKind ResolvePlaylistEntryKind(JsonElement entry)
     {
-        var videoCodec = GetOptionalString(entry, "vcodec");
-        var audioCodec = GetOptionalString(entry, "acodec");
-        if (!string.IsNullOrWhiteSpace(videoCodec)
-            && !string.Equals(videoCodec, "none", StringComparison.OrdinalIgnoreCase))
-        {
+        static bool Present(string codec) => !string.IsNullOrWhiteSpace(codec)
+            && !codec.Equals("none", StringComparison.OrdinalIgnoreCase);
+        if (Present(GetOptionalString(entry, "vcodec")))
             return PlaylistEntryKind.Video;
-        }
-
-        if (!string.IsNullOrWhiteSpace(audioCodec)
-            && !string.Equals(audioCodec, "none", StringComparison.OrdinalIgnoreCase))
-        {
+        if (Present(GetOptionalString(entry, "acodec")))
             return PlaylistEntryKind.Audio;
-        }
-
-        var extension = GetOptionalString(entry, "ext");
-        return string.IsNullOrWhiteSpace(extension)
-            ? PlaylistEntryKind.Unknown
-            : PlaylistEntryKind.Resource;
+        return string.IsNullOrWhiteSpace(GetOptionalString(entry, "ext"))
+            ? PlaylistEntryKind.Unknown : PlaylistEntryKind.Resource;
     }
+
+    private static readonly string[] ResourceLists = ["attachments", "resources", "files"];
 
     private static IReadOnlyList<MediaResourceInfo> ParsePlaylistResources(JsonElement entry)
     {
-        var resources = new List<MediaResourceInfo>();
-        var knownUrls = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var propertyName in new[] { "attachments", "resources", "files" })
+        // Most videos have no attachments. Allocate only when the first valid URL appears.
+        List<MediaResourceInfo>? resources = null;
+        HashSet<string>? known = null;
+        foreach (var field in ResourceLists)
         {
-            if (!entry.TryGetProperty(propertyName, out var items)
-                || items.ValueKind != JsonValueKind.Array)
-            {
+            var array = entry.Field(field);
+            if (array.ValueKind != JsonValueKind.Array)
                 continue;
-            }
-
-            foreach (var item in items.EnumerateArray())
+            foreach (var item in array.EnumerateArray())
             {
-                var resourceUrl = GetOptionalString(item, "url");
-                if (string.IsNullOrWhiteSpace(resourceUrl)
-                    || !IsAbsoluteHttpUrl(resourceUrl)
-                    || !knownUrls.Add(resourceUrl))
-                {
+                var url = GetOptionalString(item, "url");
+                if (!IsAbsoluteHttpUrl(url))
                     continue;
-                }
-
+                known ??= new(StringComparer.OrdinalIgnoreCase);
+                if (!known.Add(url))
+                    continue;
+                resources ??= [];
+                var title = NormalizeMetadataTitle(GetOptionalString(item, "title"));
                 resources.Add(new MediaResourceInfo
                 {
-                    Url = resourceUrl,
-                    Title = NormalizeMetadataTitle(
-                        GetOptionalString(item, "title"))
-                        is { Length: > 0 } title
-                        ? title
-                        : NormalizeMetadataTitle(GetOptionalString(item, "filename")),
+                    Url = url,
+                    Title = title.Length > 0 ? title : NormalizeMetadataTitle(GetOptionalString(item, "filename")),
                     Extension = GetOptionalString(item, "ext").Trim().ToLowerInvariant(),
                     MimeType = GetOptionalString(item, "mime_type").Trim(),
                     Kind = PlaylistEntryKind.Resource,
@@ -352,8 +285,7 @@ internal static class YtDlpMetadataParser
                 });
             }
         }
-
-        return resources;
+        return resources ?? [];
     }
 
     internal static string ExtractPlaylistUrlFromJson(string json)

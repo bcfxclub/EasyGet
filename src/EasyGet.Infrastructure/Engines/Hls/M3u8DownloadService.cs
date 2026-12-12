@@ -1,20 +1,11 @@
-using System.IO;
 using System.Net;
-using System.Net.Http;
-using EasyGet.Models;
 
 namespace EasyGet.Services;
 
-public class M3u8DownloadService
+public class M3u8DownloadService(ConfigService configService, EnvironmentService envService)
 {
-    private readonly ConfigService _configService;
-    private readonly EnvironmentService _envService;
-
-    public M3u8DownloadService(ConfigService configService, EnvironmentService envService)
-    {
-        _configService = configService;
-        _envService = envService;
-    }
+    private readonly ConfigService _configService = configService;
+    private readonly EnvironmentService _envService = envService;
 
     /// <summary>
     /// 判断是否为 m3u8 / m3n8 链接

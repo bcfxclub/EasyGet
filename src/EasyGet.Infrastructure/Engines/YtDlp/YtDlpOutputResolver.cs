@@ -1,6 +1,3 @@
-using System.IO;
-using EasyGet.Models;
-
 namespace EasyGet.Services;
 
 /// <summary>Checks that the completed file belongs to the task and its output directory.</summary>

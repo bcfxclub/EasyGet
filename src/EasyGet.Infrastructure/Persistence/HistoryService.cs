@@ -1,7 +1,5 @@
 using System.Globalization;
-using System.IO;
 using System.Text.Json;
-using EasyGet.Models;
 using Microsoft.Data.Sqlite;
 using static EasyGet.Services.HistorySqlite;
 
@@ -123,8 +121,8 @@ public partial class HistoryService : IDisposable, IQueueHistory, IHistoryReader
 
     private void InitializeDatabase()
     {
-        using var cmd = _connection.CreateCommand();
-        cmd.CommandText = """
+        var db = new HistoryDatabase(_connection);
+        db.Execute("""
             CREATE TABLE IF NOT EXISTS download_history (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 url TEXT NOT NULL,
@@ -142,8 +140,7 @@ public partial class HistoryService : IDisposable, IQueueHistory, IHistoryReader
                 batch_directory TEXT NOT NULL DEFAULT '',
                 folder_id INTEGER NOT NULL DEFAULT 0
             )
-            """;
-        cmd.ExecuteNonQuery();
+            """);
 
         EnsureTableColumns(_connection, "download_history", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
         {
@@ -155,44 +152,18 @@ public partial class HistoryService : IDisposable, IQueueHistory, IHistoryReader
             ["attachment_file_paths"] = "TEXT NOT NULL DEFAULT '[]'"
         });
 
-        using var index = _connection.CreateCommand();
-        index.CommandText = """
+        db.Execute("""
             CREATE INDEX IF NOT EXISTS idx_download_history_download_time_desc
-            ON download_history (download_time DESC)
-            """;
-        index.ExecuteNonQuery();
-
-        using var batchIndex = _connection.CreateCommand();
-        batchIndex.CommandText = """
-            CREATE INDEX IF NOT EXISTS idx_download_history_batch_id
-            ON download_history (batch_id)
-            """;
-        batchIndex.ExecuteNonQuery();
-
-        using var folderTable = _connection.CreateCommand();
-        folderTable.CommandText = """
+                ON download_history (download_time DESC);
+            CREATE INDEX IF NOT EXISTS idx_download_history_batch_id ON download_history (batch_id);
             CREATE TABLE IF NOT EXISTS history_folders (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL COLLATE NOCASE,
                 created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
-            )
-            """;
-        folderTable.ExecuteNonQuery();
-
-        using var folderNameIndex = _connection.CreateCommand();
-        folderNameIndex.CommandText = """
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_history_folders_name
-            ON history_folders (name COLLATE NOCASE)
-            """;
-        folderNameIndex.ExecuteNonQuery();
-
-        using var historyFolderIndex = _connection.CreateCommand();
-        historyFolderIndex.CommandText = """
-            CREATE INDEX IF NOT EXISTS idx_download_history_folder_id
-            ON download_history (folder_id)
-            """;
-        historyFolderIndex.ExecuteNonQuery();
-
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_history_folders_name ON history_folders (name COLLATE NOCASE);
+            CREATE INDEX IF NOT EXISTS idx_download_history_folder_id ON download_history (folder_id);
+            """);
         new CollectionSubscriptionSchema(_connection).Initialize();
     }
 
@@ -203,146 +174,70 @@ public partial class HistoryService : IDisposable, IQueueHistory, IHistoryReader
     {
         ArgumentNullException.ThrowIfNull(history);
 
-        var insertedId = await WithConnectionAsync(async () =>
-        {
-            using var cmd = _connection.CreateCommand();
-            cmd.CommandText = """
-                INSERT INTO download_history (url, title, platform, format, quality, file_size, file_path, attachment_file_paths, download_time, thumbnail_url, batch_id, batch_name, batch_directory, folder_id)
-                VALUES ($url, $title, $platform, $format, $quality, $fileSize, $filePath, $attachmentFilePaths, $downloadTime, $thumbnailUrl, $batchId, $batchName, $batchDirectory, $folderId)
-                RETURNING id
-                """;
-            cmd.Parameters.AddWithValue("$url", NormalizeHistoryText(history.Url));
-            cmd.Parameters.AddWithValue("$title", NormalizeHistoryText(history.Title));
-            cmd.Parameters.AddWithValue("$platform", NormalizeHistoryText(history.Platform));
-            cmd.Parameters.AddWithValue("$format", NormalizeHistoryText(history.Format));
-            cmd.Parameters.AddWithValue("$quality", NormalizeHistoryText(history.Quality));
-            cmd.Parameters.AddWithValue("$fileSize", history.FileSize);
-            cmd.Parameters.AddWithValue("$filePath", NormalizeHistoryText(history.FilePath));
-            cmd.Parameters.AddWithValue("$attachmentFilePaths", SerializeAttachmentFilePaths(history.AttachmentFilePaths));
-            cmd.Parameters.AddWithValue(
-                "$downloadTime",
-                history.DownloadTime.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture));
-            cmd.Parameters.AddWithValue("$thumbnailUrl", NormalizeHistoryText(history.ThumbnailUrl));
-            cmd.Parameters.AddWithValue("$batchId", NormalizeHistoryText(history.BatchId));
-            cmd.Parameters.AddWithValue("$batchName", NormalizeHistoryText(history.BatchName));
-            cmd.Parameters.AddWithValue("$batchDirectory", NormalizeHistoryText(history.BatchDirectory));
-            cmd.Parameters.AddWithValue("$folderId", Math.Max(0, history.FolderId));
-
-            var result = await cmd.ExecuteScalarAsync();
-            return result is long id && id > 0
-                ? id
-                : throw new InvalidOperationException("SQLite did not return a valid history row id.");
-        });
-
-        history.Id = insertedId;
-        NotifyHistoryAdded(history);
-    }
-
-    private void NotifyHistoryAdded(DownloadHistory history)
-    {
-        var handlers = HistoryAdded;
-        if (handlers is null)
-            return;
-
-        foreach (Action<DownloadHistory> handler in handlers.GetInvocationList())
-        {
-            try
-            {
-                handler(history);
-            }
-            catch
-            {
-                // History persistence must not fail because one observer failed.
-            }
-        }
-    }
-
-    private void NotifyHistoryInvalidated()
-    {
-        var handlers = HistoryInvalidated;
-        if (handlers is null)
-            return;
-
-        foreach (Action handler in handlers.GetInvocationList())
-        {
-            try
-            {
-                handler();
-            }
-            catch
-            {
-                // History mutations must not fail because one observer failed.
-            }
-        }
+        var result = await WithConnectionAsync(db => db.Scalar("""
+            INSERT INTO download_history (
+                url, title, platform, format, quality, file_size, file_path, attachment_file_paths,
+                download_time, thumbnail_url, batch_id, batch_name, batch_directory, folder_id)
+            VALUES ($url, $title, $platform, $format, $quality, $size, $file, $attachments,
+                $time, $thumbnail, $batchId, $batchName, $directory, $folder)
+            RETURNING id
+            """,
+            ("$url", history.Url ?? ""), ("$title", history.Title ?? ""), ("$platform", history.Platform ?? ""),
+            ("$format", history.Format ?? ""), ("$quality", history.Quality ?? ""), ("$size", history.FileSize),
+            ("$file", history.FilePath ?? ""), ("$attachments", SerializeAttachmentFilePaths(history.AttachmentFilePaths)),
+            ("$time", FormatTime(history.DownloadTime)), ("$thumbnail", history.ThumbnailUrl ?? ""),
+            ("$batchId", history.BatchId ?? ""), ("$batchName", history.BatchName ?? ""),
+            ("$directory", history.BatchDirectory ?? ""), ("$folder", Math.Max(0, history.FolderId))));
+        history.Id = result is long id && id > 0
+            ? id : throw new InvalidOperationException("SQLite did not return a valid history row id.");
+        EventDelivery.Raise(HistoryAdded, history);
     }
 
     /// <summary>
     /// 获取所有下载记录（按时间倒序）
     /// </summary>
     public Task<List<DownloadHistory>> GetAllAsync(string? searchKeyword = null)
-        => WithConnectionAsync(async () =>
+        => WithConnectionAsync(db =>
         {
-            using var cmd = _connection.CreateCommand();
-
-            if (!string.IsNullOrWhiteSpace(searchKeyword))
-            {
-                cmd.CommandText = $"""
-                    SELECT {HistoryColumns} FROM download_history
-                    WHERE title LIKE $keyword
-                       OR url LIKE $keyword
-                       OR platform LIKE $keyword
-                       OR batch_name LIKE $keyword
-                    ORDER BY download_time DESC, id DESC
-                    """;
-                cmd.Parameters.AddWithValue("$keyword", $"%{searchKeyword}%");
-            }
-            else
-            {
-                cmd.CommandText = $"SELECT {HistoryColumns} FROM download_history ORDER BY download_time DESC, id DESC";
-            }
-
-            var results = new List<DownloadHistory>();
-            using var reader = await cmd.ExecuteReaderAsync();
-            while (await reader.ReadAsync())
-            {
-                var thumbnailUrl = "";
-                try { thumbnailUrl = reader.GetString(reader.GetOrdinal("thumbnail_url")); } catch { }
-
-                results.Add(new DownloadHistory
-                {
-                    Id = ReadNonNegativeInt64(reader, "id"),
-                    Url = ReadString(reader, "url"),
-                    Title = ReadString(reader, "title"),
-                    Platform = ReadString(reader, "platform"),
-                    Format = ReadString(reader, "format"),
-                    Quality = ReadString(reader, "quality"),
-                    FileSize = ReadNonNegativeInt64(reader, "file_size"),
-                    FilePath = ReadString(reader, "file_path"),
-                    AttachmentFilePaths = DeserializeAttachmentFilePaths(ReadString(reader, "attachment_file_paths")),
-                    DownloadTime = ParseDownloadTime(ReadString(reader, "download_time")),
-                    ThumbnailUrl = thumbnailUrl,
-                    BatchId = ReadString(reader, "batch_id"),
-                    BatchName = ReadString(reader, "batch_name"),
-                    BatchDirectory = ReadString(reader, "batch_directory"),
-                    FolderId = ReadNonNegativeInt64(reader, "folder_id")
-                });
-            }
-
-            return results;
+            const string query = $"SELECT {HistoryColumns} FROM download_history";
+            const string order = " ORDER BY download_time DESC, id DESC";
+            const string filter = " WHERE title LIKE $key OR url LIKE $key OR platform LIKE $key OR batch_name LIKE $key";
+            return string.IsNullOrWhiteSpace(searchKeyword)
+                ? db.Query(query + order, ReadHistory)
+                : db.Query(query + filter + order, ReadHistory, ("$key", $"%{searchKeyword}%"));
         });
+
+    // The SELECT list is fixed by HistoryColumns even for migrated databases.
+    private static DownloadHistory ReadHistory(SqliteDataReader reader) => new()
+    {
+        Id = ReadNonNegativeInt64(reader, 0),
+        Url = ReadString(reader, 1),
+        Title = ReadString(reader, 2),
+        Platform = ReadString(reader, 3),
+        Format = ReadString(reader, 4),
+        Quality = ReadString(reader, 5),
+        FileSize = ReadNonNegativeInt64(reader, 6),
+        FilePath = ReadString(reader, 7),
+        AttachmentFilePaths = DeserializeAttachmentFilePaths(ReadString(reader, 8)),
+        DownloadTime = ParseDownloadTime(ReadString(reader, 9)),
+        ThumbnailUrl = ReadString(reader, 10),
+        BatchId = ReadString(reader, 11),
+        BatchName = ReadString(reader, 12),
+        BatchDirectory = ReadString(reader, 13),
+        FolderId = ReadNonNegativeInt64(reader, 14)
+    };
 
     /// <summary>
     /// Reads only the paths needed by the move-target picker, without materializing
     /// every history record or decoding its attachment JSON.
     /// </summary>
     internal Task<IReadOnlyList<string>> GetKnownDirectoriesAsync()
-        => WithConnectionAsync<IReadOnlyList<string>>(async () =>
+        => WithConnectionAsync<IReadOnlyList<string>>(db =>
         {
-            using var cmd = _connection.CreateCommand();
-            cmd.CommandText = "SELECT DISTINCT batch_directory, file_path FROM download_history";
+            using var cmd = db.Command("SELECT batch_directory, file_path FROM download_history");
             var directories = new HashSet<string>(PathComparer);
-            using var reader = await cmd.ExecuteReaderAsync();
-            while (await reader.ReadAsync())
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
             {
                 var batchDirectory = ReadString(reader, 0);
                 var directory = string.IsNullOrWhiteSpace(batchDirectory)
@@ -359,10 +254,30 @@ public partial class HistoryService : IDisposable, IQueueHistory, IHistoryReader
     /// Gets previously used collection directories, ordered by their latest download.
     /// </summary>
     public Task<List<ExistingCollectionFolder>> GetExistingCollectionFoldersAsync()
-        => WithConnectionAsync(async () =>
+        => WithConnectionAsync(db =>
         {
-            var folders = await ReadPersistedCollectionFoldersAsync();
-            folders.AddRange(await ReadLegacyCollectionFoldersAsync());
+            var folders = db.Query("""
+                WITH ranked AS (
+                    SELECT batch_id, batch_directory, batch_name, download_time,
+                           ROW_NUMBER() OVER (
+                               PARTITION BY batch_id, batch_directory
+                               ORDER BY TRIM(COALESCE(batch_name, '')) <> '' DESC, download_time DESC, id DESC
+                           ) AS name_rank
+                    FROM download_history
+                    WHERE TRIM(COALESCE(batch_id, '')) <> '' AND TRIM(COALESCE(batch_directory, '')) <> ''
+                )
+                SELECT batch_id, batch_directory, COUNT(*), MAX(download_time),
+                       MAX(batch_name) FILTER (WHERE name_rank = 1 AND TRIM(batch_name) <> '')
+                FROM ranked GROUP BY batch_id, batch_directory
+                """, row => new ExistingCollectionFolder
+            {
+                BatchId = ReadString(row, 0),
+                Directory = ReadString(row, 1),
+                ExistingItemCount = (int)Math.Min(int.MaxValue, ReadNonNegativeInt64(row, 2)),
+                LastDownloadTime = ParseDownloadTime(ReadString(row, 3)),
+                Name = ReadString(row, 4)
+            });
+            folders.AddRange(ReadLegacyCollectionFolders(db));
             return folders
                 .OrderByDescending(folder => folder.LastDownloadTime)
                 .ThenBy(folder => folder.Name, StringComparer.CurrentCultureIgnoreCase)
@@ -370,150 +285,69 @@ public partial class HistoryService : IDisposable, IQueueHistory, IHistoryReader
                 .ToList();
         });
 
-    private async Task<List<ExistingCollectionFolder>> ReadPersistedCollectionFoldersAsync()
+    private static IEnumerable<ExistingCollectionFolder> ReadLegacyCollectionFolders(HistoryDatabase db)
     {
-        using var cmd = _connection.CreateCommand();
-        cmd.CommandText = """
-            WITH ranked_history AS (
-                SELECT
-                    id,
-                    batch_id,
-                    batch_directory,
-                    download_time,
-                    COUNT(*) OVER (
-                        PARTITION BY batch_id, batch_directory
-                    ) AS existing_item_count,
-                    ROW_NUMBER() OVER (
-                        PARTITION BY batch_id, batch_directory
-                        ORDER BY download_time DESC, id DESC
-                    ) AS latest_row_rank,
-                    FIRST_VALUE(
-                        CASE
-                            WHEN TRIM(COALESCE(batch_name, '')) <> '' THEN batch_name
-                            ELSE ''
-                        END
-                    ) OVER (
-                        PARTITION BY batch_id, batch_directory
-                        ORDER BY
-                            CASE WHEN TRIM(COALESCE(batch_name, '')) <> '' THEN 0 ELSE 1 END,
-                            download_time DESC,
-                            id DESC
-                    ) AS latest_non_empty_name
-                FROM download_history
-                WHERE TRIM(COALESCE(batch_id, '')) <> ''
-                  AND TRIM(COALESCE(batch_directory, '')) <> ''
-            )
-            SELECT
-                batch_id,
-                latest_non_empty_name AS batch_name,
-                batch_directory,
-                existing_item_count,
-                download_time AS last_download_time
-            FROM ranked_history
-            WHERE latest_row_rank = 1
-            """;
-
-        var folders = new List<ExistingCollectionFolder>();
-        using var reader = await cmd.ExecuteReaderAsync();
-        while (await reader.ReadAsync())
-        {
-            folders.Add(new ExistingCollectionFolder
-            {
-                BatchId = ReadString(reader, "batch_id"),
-                Name = ReadString(reader, "batch_name"),
-                Directory = ReadString(reader, "batch_directory"),
-                ExistingItemCount = (int)Math.Min(
-                    int.MaxValue,
-                    ReadNonNegativeInt64(reader, "existing_item_count")),
-                LastDownloadTime = ParseDownloadTime(ReadString(reader, "last_download_time"))
-            });
-        }
-
-        return folders;
-    }
-
-    private async Task<List<ExistingCollectionFolder>> ReadLegacyCollectionFoldersAsync()
-    {
-        using var cmd = _connection.CreateCommand();
-        cmd.CommandText = """
+        using var cmd = db.Command("""
             SELECT url, title, file_path, download_time
             FROM download_history
-            WHERE TRIM(COALESCE(batch_id, '')) = ''
-              AND TRIM(COALESCE(batch_directory, '')) = ''
+            WHERE TRIM(COALESCE(batch_id, '')) = '' AND TRIM(COALESCE(batch_directory, '')) = ''
             ORDER BY download_time DESC, id DESC
-            """;
+            """);
 
-        var candidates = new List<LegacyCollectionHistory>();
-        using (var reader = await cmd.ExecuteReaderAsync())
+        // Keep only the latest metadata and first meaningful title per directory.
+        var groups = new Dictionary<string, Dictionary<string, LegacyFolder>>(StringComparer.Ordinal);
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
         {
-            while (await reader.ReadAsync())
-            {
-                var url = ReadString(reader, "url");
-                if (!BatchDownloadOrganizer.TryDescribeCollectionUrl(
-                        url,
-                        out var collectionKey,
-                        out var displayName))
-                {
-                    continue;
-                }
-
-                var directory = BatchDownloadOrganizer.ResolveOutputDirectory(
-                    ReadString(reader, "file_path"));
-                if (string.IsNullOrWhiteSpace(directory))
-                    continue;
-
-                candidates.Add(new LegacyCollectionHistory(
-                    collectionKey,
-                    displayName,
-                    url,
-                    ReadString(reader, "title"),
-                    directory,
-                    ParseDownloadTime(ReadString(reader, "download_time"))));
-            }
-        }
-
-        var folders = new List<ExistingCollectionFolder>();
-        foreach (var collectionGroup in candidates.GroupBy(
-                     candidate => candidate.CollectionKey,
-                     StringComparer.Ordinal))
-        {
-            if (collectionGroup.Count() < 2)
+            var url = ReadString(reader, 0);
+            if (!BatchDownloadOrganizer.TryDescribeCollectionUrl(url, out var key, out var displayName))
                 continue;
-
-            foreach (var directoryGroup in collectionGroup.GroupBy(
-                         candidate => candidate.Directory,
-                         PathComparer))
-            {
-                var latest = directoryGroup
-                    .OrderByDescending(candidate => candidate.DownloadTime)
-                    .First();
-                var inferredName = directoryGroup
-                    .Select(candidate => CollectionNamingService.TryExtractCollectionTitle(
-                        candidate.Title,
-                        out var title)
-                        ? title
-                        : "")
-                    .FirstOrDefault(title => !string.IsNullOrWhiteSpace(title));
-                var name = string.IsNullOrWhiteSpace(inferredName)
-                    ? latest.DisplayName
-                    : inferredName;
-                folders.Add(new ExistingCollectionFolder
-                {
-                    BatchId = BatchDownloadOrganizer.CreateBatchId(latest.Url, name),
-                    Name = name,
-                    Directory = latest.Directory,
-                    ExistingItemCount = directoryGroup.Count(),
-                    LastDownloadTime = latest.DownloadTime
-                });
-            }
+            var directory = BatchDownloadOrganizer.ResolveOutputDirectory(ReadString(reader, 2));
+            if (string.IsNullOrWhiteSpace(directory))
+                continue;
+            if (!groups.TryGetValue(key, out var directories))
+                groups.Add(key, directories = new(PathComparer));
+            if (!directories.TryGetValue(directory, out var folder))
+                directories.Add(directory, folder = new());
+            folder.Count++;
+            var time = ParseDownloadTime(ReadString(reader, 3));
+            if (folder.Count == 1 || time > folder.Latest)
+                (folder.Latest, folder.Url, folder.Name, folder.Directory) = (time, url, displayName, directory);
+            if (string.IsNullOrWhiteSpace(folder.Title)
+                && CollectionNamingService.TryExtractCollectionTitle(ReadString(reader, 1), out var title))
+                folder.Title = title;
         }
 
-        return folders;
+        foreach (var directories in groups.Values)
+        {
+            if (directories.Count == 1 && directories.Values.First().Count == 1)
+                continue;
+            foreach (var folder in directories.Values)
+            {
+                var name = string.IsNullOrWhiteSpace(folder.Title) ? folder.Name : folder.Title;
+                yield return new ExistingCollectionFolder
+                {
+                    BatchId = BatchDownloadOrganizer.CreateBatchId(folder.Url, name),
+                    Name = name,
+                    Directory = folder.Directory,
+                    ExistingItemCount = folder.Count,
+                    LastDownloadTime = folder.Latest
+                };
+            }
+        }
     }
 
-    private static DateTime ParseDownloadTime(string value)
+    private sealed class LegacyFolder
     {
-        return DateTime.TryParseExact(
+        public int Count;
+        public DateTime Latest;
+        public string Url = "", Name = "", Directory = "", Title = "";
+    }
+
+    private static string FormatTime(DateTime time)
+        => time.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+
+    private static DateTime ParseDownloadTime(string value) => DateTime.TryParseExact(
             value,
             "yyyy-MM-dd HH:mm:ss",
             CultureInfo.InvariantCulture,
@@ -521,17 +355,13 @@ public partial class HistoryService : IDisposable, IQueueHistory, IHistoryReader
             out var parsed)
             ? parsed
             : DateTime.MinValue;
-    }
-
-    private static string NormalizeHistoryText(string? value)
-        => value ?? string.Empty;
 
     private static string SerializeAttachmentFilePaths(IEnumerable<string>? attachmentFilePaths)
         => JsonSerializer.Serialize(NormalizeAttachmentFilePaths(attachmentFilePaths));
 
     private static List<string> DeserializeAttachmentFilePaths(string? value)
     {
-        if (string.IsNullOrWhiteSpace(value))
+        if (value == "[]" || string.IsNullOrWhiteSpace(value))
             return [];
 
         try
@@ -545,199 +375,88 @@ public partial class HistoryService : IDisposable, IQueueHistory, IHistoryReader
         }
     }
 
-    private static List<string> NormalizeAttachmentFilePaths(IEnumerable<string>? attachmentFilePaths)
-    {
-        var normalized = new List<string>();
-        if (attachmentFilePaths is null)
-            return normalized;
-
-        foreach (var rawPath in attachmentFilePaths)
-        {
-            if (string.IsNullOrWhiteSpace(rawPath))
-                continue;
-
-            var path = rawPath.Trim();
-            if (!normalized.Contains(path, StringComparer.Ordinal))
-                normalized.Add(path);
-        }
-
-        return normalized;
-    }
+    private static List<string> NormalizeAttachmentFilePaths(IEnumerable<string>? paths)
+        => paths?.Where(path => !string.IsNullOrWhiteSpace(path)).Select(path => path.Trim())
+            .Distinct(StringComparer.Ordinal).ToList() ?? [];
 
     /// <summary>
     /// 清空所有历史记录
     /// </summary>
-    public async Task ClearAllAsync()
-    {
-        var changed = await WithConnectionAsync(async () =>
-        {
-            using var cmd = _connection.CreateCommand();
-            cmd.CommandText = "DELETE FROM download_history";
-            return await cmd.ExecuteNonQueryAsync() > 0;
-        });
-        if (changed)
-            NotifyHistoryInvalidated();
-    }
+    public Task ClearAllAsync() => ChangeHistoryAsync("DELETE FROM download_history");
 
     /// <summary>
     /// 删除单条记录
     /// </summary>
-    public async Task DeleteAsync(long id)
-    {
-        var changed = await WithConnectionAsync(async () =>
-        {
-            using var cmd = _connection.CreateCommand();
-            cmd.CommandText = "DELETE FROM download_history WHERE id = $id";
-            cmd.Parameters.AddWithValue("$id", id);
-            return await cmd.ExecuteNonQueryAsync() > 0;
-        });
-        if (changed)
-            NotifyHistoryInvalidated();
-    }
+    public Task DeleteAsync(long id)
+        => ChangeHistoryAsync("DELETE FROM download_history WHERE id = $id", ("$id", id));
 
-    public Task<int> GetCountAsync()
-        => WithConnectionAsync(async () =>
-        {
-            using var cmd = _connection.CreateCommand();
-            cmd.CommandText = "SELECT COUNT(*) FROM download_history";
-            var result = await cmd.ExecuteScalarAsync();
-            return result is long count
-                ? (int)Math.Min(int.MaxValue, Math.Max(0, count))
-                : 0;
-        });
+    public Task<int> GetCountAsync() => CountAsync("SELECT COUNT(*) FROM download_history");
 
     public Task<int> GetUnfiledCountAsync()
-        => WithConnectionAsync(async () =>
-        {
-            using var cmd = _connection.CreateCommand();
-            cmd.CommandText = "SELECT COUNT(*) FROM download_history WHERE folder_id = 0";
-            var result = await cmd.ExecuteScalarAsync();
-            return result is long count
-                ? (int)Math.Min(int.MaxValue, Math.Max(0, count))
-                : 0;
-        });
+        => CountAsync("SELECT COUNT(*) FROM download_history WHERE folder_id = 0");
+
+    private Task<int> CountAsync(string sql)
+        => WithConnectionAsync(db => db.Scalar(sql) is long count ? (int)Math.Clamp(count, 0, int.MaxValue) : 0);
 
     public Task<List<HistoryFolder>> GetFoldersAsync()
-        => WithConnectionAsync(async () =>
+        => WithConnectionAsync(db => db.Query("""
+            SELECT f.id, f.name, f.created_at, COUNT(h.id)
+            FROM history_folders f LEFT JOIN download_history h ON h.folder_id = f.id
+            GROUP BY f.id, f.name, f.created_at
+            ORDER BY f.created_at ASC, f.id ASC
+            """, row => new HistoryFolder
         {
-            using var cmd = _connection.CreateCommand();
-            cmd.CommandText = """
-                SELECT f.id, f.name, f.created_at, COUNT(h.id) AS item_count
-                FROM history_folders f
-                LEFT JOIN download_history h ON h.folder_id = f.id
-                GROUP BY f.id, f.name, f.created_at
-                ORDER BY f.created_at ASC, f.id ASC
-                """;
-
-            var folders = new List<HistoryFolder>();
-            using var reader = await cmd.ExecuteReaderAsync();
-            while (await reader.ReadAsync())
-            {
-                folders.Add(new HistoryFolder
-                {
-                    Id = ReadNonNegativeInt64(reader, "id"),
-                    Name = ReadString(reader, "name"),
-                    CreatedAt = ParseDownloadTime(ReadString(reader, "created_at")),
-                    ItemCount = (int)Math.Min(int.MaxValue, ReadNonNegativeInt64(reader, "item_count"))
-                });
-            }
-
-            return folders;
-        });
+            Id = ReadNonNegativeInt64(row, 0),
+            Name = ReadString(row, 1),
+            CreatedAt = ParseDownloadTime(ReadString(row, 2)),
+            ItemCount = (int)Math.Min(int.MaxValue, ReadNonNegativeInt64(row, 3))
+        }));
 
     public async Task<HistoryFolder> CreateFolderAsync(string name)
     {
         var normalizedName = NormalizeFolderName(name);
         var createdAt = DateTime.Now;
-        var id = await WithConnectionAsync(async () =>
-        {
-            using var cmd = _connection.CreateCommand();
-            cmd.CommandText = """
-                INSERT INTO history_folders (name, created_at)
-                VALUES ($name, $createdAt);
-                SELECT last_insert_rowid();
-                """;
-            cmd.Parameters.AddWithValue("$name", normalizedName);
-            cmd.Parameters.AddWithValue(
-                "$createdAt",
-                createdAt.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture));
-            var result = await cmd.ExecuteScalarAsync();
-            return result is long value
-                ? value
-                : Convert.ToInt64(result, CultureInfo.InvariantCulture);
-        });
-        return new HistoryFolder { Id = id, Name = normalizedName, CreatedAt = createdAt };
+        var result = await WithConnectionAsync(db => db.Scalar(
+            "INSERT INTO history_folders (name, created_at) VALUES ($name, $time) RETURNING id",
+            ("$name", normalizedName), ("$time", FormatTime(createdAt))));
+        return new HistoryFolder { Id = Convert.ToInt64(result, CultureInfo.InvariantCulture), Name = normalizedName, CreatedAt = createdAt };
     }
 
     public async Task RenameFolderAsync(long folderId, string name)
     {
         if (folderId <= 0)
             return;
-
         var normalizedName = NormalizeFolderName(name);
-        await WithConnectionAsync(async () =>
-        {
-            using var cmd = _connection.CreateCommand();
-            cmd.CommandText = "UPDATE history_folders SET name = $name WHERE id = $id";
-            cmd.Parameters.AddWithValue("$name", normalizedName);
-            cmd.Parameters.AddWithValue("$id", folderId);
-            await cmd.ExecuteNonQueryAsync();
-        });
+        await WithConnectionAsync(db => db.Execute("UPDATE history_folders SET name = $name WHERE id = $id",
+            ("$name", normalizedName), ("$id", folderId)));
     }
 
     public async Task DeleteFolderAsync(long folderId)
     {
         if (folderId <= 0)
             return;
-
-        await WithConnectionAsync(async () =>
+        await WithConnectionAsync(db => db.InTransaction(tx =>
         {
-            using var transaction = _connection.BeginTransaction();
-            using (var unfile = _connection.CreateCommand())
-            {
-                unfile.Transaction = transaction;
-                unfile.CommandText = "UPDATE download_history SET folder_id = 0 WHERE folder_id = $id";
-                unfile.Parameters.AddWithValue("$id", folderId);
-                await unfile.ExecuteNonQueryAsync();
-            }
-
-            using (var delete = _connection.CreateCommand())
-            {
-                delete.Transaction = transaction;
-                delete.CommandText = "DELETE FROM history_folders WHERE id = $id";
-                delete.Parameters.AddWithValue("$id", folderId);
-                await delete.ExecuteNonQueryAsync();
-            }
-
-            transaction.Commit();
-        });
+            tx.Execute("UPDATE download_history SET folder_id = 0 WHERE folder_id = $id", ("$id", folderId));
+            return tx.Execute("DELETE FROM history_folders WHERE id = $id", ("$id", folderId));
+        }));
     }
+
+    // Bind the entire selection at once without hitting SQLite's SQL variable limit.
+    private const string SelectedIds = " WHERE id IN (SELECT value FROM json_each($ids))";
 
     public async Task MoveToFolderAsync(IEnumerable<long> historyIds, long folderId)
     {
         var ids = NormalizeHistoryIds(historyIds);
         if (ids.Count == 0 || folderId < 0)
             return;
-
-        await WithConnectionAsync(async () =>
+        await WithConnectionAsync(db => db.InTransaction(tx =>
         {
-            if (folderId > 0 && !await FolderExistsCoreAsync(folderId))
+            if (folderId > 0 && tx.Scalar("SELECT 1 FROM history_folders WHERE id = $id", ("$id", folderId)) is null)
                 throw new InvalidOperationException("目标整理文件夹不存在。");
-
-            using var transaction = _connection.BeginTransaction();
-            using var cmd = _connection.CreateCommand();
-            cmd.Transaction = transaction;
-            cmd.CommandText = "UPDATE download_history SET folder_id = $folderId WHERE id = $id";
-            var folderParameter = cmd.Parameters.Add("$folderId", SqliteType.Integer);
-            var idParameter = cmd.Parameters.Add("$id", SqliteType.Integer);
-            folderParameter.Value = folderId;
-            foreach (var id in ids)
-            {
-                idParameter.Value = id;
-                await cmd.ExecuteNonQueryAsync();
-            }
-            transaction.Commit();
-        });
+            return tx.Execute("UPDATE download_history SET folder_id = $folder" + SelectedIds,
+                ("$folder", folderId), ("$ids", JsonSerializer.Serialize(ids)));
+        }));
     }
 
     public async Task MoveToDirectoryGroupAsync(
@@ -765,77 +484,24 @@ public partial class HistoryService : IDisposable, IQueueHistory, IHistoryReader
         if (string.IsNullOrWhiteSpace(normalizedName))
             normalizedName = "本地文件夹";
 
-        var changed = await WithConnectionAsync(async () =>
-        {
-            var updatedCount = 0;
-            using var transaction = _connection.BeginTransaction();
-            using var cmd = _connection.CreateCommand();
-            cmd.Transaction = transaction;
-            cmd.CommandText = """
-                UPDATE download_history
-                SET folder_id = 0,
-                    batch_id = $batchId,
-                    batch_name = $batchName,
-                    batch_directory = $batchDirectory
-                WHERE id = $id
-                """;
-            cmd.Parameters.AddWithValue("$batchId", batchId.Trim());
-            cmd.Parameters.AddWithValue("$batchName", normalizedName);
-            cmd.Parameters.AddWithValue("$batchDirectory", fullDirectory);
-            var idParameter = cmd.Parameters.Add("$id", SqliteType.Integer);
-            foreach (var id in ids)
-            {
-                idParameter.Value = id;
-                updatedCount += await cmd.ExecuteNonQueryAsync();
-            }
-            transaction.Commit();
-            return updatedCount > 0;
-        });
-
-        if (changed)
-            NotifyHistoryInvalidated();
+        await ChangeHistoryAsync("""
+            UPDATE download_history SET folder_id = 0, batch_id = $batchId,
+                batch_name = $batchName, batch_directory = $directory
+            """ + SelectedIds, ("$batchId", batchId.Trim()), ("$batchName", normalizedName),
+            ("$directory", fullDirectory), ("$ids", JsonSerializer.Serialize(ids)));
     }
 
     public async Task DeleteManyAsync(IEnumerable<long> historyIds)
     {
         var ids = NormalizeHistoryIds(historyIds);
-        if (ids.Count == 0)
-            return;
-
-        var changed = await WithConnectionAsync(async () =>
-        {
-            var deletedCount = 0;
-            using var transaction = _connection.BeginTransaction();
-            using var cmd = _connection.CreateCommand();
-            cmd.Transaction = transaction;
-            cmd.CommandText = "DELETE FROM download_history WHERE id = $id";
-            var idParameter = cmd.Parameters.Add("$id", SqliteType.Integer);
-            foreach (var id in ids)
-            {
-                idParameter.Value = id;
-                deletedCount += await cmd.ExecuteNonQueryAsync();
-            }
-            transaction.Commit();
-            return deletedCount > 0;
-        });
-
-        if (changed)
-            NotifyHistoryInvalidated();
-    }
-
-    private async Task<bool> FolderExistsCoreAsync(long folderId)
-    {
-        using var cmd = _connection.CreateCommand();
-        cmd.CommandText = "SELECT 1 FROM history_folders WHERE id = $id LIMIT 1";
-        cmd.Parameters.AddWithValue("$id", folderId);
-        return await cmd.ExecuteScalarAsync() is not null;
+        if (ids.Count > 0)
+            await ChangeHistoryAsync("DELETE FROM download_history" + SelectedIds, ("$ids", JsonSerializer.Serialize(ids)));
     }
 
     private static List<long> NormalizeHistoryIds(IEnumerable<long> historyIds)
-        => historyIds
+        => [.. historyIds
             .Where(id => id > 0)
-            .Distinct()
-            .ToList();
+            .Distinct()];
 
     private static string NormalizeFolderName(string? value)
     {
@@ -848,24 +514,19 @@ public partial class HistoryService : IDisposable, IQueueHistory, IHistoryReader
     }
 
     /// <summary>删除同一批量/合集任务的全部历史记录</summary>
-    public async Task DeleteBatchAsync(string batchId)
+    public Task DeleteBatchAsync(string batchId)
+        => string.IsNullOrWhiteSpace(batchId) ? Task.CompletedTask
+            : ChangeHistoryAsync("DELETE FROM download_history WHERE batch_id = $batch", ("$batch", batchId.Trim()));
+
+    private async Task ChangeHistoryAsync(string sql, params (string Name, object? Value)[] bindings)
     {
-        if (string.IsNullOrWhiteSpace(batchId))
-            return;
-
-        var changed = await WithConnectionAsync(async () =>
-        {
-            using var cmd = _connection.CreateCommand();
-            cmd.CommandText = "DELETE FROM download_history WHERE batch_id = $batchId";
-            cmd.Parameters.AddWithValue("$batchId", batchId.Trim());
-            return await cmd.ExecuteNonQueryAsync() > 0;
-        });
-
-        if (changed)
-            NotifyHistoryInvalidated();
+        if (await WithConnectionAsync(db => db.Execute(sql, bindings)) > 0)
+            EventDelivery.Raise(HistoryInvalidated);
     }
 
-    private async Task WithConnectionAsync(Func<Task> operation)
+    // Microsoft.Data.Sqlite executes database operations synchronously. Only acquiring the
+    // queue gate is asynchronous. Release it before invoking observers that can re-enter.
+    private async Task<T> WithConnectionAsync<T>(Func<HistoryDatabase, T> operation)
     {
         ArgumentNullException.ThrowIfNull(operation);
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
@@ -874,38 +535,13 @@ public partial class HistoryService : IDisposable, IQueueHistory, IHistoryReader
         try
         {
             ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-            await operation();
+            return operation(new HistoryDatabase(_connection));
         }
         finally
         {
             _connectionGate.Release();
         }
     }
-
-    private async Task<T> WithConnectionAsync<T>(Func<Task<T>> operation)
-    {
-        ArgumentNullException.ThrowIfNull(operation);
-        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-
-        await _connectionGate.WaitAsync();
-        try
-        {
-            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-            return await operation();
-        }
-        finally
-        {
-            _connectionGate.Release();
-        }
-    }
-
-    private sealed record LegacyCollectionHistory(
-        string CollectionKey,
-        string DisplayName,
-        string Url,
-        string Title,
-        string Directory,
-        DateTime DownloadTime);
 
     public void Dispose()
     {

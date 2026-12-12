@@ -1,10 +1,9 @@
-using System.IO;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
-using EasyGet.Models;
+using System.Text.Json.Serialization.Metadata;
 using EasyGet.Services.Cookies;
 
 namespace EasyGet.Services;
@@ -127,23 +126,7 @@ public class ConfigService : IAppSettings
         if (!changed)
             return normalizedPath;
 
-        var handlers = DefaultDownloadPathChanged;
-        if (handlers is null)
-            return normalizedPath;
-
-        foreach (Action<string> handler in handlers.GetInvocationList())
-        {
-            try
-            {
-                handler(normalizedPath);
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine(
-                    $"[ConfigService] Download path subscriber failed: {ex.Message}");
-            }
-        }
-
+        EventDelivery.Raise(DefaultDownloadPathChanged, normalizedPath);
         return normalizedPath;
     }
 
@@ -163,17 +146,14 @@ public class ConfigService : IAppSettings
                 DownloadDirectories.AreEqual(existing, normalizedPath)))
         {
             _config.CollectionDirectories.Add(normalizedPath);
-            InvokeSafely(CollectionDirectoriesChanged, "collection directories");
+            EventDelivery.Raise(CollectionDirectoriesChanged);
         }
 
         if (DownloadDirectories.AreEqual(_config.SelectedCollectionDirectory, normalizedPath))
             return normalizedPath;
 
         _config.SelectedCollectionDirectory = normalizedPath;
-        InvokeSafely(
-            SelectedCollectionDirectoryChanged,
-            normalizedPath,
-            "download destination");
+        EventDelivery.Raise(SelectedCollectionDirectoryChanged, normalizedPath);
         return normalizedPath;
     }
 
@@ -195,7 +175,7 @@ public class ConfigService : IAppSettings
         if (!_config.CollectionDirectories.Any(existing => DownloadDirectories.AreEqual(existing, normalizedPath)))
         {
             _config.CollectionDirectories.Add(normalizedPath);
-            InvokeSafely(CollectionDirectoriesChanged, "collection directories");
+            EventDelivery.Raise(CollectionDirectoriesChanged);
         }
 
         return await SaveAsync(cancellationToken);
@@ -441,11 +421,9 @@ public class ConfigService : IAppSettings
 
             plaintext = Encoding.UTF8.GetBytes(originalJson);
             encrypted = _migrationProtector.Protect(plaintext);
-            await WriteBytesAtomicallyAsync(
-                Path.Combine(_configDir, "config.cookie-migration.backup.bin"),
-                encrypted,
-                restrictToCurrentUser: true,
-                cancellationToken);
+            await StorageFiles.SaveAsync(
+                Path.Combine(_configDir, "config.cookie-migration.backup.bin"), encrypted,
+                cancellationToken, CookieFilePermissions.RestrictToCurrentUser);
 
             _config.CookieContent = "";
             _config.LegacyCookiePlatform = "";
@@ -496,13 +474,28 @@ public class ConfigService : IAppSettings
         return dir;
     }
 
-    private static string SerializeWithoutPlaintextCookie(AppConfig config)
+    private static readonly JsonSerializerOptions PublicSettingsJson = CreatePublicSettingsJson();
+
+    private static JsonSerializerOptions CreatePublicSettingsJson()
     {
-        var root = JsonSerializer.SerializeToNode(config, JsonOptions) as JsonObject
-                   ?? throw new JsonException("The application config could not be serialized.");
-        root["cookieContent"] = "";
-        root["legacyCookiePlatform"] = "";
-        return root.ToJsonString(JsonOptions);
+        var resolver = new DefaultJsonTypeInfoResolver();
+        resolver.Modifiers.Add(type =>
+        {
+            if (type.Type != typeof(AppConfig))
+                return;
+            foreach (var property in type.Properties)
+                if (property.Name is "cookieContent" or "legacyCookiePlatform")
+                    property.Get = static _ => "";
+        });
+        return new JsonSerializerOptions(JsonOptions) { TypeInfoResolver = resolver };
+    }
+
+    private static byte[] SerializeWithoutPlaintextCookie(AppConfig config)
+    {
+        var json = JsonSerializer.SerializeToUtf8Bytes(config, PublicSettingsJson);
+        if (JsonSerializer.Deserialize<AppConfig>(json, JsonOptions) is null)
+            throw new JsonException("The serialized application config is empty.");
+        return json;
     }
 
     private async Task PersistConfigFilesCoreAsync(
@@ -512,7 +505,6 @@ public class ConfigService : IAppSettings
     {
         cancellationToken.ThrowIfCancellationRequested();
         var configJson = SerializeWithoutPlaintextCookie(_config);
-        ValidateSerializedConfig(configJson);
 
         var primary = createBackupFromPrimary
             ? await TryReadConfigAsync(_configFile, cancellationToken)
@@ -526,23 +518,16 @@ public class ConfigService : IAppSettings
                     primary))
             {
                 var backupJson = SerializeWithoutPlaintextCookie(primary.Config);
-                ValidateSerializedConfig(backupJson);
-                await WriteTextAtomicallyAsync(_backupFile, backupJson, cancellationToken);
+                await StorageFiles.SaveAsync(_backupFile, backupJson, cancellationToken);
             }
         }
         else if (ensureBackup
                  && await TryReadConfigAsync(_backupFile, cancellationToken) is null)
         {
-            await WriteTextAtomicallyAsync(_backupFile, configJson, cancellationToken);
+            await StorageFiles.SaveAsync(_backupFile, configJson, cancellationToken);
         }
 
-        await WriteTextAtomicallyAsync(_configFile, configJson, cancellationToken);
-    }
-
-    private static void ValidateSerializedConfig(string json)
-    {
-        if (JsonSerializer.Deserialize<AppConfig>(json, JsonOptions) is null)
-            throw new JsonException("The serialized application config is empty.");
+        await StorageFiles.SaveAsync(_configFile, configJson, cancellationToken);
     }
 
     private static async Task<ConfigCandidate?> TryReadConfigAsync(
@@ -555,35 +540,22 @@ public class ConfigService : IAppSettings
                 return null;
 
             var json = await File.ReadAllTextAsync(path, cancellationToken);
-            var config = JsonSerializer.Deserialize<AppConfig>(json, JsonOptions);
+            using var document = JsonDocument.Parse(json);
+            var config = document.RootElement.Deserialize<AppConfig>(JsonOptions);
             if (config is null)
                 return null;
-
-            var hasExplicitVersion = false;
-            var explicitVersion = 0;
-            using var document = JsonDocument.Parse(json);
-            if (document.RootElement.ValueKind == JsonValueKind.Object)
+            foreach (var property in document.RootElement.EnumerateObject())
             {
-                foreach (var property in document.RootElement.EnumerateObject())
-                {
-                    if (!string.Equals(
-                            property.Name,
-                            "configVersion",
-                            StringComparison.OrdinalIgnoreCase))
-                    {
-                        continue;
-                    }
-
-                    hasExplicitVersion = true;
-                    if (property.Value.ValueKind == JsonValueKind.Number)
-                        property.Value.TryGetInt32(out explicitVersion);
-                    else if (property.Value.ValueKind == JsonValueKind.String)
-                        int.TryParse(property.Value.GetString(), out explicitVersion);
-                    break;
-                }
+                if (!property.Name.Equals("configVersion", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                var version = 0;
+                if (property.Value.ValueKind == JsonValueKind.Number)
+                    property.Value.TryGetInt32(out version);
+                else if (property.Value.ValueKind == JsonValueKind.String)
+                    int.TryParse(property.Value.GetString(), out version);
+                return new ConfigCandidate(config, true, version);
             }
-
-            return new ConfigCandidate(config, hasExplicitVersion, explicitVersion);
+            return new ConfigCandidate(config, false, 0);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -619,6 +591,65 @@ public class ConfigService : IAppSettings
         return primary;
     }
 
+    // Import only the validated, portable fields. Never reload the whole file
+    // over live login state, the window placement or pending local preferences.
+    internal async Task RestoreSettingsAsync(JsonObject safe, Func<Task<JsonObject>> readLocal,
+        Func<JsonObject, Task> commit, CancellationToken token)
+    {
+        await _saveGate.WaitAsync(token);
+        try
+        {
+            await using var configLock = await AcquireConfigLockAsync(token);
+            var local = await readLocal();
+            var keys = safe.Select(pair => pair.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            keys.Add("configVersion");
+            foreach (var key in local.Select(pair => pair.Key).Where(keys.Contains).ToArray())
+                local.Remove(key);
+            foreach (var (name, value) in safe)
+                local[name] = value?.DeepClone();
+
+            // Apply legacy migrations before assigning today's schema version.
+            // Otherwise a newer config.backup.json wins at the next startup.
+            var candidate = local.Deserialize<AppConfig>(JsonOptions)
+                ?? throw new InvalidDataException("无法读取恢复后的应用设置。");
+            if (candidate.ConfigVersion > AppConfig.CurrentConfigVersion ||
+                (await TryReadConfigAsync(_backupFile, token))?.ExplicitVersion > AppConfig.CurrentConfigVersion)
+                throw new InvalidDataException("设置来自更高版本的 EasyGet，请先更新应用。");
+            NormalizeRuntimeConfig(candidate);
+            // Match ReadSnapshotCoreAsync's fail-closed policy when the primary
+            // config went missing. Restoring media must never re-enable credentials.
+            var allowSessions = _config.AgentUseLocalSessions && candidate.AgentUseLocalSessions
+                && (File.Exists(_configFile) || !File.Exists(_backupFile));
+            if (!allowSessions && candidate.AgentUseLocalSessions)
+                local["agentUseLocalSessions"] = false;
+            if (!_config.SmartCookieEnabled && candidate.SmartCookieEnabled)
+                local["smartCookieEnabled"] = false;
+            var fields = JsonOptions.GetTypeInfo(typeof(AppConfig)).Properties
+                .Where(p => keys.Contains(p.Name) && p.Get != null && p.Set != null).ToArray();
+            foreach (var field in fields)
+                local[field.Name] = JsonSerializer.SerializeToNode(field.Get!(candidate), field.PropertyType, JsonOptions);
+
+            await commit(local);
+            // From this point the database and settings have both been committed.
+            // Publish synchronously before a waiting save can observe stale values.
+            foreach (var field in fields)
+                field.Set!(_config, field.Get!(candidate));
+            _config.AgentUseLocalSessions &= allowSessions;
+            _config.SmartCookieEnabled &= candidate.SmartCookieEnabled;
+        }
+        finally
+        {
+            _saveGate.Release();
+        }
+
+        if (safe.ContainsKey("defaultDownloadPath"))
+            EventDelivery.Raise(DefaultDownloadPathChanged, _config.DefaultDownloadPath);
+        if (safe.ContainsKey("collectionDirectories"))
+            EventDelivery.Raise(CollectionDirectoriesChanged);
+        if (safe.ContainsKey("selectedCollectionDirectory"))
+            EventDelivery.Raise(SelectedCollectionDirectoryChanged, _config.SelectedCollectionDirectory);
+    }
+
     private async Task<FileStream> AcquireConfigLockAsync(
         CancellationToken cancellationToken)
     {
@@ -649,69 +680,6 @@ public class ConfigService : IAppSettings
         throw new IOException("Timed out while waiting to save the application config.", lastError);
     }
 
-    private static Task WriteTextAtomicallyAsync(
-        string destinationPath,
-        string content,
-        CancellationToken cancellationToken)
-        => WriteBytesAtomicallyAsync(
-            destinationPath,
-            new UTF8Encoding(encoderShouldEmitUTF8Identifier: false).GetBytes(content),
-            restrictToCurrentUser: false,
-            cancellationToken);
-
-    private static async Task WriteBytesAtomicallyAsync(
-        string destinationPath,
-        byte[] content,
-        bool restrictToCurrentUser,
-        CancellationToken cancellationToken)
-    {
-        var directory = Path.GetDirectoryName(destinationPath)
-                        ?? throw new ArgumentException(
-                            "A destination directory is required.",
-                            nameof(destinationPath));
-        Directory.CreateDirectory(directory);
-        var temporaryPath = Path.Combine(
-            directory,
-            $".{Path.GetFileName(destinationPath)}.{Guid.NewGuid():N}.tmp");
-
-        try
-        {
-            await using (var stream = new FileStream(
-                             temporaryPath,
-                             FileMode.CreateNew,
-                             FileAccess.Write,
-                             FileShare.None,
-                             bufferSize: 4096,
-                             FileOptions.Asynchronous | FileOptions.WriteThrough))
-            {
-                await stream.WriteAsync(content, cancellationToken);
-                await stream.FlushAsync(cancellationToken);
-                stream.Flush(flushToDisk: true);
-            }
-
-            if (restrictToCurrentUser)
-                CookieFilePermissions.RestrictToCurrentUser(temporaryPath);
-            File.Move(temporaryPath, destinationPath, overwrite: true);
-        }
-        finally
-        {
-            TryDeleteTemporaryFile(temporaryPath);
-        }
-    }
-
-    private static void TryDeleteTemporaryFile(string path)
-    {
-        try
-        {
-            File.Delete(path);
-        }
-        catch (Exception ex) when (ex is IOException
-                                   or UnauthorizedAccessException
-                                   or System.Security.SecurityException)
-        {
-        }
-    }
-
     private static void TryEnsureDownloadDirectory(string path)
     {
         try
@@ -729,15 +697,7 @@ public class ConfigService : IAppSettings
         }
     }
 
-    private sealed class ConfigCandidate(
-        AppConfig config,
-        bool hasExplicitVersion,
-        int explicitVersion)
-    {
-        public AppConfig Config { get; } = config;
-        public bool HasExplicitVersion { get; } = hasExplicitVersion;
-        public int ExplicitVersion { get; } = explicitVersion;
-    }
+    private sealed record ConfigCandidate(AppConfig Config, bool HasExplicitVersion, int ExplicitVersion);
 
     internal static void NormalizeRuntimeConfig(AppConfig config)
     {
@@ -754,47 +714,6 @@ public class ConfigService : IAppSettings
 
     internal static string NormalizeDouyinTemplate(string? value)
         => DouyinOptions.NormalizeTemplate(value);
-
-    private static void InvokeSafely(Action? handlers, string eventName)
-    {
-        if (handlers is null)
-            return;
-
-        foreach (Action handler in handlers.GetInvocationList())
-        {
-            try
-            {
-                handler();
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine(
-                    $"[ConfigService] {eventName} subscriber failed: {ex.Message}");
-            }
-        }
-    }
-
-    private static void InvokeSafely(
-        Action<string>? handlers,
-        string value,
-        string eventName)
-    {
-        if (handlers is null)
-            return;
-
-        foreach (Action<string> handler in handlers.GetInvocationList())
-        {
-            try
-            {
-                handler(value);
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine(
-                    $"[ConfigService] {eventName} subscriber failed: {ex.Message}");
-            }
-        }
-    }
 
     private static string NormalizeLegacyCookiePlatform(string? value)
     {

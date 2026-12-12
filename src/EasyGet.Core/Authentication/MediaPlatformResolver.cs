@@ -31,147 +31,56 @@ public sealed record MediaPlatformDefinition(
 
 public static class MediaPlatformResolver
 {
-    private static readonly MediaPlatformDefinition InvalidDefinition = CreateDefinition(
-        "generic",
-        "通用网站",
-        "about:blank",
-        Array.Empty<string>());
+    private static readonly MediaPlatformDefinition Invalid = new("generic", "通用网站", new("about:blank"), []);
 
-    private static readonly PlatformRegistration[] Platforms =
-    {
-        Register(
-            CreateDefinition(
-                "youtube",
-                "YouTube",
-                "https://accounts.google.com/ServiceLogin?service=youtube",
-                new[] { "youtube.com", "google.com" }),
-            "youtube.com",
-            "youtu.be"),
-        Register(
-            CreateDefinition(
-                "bilibili",
-                "哔哩哔哩",
-                "https://passport.bilibili.com/login",
-                new[] { "bilibili.com" },
-                anonymousFirst: false),
-            "bilibili.com",
-            "b23.tv"),
-        Register(
-            CreateDefinition(
-                "douyin",
-                "抖音",
-                "https://www.douyin.com/",
-                new[] { "douyin.com", "iesdouyin.com" }),
-            "douyin.com",
-            "iesdouyin.com"),
-        Register(
-            CreateDefinition(
-                "tiktok",
-                "TikTok",
-                "https://www.tiktok.com/login",
-                new[] { "tiktok.com" }),
-            "tiktok.com"),
-        Register(
-            CreateDefinition(
-                "twitter",
-                "X / Twitter",
-                "https://x.com/i/flow/login",
-                new[] { "x.com", "twitter.com" }),
-            "x.com",
-            "twitter.com"),
-        Register(
-            CreateDefinition(
-                "instagram",
-                "Instagram",
-                "https://www.instagram.com/accounts/login/",
-                new[] { "instagram.com" }),
-            "instagram.com"),
-        Register(
-            CreateDefinition(
-                "facebook",
-                "Facebook",
-                "https://www.facebook.com/login",
-                new[] { "facebook.com" }),
-            "facebook.com"),
-        Register(
-            CreateDefinition(
-                "kuaishou",
-                "快手",
-                "https://www.kuaishou.com/",
-                new[] { "kuaishou.com" }),
-            "kuaishou.com"),
-        Register(
-            CreateDefinition(
-                "xiaohongshu",
-                "小红书",
-                "https://www.xiaohongshu.com/",
-                new[] { "xiaohongshu.com", "xhslink.com" }),
-            "xiaohongshu.com",
-            "xhslink.com"),
-        Register(
-            CreateDefinition(
-                "weibo",
-                "微博",
-                "https://weibo.com/login.php",
-                new[] { "weibo.com" }),
-            "weibo.com"),
-        Register(
-            CreateDefinition(
-                "twitch",
-                "Twitch",
-                "https://www.twitch.tv/login",
-                new[] { "twitch.tv" }),
-            "twitch.tv")
-    };
+    // A redirect host may identify the service without being a cookie domain.
+    // Keep those two allowlists separate from display-only directory aliases.
+    private static readonly Registration[] Platforms =
+    [
+        Register("youtube", "YouTube", "https://accounts.google.com/ServiceLogin?service=youtube",
+            ["youtube.com", "youtu.be"], cookies: ["youtube.com", "google.com"]),
+        Register("bilibili", "哔哩哔哩", "https://passport.bilibili.com/login",
+            ["bilibili.com", "b23.tv"], cookies: ["bilibili.com"], anonymousFirst: false),
+        Register("douyin", "抖音", "https://www.douyin.com/", ["douyin.com", "iesdouyin.com"]),
+        Register("tiktok", "TikTok", "https://www.tiktok.com/login", ["tiktok.com"]),
+        Register("twitter", "X / Twitter", "https://x.com/i/flow/login", ["x.com", "twitter.com"]),
+        Register("instagram", "Instagram", "https://www.instagram.com/accounts/login/", ["instagram.com"]),
+        Register("facebook", "Facebook", "https://www.facebook.com/login", ["facebook.com"]),
+        Register("kuaishou", "快手", "https://www.kuaishou.com/", ["kuaishou.com"]),
+        Register("xiaohongshu", "小红书", "https://www.xiaohongshu.com/", ["xiaohongshu.com", "xhslink.com"]),
+        Register("weibo", "微博", "https://weibo.com/login.php", ["weibo.com"]),
+        Register("twitch", "Twitch", "https://www.twitch.tv/login", ["twitch.tv"])
+    ];
+
+    private sealed record Registration(MediaPlatformDefinition Definition, string[] Hosts);
+
+    private static Registration Register(string id, string name, string login, string[] hosts,
+        string[]? cookies = null, bool anonymousFirst = true)
+        => new(new(id, name, new Uri(login), Array.AsReadOnly(cookies ?? hosts), anonymousFirst), hosts);
 
     public static IReadOnlyList<MediaPlatformDefinition> KnownPlatforms { get; } =
-        Array.AsReadOnly(Platforms.Select(platform => platform.Definition).ToArray());
+        Array.AsReadOnly(Platforms.Select(p => p.Definition).ToArray());
+
+    internal static MediaPlatformDefinition? FindByHost(string host)
+    {
+        foreach (var platform in Platforms)
+            foreach (var domain in platform.Hosts)
+                if (HostMatches(host, domain))
+                    return platform.Definition;
+        return null;
+    }
 
     public static MediaPlatformDefinition Resolve(string url)
     {
         if (!Uri.TryCreate(url, UriKind.Absolute, out var uri)
-            || (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps)
-            || string.IsNullOrWhiteSpace(uri.Host))
-        {
-            return InvalidDefinition;
-        }
+            || uri.Scheme is not ("http" or "https") || uri.Host.Length == 0)
+            return Invalid;
 
-        foreach (var platform in Platforms)
-        {
-            if (platform.Hosts.Any(domain => HostMatches(uri.Host, domain)))
-                return platform.Definition;
-        }
-
-        return new MediaPlatformDefinition(
-            "generic",
-            uri.Host,
-            new Uri($"{uri.GetComponents(UriComponents.SchemeAndServer, UriFormat.UriEscaped)}/"),
-            Array.AsReadOnly(new[] { uri.Host }));
+        return FindByHost(uri.Host) ?? new MediaPlatformDefinition("generic", uri.Host,
+            new Uri(uri.GetComponents(UriComponents.SchemeAndServer, UriFormat.UriEscaped) + "/"), Array.AsReadOnly([uri.Host]));
     }
 
     public static bool HostMatches(string host, string domain)
-        => host.Equals(domain, StringComparison.OrdinalIgnoreCase)
-           || host.EndsWith($".{domain}", StringComparison.OrdinalIgnoreCase);
-
-    private static MediaPlatformDefinition CreateDefinition(
-        string id,
-        string displayName,
-        string loginUri,
-        string[] cookieDomains,
-        bool anonymousFirst = true)
-        => new(
-            id,
-            displayName,
-            new Uri(loginUri),
-            Array.AsReadOnly(cookieDomains),
-            anonymousFirst);
-
-    private static PlatformRegistration Register(
-        MediaPlatformDefinition definition,
-        params string[] hosts)
-        => new(definition, hosts);
-
-    private sealed record PlatformRegistration(
-        MediaPlatformDefinition Definition,
-        IReadOnlyList<string> Hosts);
+        => host.EndsWith(domain, StringComparison.OrdinalIgnoreCase)
+            && (host.Length == domain.Length || host[host.Length - domain.Length - 1] == '.');
 }

@@ -212,9 +212,14 @@ public class XiaohongshuImageDownloadServiceTests
             Path.Combine("src", "EasyGet.Infrastructure", "Engines", "Xiaohongshu", "XiaohongshuImageDownloadService.cs")));
 
         Assert.Contains("ImageDownloadBufferSize", source, StringComparison.Ordinal);
-        Assert.Contains("ArrayPool<byte>.Shared.Rent(ImageDownloadBufferSize)", source, StringComparison.Ordinal);
-        Assert.Contains("ArrayPool<byte>.Shared.Return(buffer)", source, StringComparison.Ordinal);
-        Assert.Contains("new FileStream(outputPath, FileMode.Create, FileAccess.Write, FileShare.None, ImageDownloadBufferSize, useAsync: true)", source, StringComparison.Ordinal);
+        Assert.Contains("HttpTransferStream.CopyAsync(", source, StringComparison.Ordinal);
+        var transfer = File.ReadAllText(TestRepositoryPaths.GetRootPath(
+            Path.Combine("src", "EasyGet.Infrastructure", "Engines", "Http", "HttpTransferStream.cs")));
+        Assert.Contains("ArrayPool<byte>.Shared.Rent(bufferSize)", transfer, StringComparison.Ordinal);
+        Assert.Contains("ArrayPool<byte>.Shared.Return(buffer)", transfer, StringComparison.Ordinal);
+        Assert.DoesNotContain("new byte[bufferSize]", transfer, StringComparison.Ordinal);
+        Assert.Contains("FileMode.CreateNew, FileAccess.Write", source, StringComparison.Ordinal);
+        Assert.Contains("FileShare.None, ImageDownloadBufferSize, useAsync: true", source, StringComparison.Ordinal);
         Assert.DoesNotContain("new byte[64 * 1024]", source, StringComparison.Ordinal);
     }
 
@@ -273,6 +278,79 @@ public class XiaohongshuImageDownloadServiceTests
             server.ReleaseImages();
             if (Directory.Exists(outputDirectory))
                 Directory.Delete(outputDirectory, recursive: true);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task InterruptedAlbum_PublishesNothingAndRetriesWithOriginalNames(bool cancel)
+    {
+        using var root = new TestDirectory();
+        using var server = new ConcurrentImageNoteServer(2, serveFirstImmediately: true);
+        using var cancellation = new CancellationTokenSource();
+        var service = new XiaohongshuImageDownloadService(new ConfigService(root.Path("config")));
+        var task = new DownloadTask { Url = server.NoteUrl, OutputDirectory = root.Path("output") };
+        var firstSaved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var progress = new Progress<DownloadProgress>(value =>
+        {
+            if (value.Downloaded > 0)
+                firstSaved.TrySetResult();
+        });
+
+        var attempt = service.TryDownloadAsync(task, progress, ct: cancellation.Token);
+        await firstSaved.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var album = root.Path("output", "并发下载测试-abc123");
+        Assert.False(Directory.Exists(album));
+        Assert.Empty(task.OutputFilePaths);
+
+        if (cancel)
+        {
+            cancellation.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => attempt.WaitAsync(TimeSpan.FromSeconds(5)));
+            server.ReleaseImages();
+        }
+        else
+        {
+            server.ReleaseImages(failNext: true);
+            Assert.False(await attempt.WaitAsync(TimeSpan.FromSeconds(5)));
+        }
+
+        Assert.Empty(Directory.EnumerateFileSystemEntries(task.OutputDirectory));
+        Assert.Empty(task.OutputFilePaths);
+        Assert.True(await service.TryDownloadAsync(task).WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal([Path.Combine(album, "1.jpg"), Path.Combine(album, "2.jpg")], task.OutputFilePaths);
+        Assert.Equal(task.OutputFilePaths, Directory.GetFiles(album).Order());
+        Assert.Equal(album, Assert.Single(Directory.GetFileSystemEntries(task.OutputDirectory)));
+    }
+
+    [Fact]
+    public async Task ConcurrentAlbums_NeverMergeIntoOrOverwriteExistingFolders()
+    {
+        using var root = new TestDirectory();
+        using var server = new ConcurrentImageNoteServer(2);
+        var service = new XiaohongshuImageDownloadService(new ConfigService(root.Path("config")));
+        var output = root.Path("output");
+        var existing = Directory.CreateDirectory(root.Path("output", "并发下载测试-abc123"));
+        var original = Path.Combine(existing.FullName, "1.jpg");
+        await File.WriteAllTextAsync(original, "original");
+        var tasks = Enumerable.Range(0, 2)
+            .Select(_ => new DownloadTask { Url = server.NoteUrl, OutputDirectory = output }).ToArray();
+
+        server.ReleaseImages();
+        var results = await Task.WhenAll(tasks.Select(task => service.TryDownloadAsync(task)))
+            .WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.All(results, success => Assert.True(success));
+        Assert.Equal("original", await File.ReadAllTextAsync(original));
+        Assert.Equal(original, Assert.Single(Directory.GetFiles(existing.FullName)));
+        Assert.Equal(3, Directory.GetFileSystemEntries(output).Length);
+        Assert.NotEqual(Path.GetDirectoryName(tasks[0].OutputFilePath), Path.GetDirectoryName(tasks[1].OutputFilePath));
+        foreach (var task in tasks)
+        {
+            var published = Assert.Single(task.OutputFilePaths.Select(Path.GetDirectoryName).Distinct());
+            Assert.NotEqual(existing.FullName, published);
+            Assert.Equal(["1.jpg", "2.jpg"], task.OutputFilePaths.Select(Path.GetFileName));
+            Assert.All(task.OutputFilePaths, path => Assert.True(File.Exists(path)));
         }
     }
 
@@ -342,6 +420,8 @@ public class XiaohongshuImageDownloadServiceTests
         private readonly Task _serverTask;
         private readonly int _imageCount;
         private readonly bool _blockNoteResponse;
+        private readonly bool _serveFirstImmediately;
+        private int _failNext;
         private int _startedImageRequests;
 
         public string BaseUrl { get; }
@@ -349,10 +429,11 @@ public class XiaohongshuImageDownloadServiceTests
         public Task AllImageRequestsStarted => _allImageRequestsStarted.Task;
         public Task NoteRequestStarted => _noteRequestStarted.Task;
 
-        public ConcurrentImageNoteServer(int imageCount, bool blockNoteResponse = false)
+        public ConcurrentImageNoteServer(int imageCount, bool blockNoteResponse = false, bool serveFirstImmediately = false)
         {
             _imageCount = imageCount;
             _blockNoteResponse = blockNoteResponse;
+            _serveFirstImmediately = serveFirstImmediately;
             _listener = new TcpListener(IPAddress.Loopback, 0);
             _listener.Start();
 
@@ -361,7 +442,11 @@ public class XiaohongshuImageDownloadServiceTests
             _serverTask = Task.Run(ServeAsync);
         }
 
-        public void ReleaseImages() => _releaseImages.TrySetResult();
+        public void ReleaseImages(bool failNext = false)
+        {
+            if (failNext) Interlocked.Exchange(ref _failNext, 1);
+            _releaseImages.TrySetResult();
+        }
 
         private async Task ServeAsync()
         {
@@ -409,8 +494,11 @@ public class XiaohongshuImageDownloadServiceTests
                     if (Interlocked.Increment(ref _startedImageRequests) == _imageCount)
                         _allImageRequestsStarted.TrySetResult();
 
-                    await _releaseImages.Task.WaitAsync(_cts.Token);
-                    await WriteTextResponseAsync(stream, "image-bytes", "image/jpeg", _cts.Token);
+                    if (!_serveFirstImmediately || path != "/image/1.jpg")
+                        await _releaseImages.Task.WaitAsync(_cts.Token);
+                    var fail = Interlocked.Exchange(ref _failNext, 0) != 0;
+                    await WriteTextResponseAsync(stream, "image-bytes", "image/jpeg", _cts.Token,
+                        fail ? "503 Service Unavailable" : "200 OK");
                     return;
                 }
 

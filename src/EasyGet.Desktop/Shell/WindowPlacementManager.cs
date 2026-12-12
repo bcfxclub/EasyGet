@@ -2,7 +2,6 @@ using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Interop;
 using System.Windows.Threading;
-using EasyGet.Models;
 
 namespace EasyGet.Services;
 
@@ -68,9 +67,9 @@ internal sealed class WindowPlacementManager : IDisposable
             return;
         }
 
-        var workArea = SystemParameters.WorkArea;
-        _window.Left = workArea.Left + Math.Max(0, (workArea.Width - _window.Width) / 2);
-        _window.Top = workArea.Top + Math.Max(0, (workArea.Height - _window.Height) / 2);
+        var center = Center(SystemParameters.WorkArea, _window.Width, _window.Height);
+        _window.Left = center.X;
+        _window.Top = center.Y;
     }
 
     public void InitializeSource()
@@ -154,47 +153,41 @@ internal sealed class WindowPlacementManager : IDisposable
     {
         ArgumentNullException.ThrowIfNull(workAreas);
 
-        var validWorkAreas = workAreas.Where(IsUsableBounds).ToArray();
-        if (validWorkAreas.Length == 0)
-            return requestedBounds;
-
-        if (!IsUsableBounds(fallbackWorkArea))
-            fallbackWorkArea = validWorkAreas[0];
-
-        dpiScale = double.IsFinite(dpiScale) && dpiScale > 0 ? dpiScale : 1;
-        if (IsUsableBounds(requestedBounds))
+        dpiScale = IsFinitePositive(dpiScale) ? dpiScale : 1;
+        var draggable = DraggableTitleBar(requestedBounds, dpiScale);
+        var first = Rect.Empty;
+        foreach (var area in workAreas)
         {
-            var leftInset = Math.Min(requestedBounds.Width, SidebarWidth * dpiScale);
-            var rightInset = Math.Min(
-                Math.Max(0, requestedBounds.Width - leftInset),
-                WindowControlsWidth * dpiScale);
-            var draggableWidth = Math.Max(
-                0,
-                requestedBounds.Width - leftInset - rightInset);
-            var draggableTitleBar = new Rect(
-                requestedBounds.Left + leftInset,
-                requestedBounds.Top,
-                draggableWidth,
-                Math.Min(requestedBounds.Height, TitleBarHeight * dpiScale));
+            if (!IsUsableBounds(area))
+                continue;
+            if (first.IsEmpty)
+                first = area;
+            var visible = Rect.Intersect(draggable, area);
+            if (visible.IsEmpty || visible.Width < MinimumVisibleTitleBarWidth * dpiScale
+                || visible.Height < MinimumVisibleTitleBarHeight * dpiScale)
+                continue;
 
-            foreach (var workArea in validWorkAreas)
-            {
-                var visibleTitleBar = Rect.Intersect(draggableTitleBar, workArea);
-                if (!visibleTitleBar.IsEmpty
-                    && visibleTitleBar.Width >= MinimumVisibleTitleBarWidth * dpiScale
-                    && visibleTitleBar.Height >= MinimumVisibleTitleBarHeight * dpiScale)
-                {
-                    return fitOversizedBounds
-                           && (requestedBounds.Width > workArea.Width
-                               || requestedBounds.Height > workArea.Height)
-                        ? FitAndCenter(requestedBounds, workArea, dpiScale)
-                        : requestedBounds;
-                }
-            }
+            return fitOversizedBounds && (requestedBounds.Width > area.Width || requestedBounds.Height > area.Height)
+                ? FitAndCenter(requestedBounds, area, dpiScale) : requestedBounds;
         }
 
-        return FitAndCenter(requestedBounds, fallbackWorkArea, dpiScale);
+        if (first.IsEmpty)
+            return requestedBounds;
+        return FitAndCenter(requestedBounds, IsUsableBounds(fallbackWorkArea) ? fallbackWorkArea : first, dpiScale);
     }
+
+    private static Rect DraggableTitleBar(Rect bounds, double scale)
+    {
+        if (!IsUsableBounds(bounds))
+            return Rect.Empty;
+        var left = Math.Min(bounds.Width, SidebarWidth * scale);
+        var width = Math.Max(0, bounds.Width - left - WindowControlsWidth * scale);
+        return new Rect(bounds.Left + left, bounds.Top, width, Math.Min(bounds.Height, TitleBarHeight * scale));
+    }
+
+    private static Point Center(Rect area, double width, double height)
+        => new(area.Left + Math.Max(0, (area.Width - width) / 2),
+               area.Top + Math.Max(0, (area.Height - height) / 2));
 
     private static Rect FitAndCenter(
         Rect requestedBounds,
@@ -209,9 +202,7 @@ internal sealed class WindowPlacementManager : IDisposable
             : Models.WindowState.DefaultHeight * dpiScale;
         var width = Math.Min(requestedWidth, workArea.Width);
         var height = Math.Min(requestedHeight, workArea.Height);
-        var left = workArea.Left + Math.Max(0, (workArea.Width - width) / 2);
-        var top = workArea.Top + Math.Max(0, (workArea.Height - height) / 2);
-        return new Rect(left, top, width, height);
+        return new Rect(Center(workArea, width, height), new Size(width, height));
     }
 
     private bool ApplyStoredNativePlacement()
@@ -369,36 +360,25 @@ internal sealed class WindowPlacementManager : IDisposable
         out IReadOnlyList<Rect> workAreas,
         out Rect primaryWorkArea)
     {
-        var discovered = new List<(Rect WorkArea, bool IsPrimary)>();
-        MonitorEnumProc callback = (monitor, _, _, _) =>
+        var discovered = new List<Rect>();
+        var primary = Rect.Empty;
+        bool Collect(IntPtr monitor, IntPtr dc, IntPtr bounds, IntPtr data)
         {
-            var info = new MonitorInfo
+            var info = new MonitorInfo { Size = (uint)Marshal.SizeOf<MonitorInfo>() };
+            if (GetMonitorInfo(monitor, ref info) && IsUsableNativeRect(info.WorkArea))
             {
-                Size = (uint)Marshal.SizeOf<MonitorInfo>()
-            };
-            if (GetMonitorInfo(monitor, ref info))
-            {
-                discovered.Add((
-                    info.WorkArea.ToRect(),
-                    (info.Flags & MONITORINFOF_PRIMARY) != 0));
+                var area = info.WorkArea.ToRect();
+                discovered.Add(area);
+                if (primary.IsEmpty && (info.Flags & MONITORINFOF_PRIMARY) != 0)
+                    primary = area;
             }
-
             return true;
-        };
-
-        if (!EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, callback, IntPtr.Zero)
-            || discovered.Count == 0)
-        {
-            workAreas = Array.Empty<Rect>();
-            primaryWorkArea = Rect.Empty;
-            return false;
         }
 
-        workAreas = discovered.Select(item => item.WorkArea).ToArray();
-        primaryWorkArea = discovered.FirstOrDefault(item => item.IsPrimary).WorkArea;
-        if (!IsUsableBounds(primaryWorkArea))
-            primaryWorkArea = discovered[0].WorkArea;
-        return true;
+        var success = EnumDisplayMonitors(IntPtr.Zero, IntPtr.Zero, Collect, IntPtr.Zero);
+        workAreas = discovered;
+        primaryWorkArea = primary;
+        return success && discovered.Count > 0;
     }
 
     private static bool HasValidNativePlacement(NativeWindowPlacement? placement)
@@ -447,7 +427,7 @@ internal sealed class WindowPlacementManager : IDisposable
         public int Bottom;
 
         public readonly Rect ToRect()
-            => new(Left, Top, Right - Left, Bottom - Top);
+            => new(Left, Top, (long)Right - Left, (long)Bottom - Top);
     }
 
     [StructLayout(LayoutKind.Sequential)]

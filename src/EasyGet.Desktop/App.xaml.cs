@@ -1,8 +1,6 @@
 using System.Windows;
-using System.IO;
-using Microsoft.Extensions.DependencyInjection;
-using EasyGet.Services;
 using EasyGet.Services.Cookies;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace EasyGet;
 

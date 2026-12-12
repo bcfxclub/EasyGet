@@ -1,9 +1,3 @@
-using System.IO;
-using CommunityToolkit.Mvvm.ComponentModel;
-using CommunityToolkit.Mvvm.Input;
-using EasyGet.Models;
-using EasyGet.Services;
-
 namespace EasyGet.ViewModels;
 
 public partial class SettingsViewModel
@@ -39,21 +33,11 @@ public partial class SettingsViewModel
         if (dialog.ShowDialog() != true)
             return;
 
-        IsDataManagementOperating = true;
-        DataManagementStatusMessage = "正在创建脱敏备份...";
-        try
+        await ManageDataAsync("备份", "正在创建脱敏备份...", async () =>
         {
             var preview = await _userDataBackupService.CreateBackupAsync(dialog.FileName);
-            DataManagementStatusMessage = $"备份完成：{preview.HistoryRecordCount} 条历史记录。";
-        }
-        catch (Exception ex)
-        {
-            DataManagementStatusMessage = $"备份失败：{ex.Message}";
-        }
-        finally
-        {
-            IsDataManagementOperating = false;
-        }
+            return $"备份完成：{preview.HistoryRecordCount} 条历史记录。";
+        });
     }
 
     [RelayCommand(CanExecute = nameof(CanManageUserData))]
@@ -68,43 +52,37 @@ public partial class SettingsViewModel
         if (dialog.ShowDialog() != true)
             return;
 
-        var validation = await _userDataBackupService.ValidateBackupAsync(dialog.FileName);
-        if (!validation.IsValid || validation.Preview is null)
+        await ManageDataAsync("恢复", "正在校验并恢复备份...", async () =>
         {
-            DataManagementStatusMessage = "备份校验失败：" + string.Join("；", validation.Errors);
-            return;
-        }
-
-        if (ConfirmFunc?.Invoke(
+            var validation = await _userDataBackupService.ValidateBackupAsync(dialog.FileName);
+            if (!validation.IsValid || validation.Preview is null)
+                return "备份校验失败：" + string.Join("；", validation.Errors);
+            if (ConfirmFunc?.Invoke(
                 $"将恢复 {validation.Preview.HistoryRecordCount} 条历史记录和非敏感设置。\n当前 Cookie、登录会话和 Telegram 凭据不会被覆盖。是否继续？",
                 "恢复用户数据") != true)
-        {
-            return;
-        }
+                return "已取消恢复。";
 
-        IsDataManagementOperating = true;
-        DataManagementStatusMessage = "正在校验并恢复备份...";
-        try
-        {
-            await _userDataBackupService.RestoreBackupAsync(dialog.FileName);
-            DataManagementStatusMessage = "恢复完成，请重启 EasyGet 载入数据。";
-        }
-        catch (Exception ex)
-        {
-            DataManagementStatusMessage = $"恢复失败：{ex.Message}";
-        }
-        finally
-        {
-            IsDataManagementOperating = false;
-        }
+            await RestoreBackupFileAsync(dialog.FileName);
+            return "设置已恢复，请重启 EasyGet 重新载入下载历史。";
+        });
+    }
+
+    internal async Task RestoreBackupFileAsync(string path, CancellationToken token = default)
+    {
+        if (!await FlushPendingSaveAsync())
+            throw new IOException("无法保存当前设置，已停止恢复。");
+
+        await _userDataBackupService.RestoreWithConfigAsync(path, _configService, token);
+        var settings = _configService.Config;
+        SyncNormalizedSettings(settings);
+        _downloadManager.UpdateConcurrencyLimit(settings.MaxConcurrentDownloads);
+        ThemeManager.ApplyTheme(settings.ThemeColor);
+        EventDelivery.Raise(SettingsSaved);
     }
 
     [RelayCommand(CanExecute = nameof(CanManageUserData))]
-    private async Task CreateSupportBundle()
-    {
-        IsDataManagementOperating = true;
-        DataManagementStatusMessage = "正在收集并脱敏诊断信息...";
-        try
+    private Task CreateSupportBundle()
+        => ManageDataAsync("诊断包生成", "正在收集并脱敏诊断信息...", async () =>
         {
             var bundlePath = await _supportBundleService.CreateAsync(
                 _appUpdateService.CurrentVersion,
@@ -114,21 +92,21 @@ public partial class SettingsViewModel
                     ["yt-dlp"] = YtDlpVersion,
                     ["ffmpeg"] = FfmpegVersion
                 });
-            DataManagementStatusMessage = $"诊断包已生成：{bundlePath}";
             System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
             {
                 FileName = "explorer.exe",
                 Arguments = $"/select,\"{bundlePath}\"",
                 UseShellExecute = true
             });
-        }
-        catch (Exception ex)
-        {
-            DataManagementStatusMessage = $"诊断包生成失败：{ex.Message}";
-        }
-        finally
-        {
-            IsDataManagementOperating = false;
-        }
+            return $"诊断包已生成：{bundlePath}";
+        });
+
+    private async Task ManageDataAsync(string operation, string progress, Func<Task<string>> work)
+    {
+        IsDataManagementOperating = true;
+        DataManagementStatusMessage = progress;
+        try { DataManagementStatusMessage = await work(); }
+        catch (Exception ex) { DataManagementStatusMessage = $"{operation}失败：{SensitiveText.Redact(ex.Message)}"; }
+        finally { IsDataManagementOperating = false; }
     }
 }

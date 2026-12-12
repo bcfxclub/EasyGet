@@ -1,5 +1,4 @@
 using System.Collections.Specialized;
-using EasyGet.Models;
 
 namespace EasyGet.Services;
 
@@ -28,9 +27,7 @@ public partial class DownloadQueue
                 _queuedTasks.Clear();
                 foreach (var task in Tasks)
                     _queuedTasks.Add(task);
-                removedScheduledTasks = _scheduledDownloads.Keys
-                    .Where(task => !_queuedTasks.Contains(task))
-                    .ToArray();
+                removedScheduledTasks = [.. _scheduledDownloads.Keys.Where(task => !_queuedTasks.Contains(task))];
             }
         }
 
@@ -206,19 +203,7 @@ public partial class DownloadQueue
             if (attempt is null)
                 throw;
 
-            var cancelled = attempt.IsCancellationRequested;
-            FinishAttempt(attempt, currentTask =>
-            {
-                if (cancelled)
-                {
-                    ApplyCancellationStatus(attempt, currentTask);
-                }
-                else
-                {
-                    currentTask.Status = DownloadStatus.Failed;
-                    currentTask.ErrorMessage = "启动计划下载失败，请重新设置计划";
-                }
-            });
+            FailAttempt(attempt, "启动计划下载失败，请重新设置计划");
             System.Diagnostics.Debug.WriteLine(
                 $"[DownloadQueue] Scheduled activation failed: {ex.Message}");
         }

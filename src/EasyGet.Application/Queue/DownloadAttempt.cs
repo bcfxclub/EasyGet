@@ -1,5 +1,3 @@
-using EasyGet.Models;
-
 namespace EasyGet.Services;
 
 internal sealed class DownloadAttempt
@@ -8,7 +6,6 @@ internal sealed class DownloadAttempt
         TaskCreationOptions.RunContinuationsAsynchronously);
     private TaskCompletionSource? _sourceCancellationCompletion;
     private int _cancellationKind;
-    private int _cleanupComplete;
     private int _finished;
     private int _finishedNotificationClaimed;
     private int _registered;
@@ -28,7 +25,6 @@ internal sealed class DownloadAttempt
         => Volatile.Read(ref _sourceCancellationCompletion)?.Task;
     public object UpdateSync { get; } = new();
     public bool IsCancellationRequested => Volatile.Read(ref _cancellationKind) != 0;
-    public bool IsCleanupComplete => Volatile.Read(ref _cleanupComplete) != 0;
     public bool WasPauseRequested => Volatile.Read(ref _cancellationKind) == 1;
     public bool IsFinishing => Volatile.Read(ref _finished) != 0;
     public bool WasRegistered => Volatile.Read(ref _registered) != 0;
@@ -63,7 +59,6 @@ internal sealed class DownloadAttempt
         return existing is null;
     }
 
-    public void MarkCleanupComplete() => Volatile.Write(ref _cleanupComplete, 1);
 
     public void MarkRegistered() => Volatile.Write(ref _registered, 1);
 

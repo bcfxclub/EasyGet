@@ -1,10 +1,6 @@
-using System.Windows.Shell;
-using CommunityToolkit.Mvvm.ComponentModel;
-using CommunityToolkit.Mvvm.Input;
-using EasyGet.Models;
-using EasyGet.Services;
 using System.ComponentModel;
 using System.Reflection;
+using System.Windows.Shell;
 
 namespace EasyGet.ViewModels;
 
@@ -19,7 +15,6 @@ public partial class MainViewModel : ObservableObject
     private readonly TrayIconService? _trayIconService;
     private readonly BackgroundUpdateCoordinator? _backgroundUpdateCoordinator;
     private readonly CollectionRefreshCoordinator? _collectionRefreshCoordinator;
-    private readonly CoalescedUiRefresh _taskStatusRefresh;
 
     [ObservableProperty] private ObservableObject? _currentPage;
     [ObservableProperty] private int _selectedNavIndex;
@@ -41,17 +36,14 @@ public partial class MainViewModel : ObservableObject
     public string AppVersion { get; } = $"v{GetAssemblyVersion()}";
 
     public double SidebarWidth => IsCompactLayout ? 74 : 232;
-    public int RunningTaskCount => _downloadManager.Tasks.Count(task =>
-        task.Status is DownloadStatus.Resolving or DownloadStatus.Downloading or DownloadStatus.Merging);
-    public int WaitingTaskCount => _downloadManager.Tasks.Count(task => task.Status == DownloadStatus.Waiting);
-    public int ScheduledTaskCount => _downloadManager.Tasks.Count(task => task.Status == DownloadStatus.Scheduled);
-    public int FailedTaskCount => _downloadManager.Tasks.Count(task => task.Status == DownloadStatus.Failed);
-    public int QueueTaskCount => _downloadManager.Tasks.Count;
+    public int RunningTaskCount => BatchDownloadVM.RunningTaskCount;
+    public int WaitingTaskCount => BatchDownloadVM.WaitingTaskCount;
+    public int ScheduledTaskCount => BatchDownloadVM.ScheduledTaskCount;
+    public int FailedTaskCount => BatchDownloadVM.FailedTaskCount;
+    public int QueueTaskCount => BatchDownloadVM.TotalTaskCount;
     public bool HasQueueBadge => QueueTaskCount > 0;
     public string TaskStatusText => $"{RunningTaskCount} 进行中 · {WaitingTaskCount} 等待 · {ScheduledTaskCount} 计划 · {FailedTaskCount} 失败";
-    public string AggregateSpeedText => $"↓ {ByteSizeFormatter.FormatClampZero((long)_downloadManager.Tasks
-        .Where(task => task.Status == DownloadStatus.Downloading)
-        .Sum(task => double.IsFinite(task.Speed) ? Math.Max(0, task.Speed) : 0))}/s";
+    public string AggregateSpeedText => $"↓ {BatchDownloadVM.AggregateSpeedText}";
     public string DiskStatusText => HistoryVM.StorageStatusText;
     public bool IsEngineReady => SettingsVM.YtDlpFound && SettingsVM.FfmpegFound;
     public string EngineVersionText
@@ -110,11 +102,8 @@ public partial class MainViewModel : ObservableObject
         BatchDownloadVM = batchDownloadVm;
         HistoryVM = historyVm;
         SettingsVM = settingsVm;
-        _taskStatusRefresh = new CoalescedUiRefresh(() =>
-        {
-            UpdateTaskbarProgress();
-            NotifyTaskStatusChanged();
-        });
+        BatchDownloadVM.SummaryChanged += UpdateTaskStatus;
+        UpdateTaskStatus(BatchDownloadVM.QueueSummary);
 
         CurrentPage = DownloadVM;
         SelectedNavIndex = 0;
@@ -123,12 +112,6 @@ public partial class MainViewModel : ObservableObject
         SettingsVM.PropertyChanged += OnSettingsViewModelPropertyChanged;
         SettingsVM.SettingsSaved += OnSettingsSaved;
         HistoryVM.PropertyChanged += OnHistoryViewModelPropertyChanged;
-
-        _downloadManager.Tasks.CollectionChanged += OnTasksCollectionChanged;
-        foreach (var task in _downloadManager.Tasks)
-        {
-            task.PropertyChanged += OnTaskPropertyChanged;
-        }
 
         BatchDownloadVM.RequestShowNotification += (msg, isSuccess) =>
             ShowToast(msg, isSuccess, isSuccess ? null : "查看队列", isSuccess ? null : () => Navigate("batch"));
@@ -168,10 +151,7 @@ public partial class MainViewModel : ObservableObject
             if (Notifications.Count >= 3)
             {
                 var oldest = Notifications.FirstOrDefault();
-                if (oldest != null)
-                {
-                    oldest.Close();
-                }
+                oldest?.Close();
             }
 
             var item = new NotificationItem(message, kind, actionLabel, recoveryAction);
@@ -362,17 +342,14 @@ public partial class MainViewModel : ObservableObject
     }
 
     [RelayCommand]
-    private void Navigate(string page)
+    private void Navigate(string page) => (CurrentPage, SelectedNavIndex) = page switch
     {
-        (CurrentPage, SelectedNavIndex) = page switch
-        {
-            "download" => ((ObservableObject)DownloadVM, 0),
-            "batch" => (BatchDownloadVM, 1),
-            "history" => (HistoryVM, 2),
-            "settings" => (SettingsVM, 3),
-            _ => (DownloadVM, 0)
-        };
-    }
+        "download" => ((ObservableObject)DownloadVM, 0),
+        "batch" => (BatchDownloadVM, 1),
+        "history" => (HistoryVM, 2),
+        "settings" => (SettingsVM, 3),
+        _ => (DownloadVM, 0)
+    };
 
     partial void OnSelectedNavIndexChanged(int value)
     {
@@ -530,33 +507,6 @@ public partial class MainViewModel : ObservableObject
         }
     }
 
-    private void OnTasksCollectionChanged(object? sender, System.Collections.Specialized.NotifyCollectionChangedEventArgs e)
-    {
-        if (e.NewItems != null)
-        {
-            foreach (DownloadTask task in e.NewItems)
-            {
-                task.PropertyChanged += OnTaskPropertyChanged;
-            }
-        }
-        if (e.OldItems != null)
-        {
-            foreach (DownloadTask task in e.OldItems)
-            {
-                task.PropertyChanged -= OnTaskPropertyChanged;
-            }
-        }
-        _taskStatusRefresh.Request();
-    }
-
-    private void OnTaskPropertyChanged(object? sender, PropertyChangedEventArgs e)
-    {
-        if (e.PropertyName is nameof(DownloadTask.Progress) or nameof(DownloadTask.Status) or nameof(DownloadTask.Speed))
-        {
-            _taskStatusRefresh.Request();
-        }
-    }
-
     [RelayCommand]
     private void RedownloadHistoryItem(DownloadHistory? item)
     {
@@ -600,33 +550,17 @@ public partial class MainViewModel : ObservableObject
         }
     }
 
-    private void UpdateTaskbarProgress()
+    private void UpdateTaskStatus(DownloadQueueSummary summary)
     {
-        var queueTasks = _downloadManager.Tasks.ToList();
-        var hasUnfinished = queueTasks.Any(task =>
-            task.Status is not (DownloadStatus.Completed or DownloadStatus.Failed or DownloadStatus.Cancelled));
-        if (queueTasks.Count == 0 || !hasUnfinished)
+        TaskbarState = summary switch
         {
-            TaskbarState = TaskbarItemProgressState.None;
-            TaskbarValue = 0.0;
-            return;
-        }
-
-        var hasFailed = queueTasks.Any(task => task.Status == DownloadStatus.Failed);
-        var hasPaused = queueTasks.Any(task => task.Status == DownloadStatus.Paused);
-        var hasRunning = queueTasks.Any(task =>
-            task.Status is DownloadStatus.Resolving or DownloadStatus.Downloading or DownloadStatus.Merging);
-        TaskbarState = hasFailed
-            ? TaskbarItemProgressState.Error
-            : hasPaused && !hasRunning
-                ? TaskbarItemProgressState.Paused
-                : TaskbarItemProgressState.Normal;
-
-        var totalProgress = queueTasks.Sum(task =>
-            task.Status == DownloadStatus.Completed
-                ? 100
-                : Math.Clamp(task.Progress, 0, 100));
-        TaskbarValue = totalProgress / (queueTasks.Count * 100.0);
+            { Remaining: 0 } => TaskbarItemProgressState.None,
+            { Failed: > 0 } => TaskbarItemProgressState.Error,
+            { Paused: > 0, Running: 0 } => TaskbarItemProgressState.Paused,
+            _ => TaskbarItemProgressState.Normal
+        };
+        TaskbarValue = summary.Remaining == 0 ? 0 : summary.OverallProgress / 100;
+        NotifyTaskStatusChanged();
     }
 
     private static string GetAssemblyVersion()
@@ -649,7 +583,7 @@ public partial class MainViewModel : ObservableObject
         if (string.IsNullOrWhiteSpace(version))
             return "就绪";
 
-        var firstLine = version.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)
+        var firstLine = version.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
             .FirstOrDefault()?.Trim() ?? "就绪";
         return firstLine.Length <= 24 ? firstLine : firstLine[..24];
     }

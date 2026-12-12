@@ -7,6 +7,23 @@ namespace EasyGet.Tests;
 public sealed class TaskQueuePersistenceServiceTests
 {
     [Fact]
+    public async Task OversizedSnapshotsCannotDestroyTheLastRecoverableQueue()
+    {
+        using var root = new TestDirectory();
+        var state = root.Path("queue.json");
+        using var service = new TaskQueuePersistenceService(state);
+        await service.FlushAsync([new DownloadTask { Id = "original", Url = "https://example.test/1" }]);
+        var original = await File.ReadAllBytesAsync(state);
+
+        var longTask = new DownloadTask { Url = "https://example.test/" + new string('a', 18_000) };
+        await Assert.ThrowsAsync<InvalidDataException>(() => service.FlushAsync(Enumerable.Repeat(longTask, 1000)));
+        await Assert.ThrowsAsync<InvalidOperationException>(() => service.FlushAsync(Enumerable.Repeat(longTask, 10_001)));
+        Assert.Equal(original, await File.ReadAllBytesAsync(state));
+        Assert.Equal("original", Assert.Single(await service.RestoreAsync()).Id);
+        Assert.Empty(Directory.GetFiles(root.DirectoryPath, "*.tmp"));
+    }
+
+    [Fact]
     public async Task FlushAndRestore_PersistsOnlyWhitelistedRecoverableState()
     {
         using var root = new TestDirectory();

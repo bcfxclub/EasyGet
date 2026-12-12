@@ -1,8 +1,7 @@
 using System.Diagnostics;
-using System.IO;
 using System.Text.Json;
 using System.Text.Json.Serialization;
-using EasyGet.Models;
+using System.Text.Json.Serialization.Metadata;
 
 namespace EasyGet.Services;
 
@@ -47,55 +46,41 @@ public sealed class TaskQueuePersistenceService : IDisposable, IQueuePersistence
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         var document = CreateDocument(tasks);
-        CancellationTokenSource source;
-
-        lock (_sync)
-        {
-            document.Sequence = ++_nextSequence;
-            _pendingDocument = document;
-            _debounceSource?.Cancel();
-            _debounceSource?.Dispose();
-            source = new CancellationTokenSource();
-            _debounceSource = source;
-        }
-
-        _ = RunDebouncedSaveAsync(document, source);
+        var source = new CancellationTokenSource();
+        var token = source.Token;
+        SetPending(document, source);
+        _ = RunDebouncedSaveAsync(document, source, token);
     }
 
-    public async Task FlushAsync(
-        IEnumerable<DownloadTask> tasks,
-        CancellationToken cancellationToken = default)
+    public Task FlushAsync(IEnumerable<DownloadTask> tasks, CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         var document = CreateDocument(tasks);
-
-        lock (_sync)
-        {
-            document.Sequence = ++_nextSequence;
-            _pendingDocument = document;
-            _debounceSource?.Cancel();
-            _debounceSource?.Dispose();
-            _debounceSource = null;
-        }
-
-        await WriteDocumentAsync(document, cancellationToken).ConfigureAwait(false);
+        SetPending(document, null);
+        return WriteDocumentAsync(document, cancellationToken);
     }
 
-    public async Task FlushAsync(CancellationToken cancellationToken = default)
+    public Task FlushAsync(CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
-        TaskQueueStateDocument? document;
+        return SetPending(null, null) is { } pending
+            ? WriteDocumentAsync(pending, cancellationToken) : Task.CompletedTask;
+    }
 
+    private TaskQueueStateDocument? SetPending(TaskQueueStateDocument? document, CancellationTokenSource? source)
+    {
         lock (_sync)
         {
+            if (document is not null)
+            {
+                document.Sequence = ++_nextSequence;
+                _pendingDocument = document;
+            }
             _debounceSource?.Cancel();
             _debounceSource?.Dispose();
-            _debounceSource = null;
-            document = _pendingDocument;
+            _debounceSource = source;
+            return _pendingDocument;
         }
-
-        if (document is not null)
-            await WriteDocumentAsync(document, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task<IReadOnlyList<DownloadTask>> RestoreAsync(
@@ -108,13 +93,7 @@ public sealed class TaskQueuePersistenceService : IDisposable, IQueuePersistence
         ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         try
         {
-            await using var stream = new FileStream(
-                _stateFilePath,
-                FileMode.Open,
-                FileAccess.Read,
-                FileShare.Read,
-                bufferSize: 16 * 1024,
-                FileOptions.Asynchronous | FileOptions.SequentialScan);
+            await using var stream = StorageFiles.OpenRead(_stateFilePath);
             if (stream.Length is <= 0 or > MaxStateFileSize)
                 throw new InvalidDataException("Queue state file size is invalid.");
 
@@ -132,6 +111,8 @@ public sealed class TaskQueuePersistenceService : IDisposable, IQueuePersistence
             var ids = new HashSet<string>(StringComparer.Ordinal);
             foreach (var persistedTask in document.Tasks)
             {
+                if (persistedTask is null)
+                    continue;
                 var task = RestoreTask(persistedTask);
                 if (task is not null && ids.Add(task.Id))
                     restored.Add(task);
@@ -162,12 +143,12 @@ public sealed class TaskQueuePersistenceService : IDisposable, IQueuePersistence
 
     private async Task RunDebouncedSaveAsync(
         TaskQueueStateDocument document,
-        CancellationTokenSource source)
+        CancellationTokenSource source, CancellationToken token)
     {
         try
         {
-            await Task.Delay(_debounceDelay, source.Token).ConfigureAwait(false);
-            await WriteDocumentAsync(document, source.Token).ConfigureAwait(false);
+            await Task.Delay(_debounceDelay, token).ConfigureAwait(false);
+            await WriteDocumentAsync(document, token).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (source.IsCancellationRequested)
         {
@@ -194,69 +175,40 @@ public sealed class TaskQueuePersistenceService : IDisposable, IQueuePersistence
         CancellationToken cancellationToken)
     {
         await _writeGate.WaitAsync(cancellationToken).ConfigureAwait(false);
-        string? temporaryPath = null;
         try
         {
             if (document.Sequence < Volatile.Read(ref _latestWrittenSequence))
                 return;
 
-            var directory = Path.GetDirectoryName(_stateFilePath)
-                ?? throw new InvalidOperationException("Queue state path has no parent directory.");
-            Directory.CreateDirectory(directory);
-            temporaryPath = Path.Combine(
-                directory,
-                $".{Path.GetFileName(_stateFilePath)}.{Guid.NewGuid():N}.tmp");
-
-            await using (var stream = new FileStream(
-                             temporaryPath,
-                             FileMode.CreateNew,
-                             FileAccess.Write,
-                             FileShare.None,
-                             bufferSize: 16 * 1024,
-                             FileOptions.Asynchronous | FileOptions.WriteThrough))
+            await StorageFiles.SaveAsync(_stateFilePath, async (stream, token) =>
             {
-                await JsonSerializer.SerializeAsync(
-                    stream,
-                    document,
-                    JsonOptions,
-                    cancellationToken).ConfigureAwait(false);
-                await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
-            }
-
-            File.Move(temporaryPath, _stateFilePath, overwrite: true);
-            temporaryPath = null;
+                await JsonSerializer.SerializeAsync(stream, document, JsonOptions, token).ConfigureAwait(false);
+                // Never replace a recoverable snapshot with one that Restore would quarantine.
+                if (stream.Length > MaxStateFileSize)
+                    throw new InvalidDataException("队列快照超过 16 MiB，已保留上次有效快照。");
+            }, cancellationToken).ConfigureAwait(false);
             Volatile.Write(ref _latestWrittenSequence, document.Sequence);
         }
         finally
         {
-            if (temporaryPath is not null)
-            {
-                try
-                {
-                    File.Delete(temporaryPath);
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                }
-            }
-
             _writeGate.Release();
         }
     }
 
-    private TaskQueueStateDocument CreateDocument(IEnumerable<DownloadTask> tasks)
+    private static TaskQueueStateDocument CreateDocument(IEnumerable<DownloadTask> tasks)
     {
         ArgumentNullException.ThrowIfNull(tasks);
-        return new TaskQueueStateDocument
+        var capacity = tasks.TryGetNonEnumeratedCount(out var count) ? Math.Min(count, MaxTaskCount) : 0;
+        var snapshot = new List<PersistedDownloadTask>(capacity);
+        foreach (var task in tasks)
         {
-            Version = CurrentDocumentVersion,
-            SavedAtUtc = DateTimeOffset.UtcNow,
-            Tasks = tasks
-                .Where(task => task.Status != DownloadStatus.Completed)
-                .Take(MaxTaskCount)
-                .Select(PersistedDownloadTask.FromModel)
-                .ToList()
-        };
+            if (task.Status == DownloadStatus.Completed)
+                continue;
+            if (snapshot.Count == MaxTaskCount)
+                throw new InvalidOperationException("未完成队列超过 10,000 条，已保留上次有效快照。");
+            snapshot.Add(PersistedDownloadTask.FromModel(task));
+        }
+        return new TaskQueueStateDocument { Version = CurrentDocumentVersion, SavedAtUtc = DateTimeOffset.UtcNow, Tasks = snapshot };
     }
 
     private static DownloadTask? RestoreTask(PersistedDownloadTask persisted)
@@ -305,11 +257,11 @@ public sealed class TaskQueuePersistenceService : IDisposable, IQueuePersistence
             CollectionSubscriptionId = Math.Max(0, persisted.CollectionSubscriptionId),
             CollectionEntryKey = Limit(persisted.CollectionEntryKey, 4_096),
             OutputFilePath = Limit(persisted.OutputFilePath, 32_768),
-            OutputFilePaths = (persisted.OutputFilePaths ?? [])
+            OutputFilePaths = persisted.OutputFilePaths?
                 .Where(path => !string.IsNullOrWhiteSpace(path))
                 .Take(128)
                 .Select(path => Limit(path, 32_768))
-                .ToList(),
+                .ToList() ?? [],
             Progress = Math.Clamp(NormalizeFiniteNonNegative(persisted.Progress), 0, 100),
             DownloadedSize = Math.Max(0, persisted.DownloadedSize),
             Status = restoredStatus == DownloadStatus.Scheduled
@@ -355,11 +307,27 @@ public sealed class TaskQueuePersistenceService : IDisposable, IQueuePersistence
 
     private static JsonSerializerOptions CreateJsonOptions()
     {
+        // Empty fields are reconstructed by the whitelisted DTO's defaults. Keep persisted
+        // status names explicit, including Waiting (the zero-valued enum member).
+        var resolver = new DefaultJsonTypeInfoResolver();
+        resolver.Modifiers.Add(type =>
+        {
+            if (type.Type != typeof(PersistedDownloadTask))
+                return;
+            foreach (var property in type.Properties)
+            {
+                if (property.PropertyType == typeof(string))
+                    property.ShouldSerialize = static (_, value) => value is string { Length: > 0 };
+                else if (property.PropertyType == typeof(DownloadStatus))
+                    property.ShouldSerialize = static (_, _) => true;
+            }
+        });
         var options = new JsonSerializerOptions
         {
             PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
             PropertyNameCaseInsensitive = true,
-            WriteIndented = true
+            TypeInfoResolver = resolver,
+            DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingDefault
         };
         options.Converters.Add(new JsonStringEnumConverter(allowIntegerValues: false));
         return options;
@@ -381,12 +349,7 @@ public sealed class TaskQueuePersistenceService : IDisposable, IQueuePersistence
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
 
-        lock (_sync)
-        {
-            _debounceSource?.Cancel();
-            _debounceSource?.Dispose();
-            _debounceSource = null;
-        }
+        SetPending(null, null);
     }
 }
 
@@ -426,7 +389,7 @@ internal sealed class PersistedDownloadTask
     public long CollectionSubscriptionId { get; set; }
     public string CollectionEntryKey { get; set; } = "";
     public string OutputFilePath { get; set; } = "";
-    public List<string> OutputFilePaths { get; set; } = [];
+    public List<string>? OutputFilePaths { get; set; }
     public double Progress { get; set; }
     public long DownloadedSize { get; set; }
     public DownloadStatus Status { get; set; }
@@ -460,7 +423,7 @@ internal sealed class PersistedDownloadTask
             CollectionSubscriptionId = task.CollectionSubscriptionId,
             CollectionEntryKey = task.CollectionEntryKey,
             OutputFilePath = task.OutputFilePath,
-            OutputFilePaths = (task.OutputFilePaths ?? []).ToList(),
+            OutputFilePaths = task.OutputFilePaths is { Count: > 0 } paths ? [.. paths] : null,
             Progress = double.IsFinite(task.Progress) ? Math.Clamp(task.Progress, 0, 100) : 0,
             DownloadedSize = Math.Max(0, task.DownloadedSize),
             Status = task.Status,

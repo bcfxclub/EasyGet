@@ -1,9 +1,5 @@
 using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
-using CommunityToolkit.Mvvm.ComponentModel;
-using CommunityToolkit.Mvvm.Input;
-using EasyGet.Models;
-using EasyGet.Services;
 using EasyGet.Services.Cookies;
 
 namespace EasyGet.ViewModels;
@@ -63,27 +59,8 @@ public partial class SettingsViewModel
                 detection,
                 profiles.Count);
             _lastDiscoveredBrowserProfileCount = profiles.Count;
-            var verifiedPlatforms = 0;
-
-            foreach (var platform in platforms)
-            {
-                var item = CookiePlatformStatuses.FirstOrDefault(status =>
-                    string.Equals(status.StorageKey, platform.StorageKey, StringComparison.Ordinal));
-                if (item is null)
-                {
-                    item = new CookiePlatformStatusItem
-                    {
-                        PlatformId = platform.Id,
-                        StorageKey = platform.StorageKey,
-                        DisplayName = platform.DisplayName
-                    };
-                    CookiePlatformStatuses.Add(item);
-                }
-
-                if (presenter.Apply(item))
-                    verifiedPlatforms++;
-            }
-
+            EnsurePlatformRows();
+            var verifiedPlatforms = CookiePlatformStatuses.Count(presenter.Apply);
             UpdateCookieStatusSummary(
                 profiles.Count,
                 detection.AuthenticatedProfiles.Count,
@@ -103,15 +80,35 @@ public partial class SettingsViewModel
         }
     }
 
+    private void EnsurePlatformRows()
+    {
+        var keys = CookiePlatformStatuses.Select(row => row.StorageKey).ToHashSet(StringComparer.Ordinal);
+        foreach (var platform in CookiePlatformOptions)
+            if (keys.Add(platform.StorageKey))
+                CookiePlatformStatuses.Add(new CookiePlatformStatusItem
+                {
+                    PlatformId = platform.Id,
+                    StorageKey = platform.StorageKey,
+                    DisplayName = platform.DisplayName
+                });
+    }
+
+    private static MediaPlatformDefinition? GetPlatform(CookiePlatformStatusItem item)
+        => MediaPlatformResolver.KnownPlatforms.FirstOrDefault(platform => platform.StorageKey == item.StorageKey);
+
+    private static void SetSessionStatus(CookiePlatformStatusItem item, bool available, string message)
+    {
+        item.IsAvailable = item.HasAuthenticatedSession = available;
+        item.NeedsLogin = !available;
+        item.StatusText = message;
+    }
+
     private void UpdateCookieStatusSummary(
         int profileCount,
         int detectedPlatformCount,
-        int verifiedPlatformCount)
-    {
-        CookieStatusSummary = profileCount == 0
+        int verifiedPlatformCount) => CookieStatusSummary = profileCount == 0
             ? $"未发现受支持浏览器配置 · 检测到 {detectedPlatformCount} 个平台登录 · {verifiedPlatformCount} 个平台近期下载验证"
             : $"发现 {profileCount} 个浏览器配置 · 检测到 {detectedPlatformCount} 个平台登录 · {verifiedPlatformCount} 个平台近期下载验证";
-    }
 
     [RelayCommand(AllowConcurrentExecutions = true)]
     private async Task LoginPlatform(CookiePlatformStatusItem? item)
@@ -119,8 +116,7 @@ public partial class SettingsViewModel
         if (item is null || item.IsOperating)
             return;
 
-        var platform = MediaPlatformResolver.KnownPlatforms.FirstOrDefault(definition =>
-            string.Equals(definition.StorageKey, item.StorageKey, StringComparison.Ordinal));
+        var platform = GetPlatform(item);
         if (platform is null)
         {
             item.StatusText = "平台定义不可用，请更新 EasyGet";
@@ -285,8 +281,7 @@ public partial class SettingsViewModel
         if (item is null || item.IsOperating)
             return;
 
-        var platform = MediaPlatformResolver.KnownPlatforms.FirstOrDefault(definition =>
-            string.Equals(definition.StorageKey, item.StorageKey, StringComparison.Ordinal));
+        var platform = GetPlatform(item);
         if (platform is null)
         {
             item.StatusText = "平台定义不可用，请更新 EasyGet";
@@ -299,7 +294,7 @@ public partial class SettingsViewModel
         {
             var cookies = await _managedLogin.GetCookiesAsync(platform, cancellationToken);
             var scopedLines = CookieFileSerializer.BuildScopedLines(cookies, platform);
-            if (!scopedLines.Skip(3).Any())
+            if (scopedLines.Count <= 3)
             {
                 await _cookieHealthStore.RecordFailureAsync(
                     platform.StorageKey,
@@ -307,10 +302,7 @@ public partial class SettingsViewModel
                     profile: null,
                     CookieFailureCategory.AuthenticationRequired,
                     cancellationToken);
-                item.IsAvailable = false;
-                item.HasAuthenticatedSession = false;
-                item.NeedsLogin = true;
-                item.StatusText = "未完成兼容登录；系统浏览器登录状态不受影响";
+                SetSessionStatus(item, false, "未完成兼容登录；系统浏览器登录状态不受影响");
                 return;
             }
 
@@ -323,10 +315,7 @@ public partial class SettingsViewModel
                 CookieSourceKind.ManagedSession,
                 profile: null,
                 cancellationToken);
-            item.IsAvailable = true;
-            item.HasAuthenticatedSession = true;
-            item.NeedsLogin = false;
-            item.StatusText = "兼容登录成功 · Cookie 已加密保存";
+            SetSessionStatus(item, true, "兼容登录成功 · Cookie 已加密保存");
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -334,10 +323,7 @@ public partial class SettingsViewModel
         }
         catch (Exception)
         {
-            item.IsAvailable = false;
-            item.HasAuthenticatedSession = false;
-            item.NeedsLogin = true;
-            item.StatusText = "兼容登录失败，请重试或检查 WebView2 运行环境";
+            SetSessionStatus(item, false, "兼容登录失败，请重试或检查 WebView2 运行环境");
         }
         finally
         {
@@ -358,8 +344,7 @@ public partial class SettingsViewModel
         if (item is null || item.IsOperating)
             return false;
 
-        var platform = MediaPlatformResolver.KnownPlatforms.FirstOrDefault(definition =>
-            string.Equals(definition.StorageKey, item.StorageKey, StringComparison.Ordinal));
+        var platform = GetPlatform(item);
         if (platform is null)
             return false;
 
@@ -382,10 +367,7 @@ public partial class SettingsViewModel
                     cancellationToken);
             }
 
-            item.IsAvailable = false;
-            item.HasAuthenticatedSession = false;
-            item.NeedsLogin = true;
-            item.StatusText = "EasyGet 登录数据已清除；系统浏览器登录不受影响";
+            SetSessionStatus(item, false, "EasyGet 登录数据已清除；系统浏览器登录不受影响");
             return true;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -421,18 +403,7 @@ public partial class SettingsViewModel
     private async Task ClearAllManagedSessions(CancellationToken cancellationToken)
     {
         if (CookiePlatformStatuses.Count == 0)
-        {
-            foreach (var platform in MediaPlatformResolver.KnownPlatforms)
-            {
-                CookiePlatformStatuses.Add(new CookiePlatformStatusItem
-                {
-                    PlatformId = platform.Id,
-                    StorageKey = platform.StorageKey,
-                    DisplayName = platform.DisplayName
-                });
-            }
-        }
-
+            EnsurePlatformRows();
         var failureCount = 0;
         foreach (var item in CookiePlatformStatuses.ToArray())
         {
@@ -447,6 +418,45 @@ public partial class SettingsViewModel
             : failureCount > 0
                 ? $"{failureCount} 个平台清除失败，请逐项重试"
                 : "所有平台的 EasyGet 登录数据已清除；系统浏览器不受影响";
+    }
+
+    private MediaPlatformDefinition? SelectedCookiePlatform =>
+        CookiePlatformOptions.FirstOrDefault(p => p.StorageKey == LegacyCookiePlatform?.Trim());
+
+    private void ResetCookieDraft() => WithoutAutoSave(() => CookieContent = LegacyCookiePlatform = "");
+
+    // Keep a user's edits if the asynchronous vault write finishes after they started a new draft.
+    private async Task SaveCookieDraftAsync(AppConfig config)
+    {
+        var draft = CookieContent;
+        var selection = LegacyCookiePlatform;
+        var platform = SelectedCookiePlatform;
+        if (string.IsNullOrWhiteSpace(draft))
+        {
+            config.CookieContent = config.LegacyCookiePlatform = "";
+            return;
+        }
+        IsManualCookieMessageSuccess = false;
+        if (platform == null && !CookieFileSerializer.HasExplicitDomainRows(draft))
+        {
+            ManualCookieValidationMessage = "请先选择所属平台，再保存 Header 格式 Cookie。";
+            return;
+        }
+
+        ManualCookieValidationMessage = "";
+        config.CookieContent = draft;
+        config.LegacyCookiePlatform = platform?.StorageKey ?? "";
+        await _configService.CompleteLegacyCookieMigrationAsync(config.LegacyCookiePlatform, _cookieVault, CancellationToken.None);
+        if (CookieContent != draft || LegacyCookiePlatform != selection)
+        {
+            ManualCookieValidationMessage = "先前的手动 Cookie 已加密保存，当前修改仍待保存。";
+            ManualCookieStatusText = string.IsNullOrWhiteSpace(CookieContent) ? "未配置 Cookie" : "待加密保存";
+            return;
+        }
+        ResetCookieDraft();
+        ManualCookieValidationMessage = "手动 Cookie 已加密保存并按平台隔离。";
+        ManualCookieStatusText = $"已加密保存 · {platform?.DisplayName ?? "已按域名拆分"}";
+        IsManualCookieMessageSuccess = true;
     }
 
     partial void OnCookieContentChanged(string value)
@@ -478,11 +488,7 @@ public partial class SettingsViewModel
     [RelayCommand]
     private async Task ClearCookie(CancellationToken cancellationToken)
     {
-        var platform = MediaPlatformResolver.KnownPlatforms.FirstOrDefault(definition =>
-            string.Equals(
-                definition.StorageKey,
-                LegacyCookiePlatform?.Trim(),
-                StringComparison.Ordinal));
+        var platform = SelectedCookiePlatform;
         if (platform is null && string.IsNullOrWhiteSpace(CookieContent))
         {
             ManualCookieValidationMessage = "请先选择要清除手动 Cookie 的平台。";
@@ -496,17 +502,7 @@ public partial class SettingsViewModel
             ConfigService.LegacyUnscopedCookieStorageKey,
             cancellationToken);
 
-        _isInitializing = true;
-        try
-        {
-            CookieContent = "";
-            LegacyCookiePlatform = "";
-        }
-        finally
-        {
-            _isInitializing = false;
-        }
-
+        ResetCookieDraft();
         _configService.Config.CookieContent = "";
         _configService.Config.LegacyCookiePlatform = "";
         await _configService.SaveAsync();

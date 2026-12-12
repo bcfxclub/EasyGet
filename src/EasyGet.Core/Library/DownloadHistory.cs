@@ -157,25 +157,15 @@ public partial class DownloadHistory : ObservableObject
     {
         get
         {
-            var parts = new List<string>();
-            var attachmentSummary = !string.IsNullOrWhiteSpace(DouyinManifestSummaryText)
-                ? DouyinManifestSummaryText
-                : AttachmentCountText;
-            if (!string.IsNullOrWhiteSpace(attachmentSummary))
-                parts.Add(attachmentSummary);
-
-            var hlsPlaylistSummary = DouyinOutputHintFormatter.FormatLiveHlsPlaylistSummary(
-                DouyinOutputHintFormatter.CountLiveHlsPlaylistFiles(
-                    Url,
-                    EnumerateOutputFilePaths()));
-            if (!string.IsNullOrWhiteSpace(hlsPlaylistSummary))
-                parts.Add(hlsPlaylistSummary);
-
-            return string.Join(" / ", parts);
+            var summary = string.IsNullOrWhiteSpace(DouyinManifestSummaryText)
+                ? AttachmentCountText : DouyinManifestSummaryText;
+            var playlist = DouyinOutputHintFormatter.FormatLiveHlsPlaylistSummary(
+                DouyinOutputHintFormatter.CountLiveHlsPlaylistFiles(Url, EnumerateOutputFilePaths()));
+            return summary.Length == 0 ? playlist : playlist.Length == 0 ? summary : $"{summary} / {playlist}";
         }
     }
 
-    private IEnumerable<string> EnumerateOutputFilePaths()
+    internal IEnumerable<string> EnumerateOutputFilePaths()
     {
         if (!string.IsNullOrWhiteSpace(FilePath))
             yield return FilePath;

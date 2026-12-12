@@ -59,6 +59,27 @@ public class EnvironmentServiceTests : IDisposable
     }
 
     [Fact]
+    public async Task ConcurrentChecks_ShareOneProbePerToolWithoutCachingCompletedResults()
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = 0;
+        var service = new EnvironmentService(async (tool, _) =>
+        {
+            Interlocked.Increment(ref calls);
+            await release.Task;
+            return (true, "1.0", tool);
+        });
+
+        var readers = Enumerable.Range(0, 25).Select(_ => service.CheckEnvironmentAsync()).ToArray();
+        release.SetResult();
+        var results = await Task.WhenAll(readers).WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Equal(2, calls);
+        Assert.All(results, result => Assert.Same(results[0], result));
+        await service.CheckEnvironmentAsync();
+        Assert.Equal(4, calls);
+    }
+
+    [Fact]
     public async Task CheckEnvironmentAsync_PreservesPreviousResultUntilNewCheckCompletes()
     {
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -460,13 +481,21 @@ public class EnvironmentServiceTests : IDisposable
         var source = File.ReadAllText(TestRepositoryPaths.GetRootPath(
             Path.Combine("src", "EasyGet.Infrastructure", "Environment", "EnvironmentService.cs")));
 
-        Assert.Contains("ToolDownloadBufferSize", source, StringComparison.Ordinal);
-        Assert.Contains("new FileStream(targetPath, FileMode.Create, FileAccess.Write, FileShare.None, ToolDownloadBufferSize, useAsync: true)", source, StringComparison.Ordinal);
-        Assert.Contains("ArrayPool<byte>.Shared.Rent(ToolDownloadBufferSize)", source, StringComparison.Ordinal);
-        Assert.Contains("ArrayPool<byte>.Shared.Return(buffer)", source, StringComparison.Ordinal);
-        Assert.Contains("HttpIdleRead.ReadAsync(", source, StringComparison.Ordinal);
-        Assert.Contains("catch (TimeoutException ex)", source, StringComparison.Ordinal);
-        Assert.DoesNotContain("new byte[ToolDownloadBufferSize]", source, StringComparison.Ordinal);
+        Assert.Contains("HttpAssetTransfer.SaveAsync(", source, StringComparison.Ordinal);
+        var transfer = File.ReadAllText(TestRepositoryPaths.GetRootPath(
+            Path.Combine("src", "EasyGet.Infrastructure", "Environment", "HttpAssetTransfer.cs")));
+        var copy = File.ReadAllText(TestRepositoryPaths.GetRootPath(
+            Path.Combine("src", "EasyGet.Infrastructure", "Engines", "Http", "HttpTransferStream.cs")));
+        Assert.Contains("new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, BufferSize, useAsync: true)", transfer, StringComparison.Ordinal);
+        Assert.Contains("HttpTransferStream.CopyAsync(source, target, BufferSize, ct", transfer, StringComparison.Ordinal);
+        Assert.Contains("ArrayPool<byte>.Shared.Rent(bufferSize)", copy, StringComparison.Ordinal);
+        Assert.Contains("ArrayPool<byte>.Shared.Return(buffer)", copy, StringComparison.Ordinal);
+        Assert.Contains("new HttpIdleRead.Session(source, ct)", copy, StringComparison.Ordinal);
+        Assert.Contains("await reader.ReadAsync(", copy, StringComparison.Ordinal);
+        Assert.Contains("catch (TimeoutException ex)", transfer, StringComparison.Ordinal);
+        Assert.DoesNotContain("new byte[BufferSize]", transfer, StringComparison.Ordinal);
+        Assert.DoesNotContain("new byte[bufferSize]", copy, StringComparison.Ordinal);
+        Assert.DoesNotContain("File.Create(path)", transfer, StringComparison.Ordinal);
         Assert.DoesNotContain("File.Create(targetPath)", source, StringComparison.Ordinal);
     }
 

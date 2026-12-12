@@ -24,32 +24,20 @@ internal sealed record DownloadPerformanceRecommendation(
 
     internal DownloadPerformanceRisk EvaluateConfiguredFragments(int configuredFragments)
         => DownloadPerformanceAdvisor.EvaluateRisk(
-            Math.Clamp(
-                configuredFragments,
-                AppConfig.MinConcurrentFragments,
-                AppConfig.MaxConcurrentFragments),
+            DownloadConcurrencyPolicy.ClampFragments(configuredFragments),
             RecommendedFragments);
 
     internal DownloadPerformanceRisk EvaluateConcurrentDownloads(int concurrentDownloads)
         => DownloadPerformanceAdvisor.EvaluateRisk(
-            Math.Clamp(
-                concurrentDownloads,
-                AppConfig.MinConcurrentDownloadLimit,
-                AppConfig.MaxConcurrentDownloadLimit),
+            DownloadConcurrencyPolicy.ClampDownloads(concurrentDownloads),
             RecommendedConcurrentDownloads);
 
     internal DownloadPerformanceAssessment Assess(
         int configuredFragments,
         int concurrentDownloads)
     {
-        var normalizedDownloads = Math.Clamp(
-            concurrentDownloads,
-            AppConfig.MinConcurrentDownloadLimit,
-            AppConfig.MaxConcurrentDownloadLimit);
-        var normalizedFragments = Math.Clamp(
-            configuredFragments,
-            AppConfig.MinConcurrentFragments,
-            AppConfig.MaxConcurrentFragments);
+        var normalizedDownloads = DownloadConcurrencyPolicy.ClampDownloads(concurrentDownloads);
+        var normalizedFragments = DownloadConcurrencyPolicy.ClampFragments(configuredFragments);
         var effectiveFragments = DownloadConcurrencyPolicy.ResolvePerTaskConnections(
             normalizedFragments,
             normalizedDownloads);
@@ -71,7 +59,7 @@ internal sealed record DownloadPerformanceRecommendation(
     }
 }
 
-internal sealed record DownloadPerformanceAssessment(
+internal readonly record struct DownloadPerformanceAssessment(
     int ConfiguredFragments,
     int ConcurrentDownloads,
     int EffectiveFragments,
@@ -99,41 +87,25 @@ internal static class DownloadPerformanceAdvisor
     {
         var processors = Math.Max(1, logicalProcessorCount);
         var normalizedMemory = Math.Max(0, memoryBudgetBytes);
-        var cpuDownloadBudget = processors switch
+        var (cpuDownloadBudget, cpuFragmentBudget) = processors switch
         {
-            <= 2 => 1,
-            <= 4 => 2,
-            <= 8 => 4,
-            <= 12 => 6,
-            <= 16 => 8,
-            _ => 10
+            <= 2 => (1, 2),
+            <= 4 => (2, 4),
+            <= 8 => (4, 8),
+            <= 12 => (6, 8),
+            <= 16 => (8, 8),
+            _ => (10, 8)
         };
-        var memoryDownloadBudget = normalizedMemory switch
+        var (memoryDownloadBudget, memoryFragmentBudget) = normalizedMemory switch
         {
-            <= 0 => AppConfig.MaxConcurrentDownloadLimit,
-            < 4 * Gibibyte => 1,
-            < 8 * Gibibyte => 2,
-            < 16 * Gibibyte => 6,
-            < 24 * Gibibyte => 8,
-            _ => 10
+            <= 0 => (AppConfig.MaxConcurrentDownloadLimit, 8),
+            < 4 * Gibibyte => (1, 2),
+            < 8 * Gibibyte => (2, 4),
+            < 16 * Gibibyte => (6, 8),
+            < 24 * Gibibyte => (8, 8),
+            _ => (10, 8)
         };
-        var cpuFragmentBudget = processors switch
-        {
-            <= 2 => 2,
-            <= 4 => 4,
-            _ => 8
-        };
-        var memoryFragmentBudget = normalizedMemory switch
-        {
-            <= 0 => 8,
-            < 4 * Gibibyte => 2,
-            < 8 * Gibibyte => 4,
-            _ => 8
-        };
-        var recommendedDownloads = Math.Clamp(
-            Math.Min(cpuDownloadBudget, memoryDownloadBudget),
-            AppConfig.MinConcurrentDownloadLimit,
-            AppConfig.MaxConcurrentDownloadLimit);
+        var recommendedDownloads = DownloadConcurrencyPolicy.ClampDownloads(Math.Min(cpuDownloadBudget, memoryDownloadBudget));
         var recommendedFragments = DownloadConcurrencyPolicy.ResolvePerTaskConnections(
             Math.Min(cpuFragmentBudget, memoryFragmentBudget),
             recommendedDownloads);
@@ -141,10 +113,7 @@ internal static class DownloadPerformanceAdvisor
         return new DownloadPerformanceRecommendation(
             processors,
             normalizedMemory,
-            Math.Clamp(
-                recommendedFragments,
-                AppConfig.MinConcurrentFragments,
-                AppConfig.MaxConcurrentFragments),
+            DownloadConcurrencyPolicy.ClampFragments(recommendedFragments),
             recommendedDownloads,
             cpuFragmentBudget,
             cpuDownloadBudget,

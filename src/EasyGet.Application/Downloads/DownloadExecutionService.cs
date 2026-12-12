@@ -1,5 +1,3 @@
-using EasyGet.Models;
-
 namespace EasyGet.Services;
 
 /// <summary>Selects download engines and owns fallback behavior and output reservations.</summary>

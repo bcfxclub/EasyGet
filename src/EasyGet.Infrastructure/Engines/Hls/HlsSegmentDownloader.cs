@@ -1,7 +1,4 @@
 using System.Diagnostics;
-using System.IO;
-using System.Net.Http;
-using EasyGet.Models;
 
 namespace EasyGet.Services;
 
@@ -70,44 +67,22 @@ internal static class HlsSegmentDownloader
             TimeSpan.FromSeconds(1),
             speedReportCancellation.Token);
 
-        using var transfers = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        async Task<bool> DownloadSegmentAsync(int index, M3u8SegmentRequest request)
-        {
-            try
-            {
-                return await transfer.DownloadAsync(request, files.SegmentPath(index), CountBytes, transfers.Token);
-            }
-            catch
-            {
-                // 遇到不可恢复的错误时，停止其余请求并等所有写入退出后再清理目录。
-                transfers.Cancel();
-                throw;
-            }
-        }
+        Task<bool> DownloadSegmentAsync(int index, M3u8SegmentRequest request, CancellationToken token)
+            => transfer.DownloadAsync(request, files.SegmentPath(index), CountBytes, token);
 
-        IReadOnlyList<int> stillFailed = [];
+        void Completed(int _) => Interlocked.Increment(ref completedSegments);
+
+        IReadOnlyList<int> stillFailed;
         try
         {
             logCallback?.Invoke($"[m3u8] 分片下载并发数: {maxParallelSegments}");
-            var failedIndices = await DownloadSegmentsWithWorkersAsync(
-                segments,
-                maxParallelSegments,
-                DownloadSegmentAsync,
-                _ => Interlocked.Increment(ref completedSegments),
-                transfers.Token);
-
-            stillFailed = failedIndices;
-            if (failedIndices.Count > 0)
+            stillFailed = await DownloadSegmentsWithWorkersAsync(
+                segments, maxParallelSegments, DownloadSegmentAsync, Completed, ct);
+            if (stillFailed.Count > 0)
             {
-                logCallback?.Invoke($"[m3u8] 警告: 有 {failedIndices.Count} 个分片下载失败。开始重试...");
-                stillFailed = await RetryFailedSegmentsAsync(
-                    failedIndices,
-                    segments,
-                    maxParallelSegments,
-                    DownloadSegmentAsync,
-                    _ => Interlocked.Increment(ref completedSegments),
-                    logCallback,
-                    transfers.Token);
+                logCallback?.Invoke($"[m3u8] 警告: 有 {stillFailed.Count} 个分片下载失败。开始重试...");
+                stillFailed = await DownloadSegmentsWithWorkersAsync(
+                    segments, maxParallelSegments, DownloadSegmentAsync, Completed, ct, stillFailed, logCallback);
             }
         }
         finally
@@ -158,81 +133,29 @@ internal static class HlsSegmentDownloader
             ResolveSegmentConcurrency(configuredFragments),
             maxConcurrentDownloads);
 
-    internal static async Task<IReadOnlyList<int>> RetryFailedSegmentsAsync<T>(
-        IReadOnlyList<int> failedIndices,
-        IReadOnlyList<T> segments,
-        int maxParallelSegments,
-        Func<int, T, Task<bool>> downloadSegmentAsync,
-        Action<int>? onSegmentCompleted,
-        Action<string>? logCallback,
-        CancellationToken ct)
-    {
-        if (failedIndices.Count == 0)
-            return [];
-
-        return await DownloadSegmentsWithWorkersAsync(
-            segments,
-            maxParallelSegments,
-            async (index, segment) =>
-            {
-                logCallback?.Invoke($"[m3u8] 正在重试分片 {index}");
-                return await downloadSegmentAsync(index, segment);
-            },
-            onSegmentCompleted,
-            ct,
-            failedIndices);
-    }
-
     internal static async Task<IReadOnlyList<int>> DownloadSegmentsWithWorkersAsync<T>(
-        IReadOnlyList<T> segments,
-        int maxParallelSegments,
-        Func<int, T, Task<bool>> downloadSegmentAsync,
-        Action<int>? onSegmentCompleted,
-        CancellationToken ct,
-        IReadOnlyList<int>? segmentIndices = null)
+        IReadOnlyList<T> segments, int maxParallelSegments,
+        Func<int, T, CancellationToken, Task<bool>> downloadSegmentAsync,
+        Action<int>? onSegmentCompleted, CancellationToken ct,
+        IReadOnlyList<int>? segmentIndices = null, Action<string>? log = null)
     {
-        var itemCount = segmentIndices?.Count ?? segments.Count;
-        if (itemCount == 0)
-            return [];
-
-        var stillFailed = new List<int>();
-        var nextItem = -1;
-        var workerCount = Math.Min(Math.Max(1, maxParallelSegments), itemCount);
-        var workers = new Task[workerCount];
-
-        for (var workerIndex = 0; workerIndex < workers.Length; workerIndex++)
+        var failed = new List<int>();
+        var options = new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, maxParallelSegments), CancellationToken = ct };
+        // Parallel.ForEachAsync cancels sibling requests on a terminal error and
+        // drains all workers before the caller can remove temporary files.
+        var indices = segmentIndices ?? Enumerable.Range(0, segments.Count);
+        await Parallel.ForEachAsync(indices, options, async (index, token) =>
         {
-            workers[workerIndex] = RunWorkerAsync();
-        }
+            if (segmentIndices != null)
+                log?.Invoke($"[m3u8] 正在重试分片 {index}");
+            if (await downloadSegmentAsync(index, segments[index], token))
+                onSegmentCompleted?.Invoke(index);
+            else
+                lock (failed)
+                    failed.Add(index);
+        });
 
-        await Task.WhenAll(workers);
-        stillFailed.Sort();
-        return stillFailed;
-
-        async Task RunWorkerAsync()
-        {
-            while (true)
-            {
-                var item = Interlocked.Increment(ref nextItem);
-                if (item >= itemCount)
-                    return;
-
-                ct.ThrowIfCancellationRequested();
-                var index = segmentIndices is null ? item : segmentIndices[item];
-                var segment = segments[index];
-                var success = await downloadSegmentAsync(index, segment);
-                if (success)
-                {
-                    onSegmentCompleted?.Invoke(index);
-                }
-                else
-                {
-                    lock (stillFailed)
-                    {
-                        stillFailed.Add(index);
-                    }
-                }
-            }
-        }
+        failed.Sort();
+        return failed;
     }
 }

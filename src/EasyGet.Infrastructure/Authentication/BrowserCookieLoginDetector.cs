@@ -1,5 +1,4 @@
 using System.Collections.Concurrent;
-using System.IO;
 using Microsoft.Data.Sqlite;
 
 namespace EasyGet.Services.Cookies;
@@ -76,12 +75,10 @@ public sealed class BrowserCookieLoginDetector : IBrowserCookieLoginDetector
     {
         var platformDefinitions = platforms
             .Where(platform => platform.CookieDomains.Count > 0)
-            .GroupBy(platform => platform.StorageKey, StringComparer.Ordinal)
-            .Select(group => group.First())
+            .DistinctBy(platform => platform.StorageKey, StringComparer.Ordinal)
             .ToArray();
-        var remainingPlatformKeys = platformDefinitions
-            .Select(platform => platform.StorageKey)
-            .ToHashSet(StringComparer.Ordinal);
+        var keys = platformDefinitions.Select(p => p.StorageKey).ToHashSet(StringComparer.Ordinal);
+        var signature = string.Join("|", keys.Order(StringComparer.Ordinal));
         var authenticatedProfiles = new Dictionary<string, BrowserProfile>(StringComparer.Ordinal);
         var allAuthenticatedProfiles = new Dictionary<string, List<BrowserProfile>>(StringComparer.Ordinal);
         var collectAllYouTubeProfiles = platformDefinitions.Any(platform => platform.Id == "youtube");
@@ -91,16 +88,16 @@ public sealed class BrowserCookieLoginDetector : IBrowserCookieLoginDetector
         foreach (var profile in profiles)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (remainingPlatformKeys.Count == 0 && !collectAllYouTubeProfiles)
+            if (keys.Count == 0 && !collectAllYouTubeProfiles)
                 break;
 
             var readResult = await ReadProfileCookieMetadataAsync(
                 profile,
-                platformDefinitions,
+                platformDefinitions, signature,
                 cancellationToken);
             foreach (var storageKey in readResult.AuthenticatedPlatformStorageKeys)
             {
-                var firstMatch = remainingPlatformKeys.Remove(storageKey);
+                var firstMatch = keys.Remove(storageKey);
                 if (!firstMatch && storageKey != "youtube")
                     continue;
 
@@ -129,20 +126,15 @@ public sealed class BrowserCookieLoginDetector : IBrowserCookieLoginDetector
             unreadableProfileCount,
             allAuthenticatedProfiles.ToDictionary(
                 entry => entry.Key,
-                entry => (IReadOnlyList<BrowserProfile>)entry.Value.ToArray(),
+                entry => (IReadOnlyList<BrowserProfile>)[.. entry.Value],
                 StringComparer.Ordinal));
     }
 
     private async Task<CookieDatabaseReadResult> ReadProfileCookieMetadataAsync(
         BrowserProfile profile,
-        IReadOnlyList<MediaPlatformDefinition> platforms,
+        IReadOnlyList<MediaPlatformDefinition> platforms, string platformSignature,
         CancellationToken cancellationToken)
     {
-        var platformSignature = string.Join(
-            "|",
-            platforms
-                .Select(platform => platform.StorageKey)
-                .OrderBy(storageKey => storageKey, StringComparer.Ordinal));
         var cacheKey = new ProfileCacheKey(profile.StableId, platformSignature);
         if (_cache.TryGetValue(cacheKey, out var cached)
             && cached.LastActivityUtc == profile.LastActivityUtc

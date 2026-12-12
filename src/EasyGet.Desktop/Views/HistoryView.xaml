@@ -1,5 +1,6 @@
 <UserControl x:Class="EasyGet.Views.HistoryView"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:controls="clr-namespace:EasyGet.Controls"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              Background="Transparent"
              Focusable="True"
@@ -8,34 +9,35 @@
              PreviewKeyDown="HistoryView_PreviewKeyDown">
 
     <UserControl.Resources>
-        <Style x:Key="RegularHistoryToolbar" TargetType="Grid">
-            <Setter Property="Visibility" Value="Visible"/>
+        <Style x:Key="FolderButton" TargetType="Button" BasedOn="{StaticResource SurfaceButton}">
+            <Setter Property="Height" Value="40"/>
+            <Setter Property="Padding" Value="8,0,4,0"/>
+            <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="BorderThickness" Value="0"/>
+            <Setter Property="CommandParameter" Value="{Binding}"/>
             <Style.Triggers>
-                <DataTrigger Binding="{Binding HasSelection}" Value="True">
-                    <Setter Property="Visibility" Value="Collapsed"/>
+                <DataTrigger Binding="{Binding IsSelected}" Value="True">
+                    <Setter Property="Background" Value="{StaticResource BgSurfaceHighestBrush}"/>
                 </DataTrigger>
             </Style.Triggers>
         </Style>
-        <Style x:Key="SelectionHistoryToolbar" TargetType="WrapPanel">
-            <Setter Property="Visibility" Value="Collapsed"/>
-            <Style.Triggers>
-                <DataTrigger Binding="{Binding HasSelection}" Value="True">
-                    <Setter Property="Visibility" Value="Visible"/>
-                </DataTrigger>
-            </Style.Triggers>
+        <Style x:Key="MediaAction" TargetType="Button" BasedOn="{StaticResource ToolbarIconButton}">
+            <Setter Property="Height" Value="34"/>
+            <Setter Property="Width" Value="Auto"/>
+            <Setter Property="Margin" Value="2,0"/>
+            <Setter Property="Background" Value="Transparent"/>
+            <Setter Property="BorderThickness" Value="0"/>
         </Style>
         <Style x:Key="HistoryFolderRail" TargetType="Border" BasedOn="{StaticResource ToolPanelBorder}">
-            <Setter Property="Visibility" Value="Visible"/>
             <Setter Property="Padding" Value="0"/>
             <Setter Property="Background" Value="{StaticResource BgSurfaceBrush}"/>
-            <Style.Triggers>
-                <DataTrigger Binding="{Binding DataContext.IsCompactLayout, RelativeSource={RelativeSource AncestorType=Window}}" Value="True">
-                    <Setter Property="Visibility" Value="Collapsed"/>
-                </DataTrigger>
-            </Style.Triggers>
+            <Setter Property="Visibility"
+                    Value="{Binding DataContext.IsCompactLayout, RelativeSource={RelativeSource AncestorType=Window}, Converter={StaticResource BoolToVisibility}, ConverterParameter=Invert}"/>
         </Style>
         <Style x:Key="HistoryFolderRailResizeThumb" TargetType="Thumb">
-            <Setter Property="Visibility" Value="Visible"/>
+            <Setter Property="Visibility"
+                    Value="{Binding DataContext.IsCompactLayout, RelativeSource={RelativeSource AncestorType=Window}, Converter={StaticResource BoolToVisibility}, ConverterParameter=Invert}"/>
             <Setter Property="Cursor" Value="SizeWE"/>
             <Setter Property="Background" Value="Transparent"/>
             <Setter Property="Template">
@@ -64,19 +66,10 @@
                     </ControlTemplate>
                 </Setter.Value>
             </Setter>
-            <Style.Triggers>
-                <DataTrigger Binding="{Binding DataContext.IsCompactLayout, RelativeSource={RelativeSource AncestorType=Window}}" Value="True">
-                    <Setter Property="Visibility" Value="Collapsed"/>
-                </DataTrigger>
-            </Style.Triggers>
         </Style>
         <Style x:Key="CompactHistoryFolders" TargetType="Grid">
-            <Setter Property="Visibility" Value="Collapsed"/>
-            <Style.Triggers>
-                <DataTrigger Binding="{Binding DataContext.IsCompactLayout, RelativeSource={RelativeSource AncestorType=Window}}" Value="True">
-                    <Setter Property="Visibility" Value="Visible"/>
-                </DataTrigger>
-            </Style.Triggers>
+            <Setter Property="Visibility"
+                    Value="{Binding DataContext.IsCompactLayout, RelativeSource={RelativeSource AncestorType=Window}, Converter={StaticResource BoolToVisibility}, FallbackValue=Collapsed}"/>
         </Style>
         <Style x:Key="RecentFolderDot" TargetType="Ellipse">
             <Setter Property="Width" Value="8"/>
@@ -120,17 +113,11 @@
         </Style>
     </UserControl.Resources>
 
-    <Grid Margin="26,24,26,30">
-        <Grid.RowDefinitions>
-            <RowDefinition Height="Auto"/>
-            <RowDefinition Height="*"/>
-        </Grid.RowDefinitions>
+    <Grid Margin="26,24,26,30"
+          controls:Tracks.Rows="Auto, *">
 
-        <Grid Grid.Row="0" Margin="0,0,0,20">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*"/>
-                <ColumnDefinition Width="Auto"/>
-            </Grid.ColumnDefinitions>
+        <Grid Grid.Row="0" Margin="0,0,0,20"
+              controls:Tracks.Columns="*, Auto">
             <StackPanel Grid.Column="0" VerticalAlignment="Center" Margin="0,0,16,0">
                 <TextBlock Text="媒体资料库" Style="{StaticResource TextCaption}" FontFamily="{StaticResource FontFamilyMono}"/>
                 <TextBlock Text="媒体库" Margin="0,7,0,0" Style="{StaticResource TextPageTitle}"/>
@@ -149,18 +136,11 @@
             </StackPanel>
         </Grid>
 
-        <Grid Grid.Row="1">
-            <Grid.RowDefinitions>
-                <RowDefinition Height="Auto"/>
-                <RowDefinition Height="*"/>
-            </Grid.RowDefinitions>
+        <Grid Grid.Row="1"
+              controls:Tracks.Rows="Auto, *">
 
-            <Grid Grid.Row="0" Height="40" Margin="0,0,0,8" Style="{StaticResource CompactHistoryFolders}">
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="Auto"/>
-                    <ColumnDefinition Width="16"/>
-                    <ColumnDefinition Width="*"/>
-                </Grid.ColumnDefinitions>
+            <Grid Grid.Row="0" Height="40" Margin="0,0,0,8" Style="{StaticResource CompactHistoryFolders}"
+                  controls:Tracks.Columns="Auto, 16, *">
                 <StackPanel Grid.Column="0" Orientation="Horizontal">
                     <Button Height="32" Padding="12,4" Style="{StaticResource SurfaceButton}"
                             Command="{Binding ShowAllFoldersCommand}" Content="全部下载"/>
@@ -168,11 +148,11 @@
                             Command="{Binding ShowUnfiledCommand}" Content="未整理"/>
                     <ComboBox Width="180" Height="32" Margin="8,0,0,0" Style="{StaticResource DarkComboBox}"
                               ItemsSource="{Binding HistoryFolders}" DisplayMemberPath="Name"
-                              SelectionChanged="CompactFolderCombo_SelectionChanged"
+                              SelectionChanged="CompactFolder_SelectionChanged"
                               ToolTip="选择整理文件夹"/>
                     <ComboBox Width="200" Height="32" Margin="8,0,0,0" Style="{StaticResource DarkComboBox}"
                               ItemsSource="{Binding BatchFolderCards}" DisplayMemberPath="Name"
-                              SelectionChanged="CompactBatchCombo_SelectionChanged"
+                              SelectionChanged="CompactFolder_SelectionChanged"
                               ToolTip="选择批量文件夹"/>
                 </StackPanel>
                 <TextBlock Grid.Column="2" Text="{Binding SelectedFolderTitle}"
@@ -182,12 +162,8 @@
                            IsHitTestVisible="False"/>
             </Grid>
 
-            <Grid Grid.Row="1">
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="Auto"/>
-                    <ColumnDefinition Width="Auto"/>
-                    <ColumnDefinition Width="*"/>
-                </Grid.ColumnDefinitions>
+            <Grid Grid.Row="1"
+                  controls:Tracks.Columns="Auto, Auto, *">
 
                 <Border x:Name="HistoryFolderRailHost"
                         Grid.Column="0"
@@ -195,26 +171,18 @@
                         MinWidth="220"
                         MaxWidth="360"
                         Style="{StaticResource HistoryFolderRail}">
-                    <Grid>
-                        <Grid.RowDefinitions>
-                            <RowDefinition Height="Auto"/>
-                            <RowDefinition Height="Auto"/>
-                            <RowDefinition Height="Auto"/>
-                            <RowDefinition Height="*"/>
-                        </Grid.RowDefinitions>
+                    <Grid controls:Tracks.Rows="Auto, Auto, Auto, *">
 
                         <Border Grid.Row="0" MinHeight="60" Padding="19,12"
                                 BorderBrush="{StaticResource BorderPrimaryBrush}" BorderThickness="0,0,0,1">
                             <Grid>
                                 <TextBlock Text="位置" Style="{StaticResource TextSection}" VerticalAlignment="Center"/>
-                                <ToggleButton x:Name="NewFolderToggle"
+                                <ToggleButton Content="&#xE838;"
+                                        x:Name="NewFolderToggle"
                                               Width="34" Height="34" Padding="0"
                                               HorizontalAlignment="Right" VerticalAlignment="Center"
                                               Style="{StaticResource ToolbarToggleButton}"
-                                              Checked="NewFolderToggle_Checked" Unchecked="NewFolderToggle_Unchecked"
-                                              ToolTip="新建整理文件夹" AutomationProperties.Name="新建整理文件夹">
-                                    <TextBlock Text="&#xE838;" Style="{StaticResource IconGlyph}" FontSize="{StaticResource IconSizeSmall}"/>
-                                </ToggleButton>
+                                              ToolTip="新建整理文件夹" AutomationProperties.Name="新建整理文件夹"/>
                             </Grid>
                         </Border>
 
@@ -252,29 +220,9 @@
                                             <Grid Margin="0,0,0,4" AllowDrop="True"
                                                   DragOver="HistoryFolder_DragOver" Drop="HistoryFolder_Drop">
                                                 <Grid x:Name="FolderDisplayRow">
-                                                    <Button Height="40" Padding="8,0,4,0"
-                                                            HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
-                                                            Command="{Binding DataContext.SelectFolderCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
-                                                            CommandParameter="{Binding}">
-                                                        <Button.Style>
-                                                            <Style TargetType="Button" BasedOn="{StaticResource SurfaceButton}">
-                                                                <Setter Property="Background" Value="Transparent"/>
-                                                                <Setter Property="BorderThickness" Value="0"/>
-                                                                <Style.Triggers>
-                                                                    <DataTrigger Binding="{Binding IsSelected}" Value="True"><Setter Property="Background" Value="{StaticResource BgSurfaceHighestBrush}"/></DataTrigger>
-                                                                </Style.Triggers>
-                                                            </Style>
-                                                        </Button.Style>
-                                                        <Grid>
-                                                            <Grid.ColumnDefinitions>
-                                                                <ColumnDefinition Width="16"/>
-                                                                <ColumnDefinition Width="20"/>
-                                                                <ColumnDefinition Width="8"/>
-                                                                <ColumnDefinition Width="*"/>
-                                                                <ColumnDefinition Width="Auto"/>
-                                                                <ColumnDefinition Width="76"/>
-                                                                <ColumnDefinition Width="4"/>
-                                                            </Grid.ColumnDefinitions>
+                                                    <Button Style="{StaticResource FolderButton}"
+                                                            Command="{Binding DataContext.SelectFolderCommand, RelativeSource={RelativeSource AncestorType=UserControl}}">
+                                                        <Grid controls:Tracks.Columns="16, 20, 8, *, Auto, 76, 4">
                                                             <TextBlock Grid.Column="1" Text="&#xE8B7;"
                                                                        Style="{StaticResource IconGlyph}"
                                                                        FontSize="{StaticResource IconSizeSmall}"
@@ -289,35 +237,31 @@
                                                         </Grid>
                                                     </Button>
                                                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,4,0">
-                                                        <Button Width="34" Height="34" Padding="0" Style="{StaticResource ToolbarIconButton}"
+                                                        <Button Content="&#xE70F;"
+                                                                Width="34" Height="34" Padding="0" Style="{StaticResource ToolbarIconButton}"
                                                                 Command="{Binding DataContext.BeginRenameFolderCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
-                                                                CommandParameter="{Binding}" ToolTip="重命名文件夹">
-                                                            <TextBlock Text="&#xE70F;" Style="{StaticResource IconGlyph}" FontSize="{StaticResource IconSizeSmall}"/>
-                                                        </Button>
-                                                        <Button Width="34" Height="34" Padding="0" Margin="4,0,0,0" Style="{StaticResource ToolbarIconButton}"
+                                                                CommandParameter="{Binding}" ToolTip="重命名文件夹" AutomationProperties.Name="重命名文件夹"/>
+                                                        <Button Content="&#xE74D;" Foreground="{StaticResource ErrorBrush}"
+                                                                Width="34" Height="34" Padding="0" Margin="4,0,0,0" Style="{StaticResource ToolbarIconButton}"
                                                                 Command="{Binding DataContext.DeleteFolderCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
-                                                                CommandParameter="{Binding}" ToolTip="删除文件夹">
-                                                            <TextBlock Text="&#xE74D;" Style="{StaticResource IconGlyph}" FontSize="{StaticResource IconSizeSmall}" Foreground="{StaticResource ErrorBrush}"/>
-                                                        </Button>
+                                                                CommandParameter="{Binding}" ToolTip="删除文件夹" AutomationProperties.Name="删除文件夹"/>
                                                     </StackPanel>
                                                 </Grid>
 
-                                                <Grid x:Name="FolderRenameRow" Height="40" Background="{StaticResource BgSurfaceBrush}">
-                                                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="34"/><ColumnDefinition Width="34"/></Grid.ColumnDefinitions>
+                                                <Grid x:Name="FolderRenameRow" Height="40" Background="{StaticResource BgSurfaceBrush}"
+                                                      controls:Tracks.Columns="*, 34, 34">
                                                     <TextBox x:Name="FolderRenameTextBox" Height="32" Margin="4" Padding="8,4" VerticalContentAlignment="Center"
                                                              Style="{StaticResource DarkTextBox}" Text="{Binding EditName, UpdateSourceTrigger=PropertyChanged}"
                                                              IsVisibleChanged="FolderRenameTextBox_IsVisibleChanged"
                                                              PreviewKeyDown="FolderRenameTextBox_PreviewKeyDown"/>
-                                                    <Button Grid.Column="1" Width="34" Height="34" Padding="0" Style="{StaticResource ToolbarIconButton}"
+                                                    <Button Content="&#xE73E;"
+                                                            Grid.Column="1" Width="34" Height="34" Padding="0" Style="{StaticResource ToolbarIconButton}"
                                                             Command="{Binding DataContext.SaveRenameFolderCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
-                                                            CommandParameter="{Binding}" ToolTip="保存名称">
-                                                        <TextBlock Text="&#xE73E;" Style="{StaticResource IconGlyph}" FontSize="{StaticResource IconSizeSmall}"/>
-                                                    </Button>
-                                                    <Button Grid.Column="2" Width="34" Height="34" Padding="0" Style="{StaticResource ToolbarIconButton}"
+                                                            CommandParameter="{Binding}" ToolTip="保存名称" AutomationProperties.Name="保存名称"/>
+                                                    <Button Content="&#xE711;"
+                                                            Grid.Column="2" Width="34" Height="34" Padding="0" Style="{StaticResource ToolbarIconButton}"
                                                             Command="{Binding DataContext.CancelRenameFolderCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
-                                                            CommandParameter="{Binding}" ToolTip="取消重命名">
-                                                        <TextBlock Text="&#xE711;" Style="{StaticResource IconGlyph}" FontSize="{StaticResource IconSizeSmall}"/>
-                                                    </Button>
+                                                            CommandParameter="{Binding}" ToolTip="取消重命名" AutomationProperties.Name="取消重命名"/>
                                                 </Grid>
                                             </Grid>
                                             <DataTemplate.Triggers>
@@ -338,22 +282,9 @@
                                     <ItemsControl.ItemTemplate>
                                         <DataTemplate>
                                             <Grid Height="40" Margin="0,0,0,4">
-                                                <Button Height="40" MinWidth="0" Padding="8,0,4,0"
-                                                         HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch"
-                                                         Command="{Binding DataContext.SelectBatchFolderCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
-                                                         CommandParameter="{Binding}"
-                                                         Tag="{Binding DataContext, RelativeSource={RelativeSource AncestorType=UserControl}}">
-                                                    <Button.Style>
-                                                        <Style TargetType="Button" BasedOn="{StaticResource SurfaceButton}">
-                                                            <Setter Property="Background" Value="Transparent"/>
-                                                            <Setter Property="BorderThickness" Value="0"/>
-                                                            <Style.Triggers>
-                                                                <DataTrigger Binding="{Binding IsSelected}" Value="True">
-                                                                    <Setter Property="Background" Value="{StaticResource BgSurfaceHighestBrush}"/>
-                                                                </DataTrigger>
-                                                            </Style.Triggers>
-                                                        </Style>
-                                                    </Button.Style>
+                                                <Button Style="{StaticResource FolderButton}"
+                                                        Command="{Binding DataContext.SelectBatchFolderCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                                        Tag="{Binding DataContext, RelativeSource={RelativeSource AncestorType=UserControl}}">
                                                     <Button.ContextMenu>
                                                         <ContextMenu DataContext="{Binding PlacementTarget, RelativeSource={RelativeSource Self}}">
                                                             <MenuItem Header="删除批量文件夹及其历史记录"
@@ -368,15 +299,7 @@
                                                             </MenuItem>
                                                         </ContextMenu>
                                                     </Button.ContextMenu>
-                                                    <Grid>
-                                                        <Grid.ColumnDefinitions>
-                                                            <ColumnDefinition Width="16"/>
-                                                            <ColumnDefinition Width="20"/>
-                                                            <ColumnDefinition Width="8"/>
-                                                            <ColumnDefinition Width="*"/>
-                                                            <ColumnDefinition Width="Auto"/>
-                                                            <ColumnDefinition Width="4"/>
-                                                        </Grid.ColumnDefinitions>
+                                                    <Grid controls:Tracks.Columns="16, 20, 8, *, Auto, 4">
                                                         <Ellipse Grid.Column="0" Style="{StaticResource RecentFolderDot}"
                                                                  ToolTip="刚刚完成"/>
                                                         <TextBlock Grid.Column="1" Text="&#xE8D5;"
@@ -401,7 +324,8 @@
 
                         <Popup x:Name="NewFolderPopup" PlacementTarget="{Binding ElementName=NewFolderToggle}"
                                Placement="Top" StaysOpen="False" AllowsTransparency="True"
-                               Opened="NewFolderPopup_Opened" Closed="NewFolderPopup_Closed">
+                               IsOpen="{Binding IsChecked, ElementName=NewFolderToggle, Mode=TwoWay}"
+                               Opened="NewFolderPopup_Opened">
                             <Border Width="252" Padding="12" Margin="0,0,0,8" Style="{StaticResource PopoverBorder}">
                                 <StackPanel>
                                     <TextBlock Text="新建整理文件夹" Style="{StaticResource TextBodyStrong}"/>
@@ -410,9 +334,9 @@
                                              PreviewKeyDown="NewFolderTextBox_PreviewKeyDown"/>
                                     <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,8,0,0">
                                         <Button Height="32" Padding="12,4" Style="{StaticResource SurfaceButton}"
-                                                Click="CancelNewFolderButton_Click" Content="取消"/>
+                                                Click="CloseNewFolder_Click" Content="取消"/>
                                         <Button Height="32" Padding="12,4" Margin="8,0,0,0" Style="{StaticResource AccentButton}"
-                                                Command="{Binding CreateFolderCommand}" Click="CreateFolderButton_Click" Content="创建"/>
+                                                Command="{Binding CreateFolderCommand}" Click="CloseNewFolder_Click" Content="创建"/>
                                     </StackPanel>
                                 </StackPanel>
                             </Border>
@@ -443,13 +367,7 @@
                             <RowDefinition Height="*"/>
                         </Grid.RowDefinitions>
 
-                        <Grid Grid.Row="0" MinHeight="92">
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="*"/>
-                            </Grid.ColumnDefinitions>
+                        <UniformGrid Columns="4" MinHeight="92">
                             <Border Grid.Column="0" Style="{StaticResource HistoryMetricCell}">
                                 <StackPanel>
                                     <TextBlock Text="位置" Style="{StaticResource TextCaption}"/>
@@ -484,19 +402,13 @@
                                                TextTrimming="CharacterEllipsis" ToolTip="{Binding StorageStatusText, Mode=OneWay}"/>
                                 </StackPanel>
                             </Border>
-                        </Grid>
+                        </UniformGrid>
 
                         <Border Grid.Row="1" MinHeight="60" Padding="16,10"
                                 BorderBrush="{StaticResource BorderPrimaryBrush}" BorderThickness="0,0,0,1">
                             <Grid>
-                                <Grid Style="{StaticResource RegularHistoryToolbar}">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="300"/>
-                                        <ColumnDefinition Width="10"/>
-                                        <ColumnDefinition Width="Auto"/>
-                                        <ColumnDefinition Width="*"/>
-                                        <ColumnDefinition Width="Auto"/>
-                                    </Grid.ColumnDefinitions>
+                                <Grid Visibility="{Binding HasSelection, Converter={StaticResource BoolToVisibility}, ConverterParameter=Invert}"
+                                      controls:Tracks.Columns="300, 10, Auto, *, Auto">
                                     <Border Grid.Column="0" Style="{StaticResource SearchFieldBorder}" Height="42">
                                         <Grid>
                                             <TextBlock Text="&#xE721;" Style="{StaticResource IconGlyph}" FontSize="{StaticResource IconSizeSmall}"
@@ -507,17 +419,8 @@
                                                      VerticalContentAlignment="Center" FontSize="{StaticResource FontSizeBody}"/>
                                             <TextBlock Text="搜索标题、平台或文件夹" Margin="26,0,8,0"
                                                        VerticalAlignment="Center" Foreground="{StaticResource TextMutedBrush}"
-                                                       FontSize="{StaticResource FontSizeCaption}" IsHitTestVisible="False">
-                                                <TextBlock.Style>
-                                                    <Style TargetType="TextBlock">
-                                                        <Setter Property="Visibility" Value="Collapsed"/>
-                                                        <Style.Triggers>
-                                                            <DataTrigger Binding="{Binding SearchKeyword}" Value=""><Setter Property="Visibility" Value="Visible"/></DataTrigger>
-                                                            <DataTrigger Binding="{Binding SearchKeyword}" Value="{x:Null}"><Setter Property="Visibility" Value="Visible"/></DataTrigger>
-                                                        </Style.Triggers>
-                                                    </Style>
-                                                </TextBlock.Style>
-                                            </TextBlock>
+                                                       FontSize="{StaticResource FontSizeCaption}" IsHitTestVisible="False"
+                                                       Visibility="{Binding SearchKeyword, Converter={StaticResource StringToVisibility}, ConverterParameter=Empty}"/>
                                         </Grid>
                                     </Border>
                                     <Border Grid.Column="2" Background="{StaticResource BgInputBrush}"
@@ -538,103 +441,89 @@
                                             Command="{Binding ToggleSelectAllVisibleCommand}" Content="{Binding SelectAllVisibleActionText}"/>
                                 </Grid>
 
-                                <WrapPanel Style="{StaticResource SelectionHistoryToolbar}" VerticalAlignment="Center">
-                                    <Border Height="34" Padding="12,4" CornerRadius="9" Margin="0,0,8,6"
-                                            Background="{DynamicResource AccentContainerBrush}">
-                                        <TextBlock Text="{Binding SelectionSummaryText}" VerticalAlignment="Center"
-                                                   Style="{StaticResource TextBodyStrong}" Foreground="{DynamicResource AccentBrush}"/>
-                                    </Border>
-                                    <Button Height="34" Padding="12,4" Margin="0,0,8,6"
-                                            Style="{StaticResource SurfaceButton}" Command="{Binding ClearSelectionCommand}" Content="取消选择"/>
-                                    <Grid Width="190" Height="34" Margin="0,0,8,6">
-                                        <ComboBox Height="34" Style="{StaticResource DarkComboBox}"
-                                                  ItemsSource="{Binding BulkTargetFolders}" SelectedItem="{Binding BulkTargetFolder}"
-                                                  DisplayMemberPath="DisplayName" IsEnabled="{Binding HasBulkTargetFolders}"
-                                                  ToolTip="{Binding BulkTargetFolder.Directory}"
-                                                  AutomationProperties.Name="选择目标文件夹"/>
-                                        <TextBlock Text="{Binding BulkTargetFolderPlaceholderText}"
-                                                   Margin="12,0,32,0" VerticalAlignment="Center"
-                                                   FontSize="{StaticResource FontSizeCaption}" Foreground="{StaticResource TextMutedBrush}"
-                                                   TextTrimming="CharacterEllipsis" IsHitTestVisible="False">
-                                            <TextBlock.Style>
-                                                <Style TargetType="TextBlock">
-                                                    <Setter Property="Visibility" Value="Collapsed"/>
-                                                    <Style.Triggers>
-                                                        <DataTrigger Binding="{Binding BulkTargetFolder}" Value="{x:Null}"><Setter Property="Visibility" Value="Visible"/></DataTrigger>
-                                                    </Style.Triggers>
-                                                </Style>
-                                            </TextBlock.Style>
-                                        </TextBlock>
-                                    </Grid>
-                                    <Button Height="34" Padding="12,4" Margin="0,0,8,6" Style="{StaticResource AccentButton}"
-                                            Command="{Binding MoveSelectedToFolderCommand}" Content="移动"/>
-                                    <Button Height="34" Padding="12,4" Margin="0,0,8,6"
-                                            Style="{StaticResource SurfaceButton}" Command="{Binding RemoveSelectedFromFolderCommand}" Content="移出文件夹"/>
-                                    <Button Height="34" Padding="12,4" Margin="0,0,0,6"
-                                            Style="{StaticResource SurfaceButton}" Foreground="{StaticResource ErrorBrush}"
-                                            Command="{Binding DeleteSelectedCommand}" Content="删除"
-                                            ToolTip="左键仅删除记录；右键可同时删除本地文件">
-                                        <Button.ContextMenu>
-                                            <ContextMenu>
-                                                <MenuItem Header="同时删除本地文件"
-                                                          Command="{Binding PlacementTarget.DataContext.DeleteSelectedFilesAndRecordsCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"/>
-                                            </ContextMenu>
-                                        </Button.ContextMenu>
-                                    </Button>
-                                </WrapPanel>
+                                <controls:SectionPresenter Section="{Binding HasSelection}"
+                                                           HorizontalContentAlignment="Stretch">
+                                    <controls:SectionPresenter.Resources>
+                                        <DataTemplate x:Key="True">
+                                            <WrapPanel x:Name="SelectionHistoryToolbar" VerticalAlignment="Center">
+                                                <Border Height="34" Padding="12,4" CornerRadius="9" Margin="0,0,8,6"
+                                                        Background="{DynamicResource AccentContainerBrush}">
+                                                    <TextBlock Text="{Binding SelectionSummaryText}" VerticalAlignment="Center"
+                                                               Style="{StaticResource TextBodyStrong}" Foreground="{DynamicResource AccentBrush}"/>
+                                                </Border>
+                                                <Button Height="34" Padding="12,4" Margin="0,0,8,6"
+                                                        Style="{StaticResource SurfaceButton}" Command="{Binding ClearSelectionCommand}" Content="取消选择"/>
+                                                <Grid Width="190" Height="34" Margin="0,0,8,6">
+                                                    <ComboBox Height="34" Style="{StaticResource DarkComboBox}"
+                                                              ItemsSource="{Binding BulkTargetFolders}" SelectedItem="{Binding BulkTargetFolder}"
+                                                              DisplayMemberPath="DisplayName" IsEnabled="{Binding HasBulkTargetFolders}"
+                                                              ToolTip="{Binding BulkTargetFolder.Directory}"
+                                                              AutomationProperties.Name="选择目标文件夹"/>
+                                                    <TextBlock Text="{Binding BulkTargetFolderPlaceholderText}"
+                                                               Margin="12,0,32,0" VerticalAlignment="Center"
+                                                               FontSize="{StaticResource FontSizeCaption}" Foreground="{StaticResource TextMutedBrush}"
+                                                               TextTrimming="CharacterEllipsis" IsHitTestVisible="False"
+                                                               Visibility="{Binding BulkTargetFolder, Converter={StaticResource EqualsToVisibilityConverter}}"/>
+                                                </Grid>
+                                                <Button Height="34" Padding="12,4" Margin="0,0,8,6" Style="{StaticResource AccentButton}"
+                                                        Command="{Binding MoveSelectedToFolderCommand}" Content="移动"/>
+                                                <Button Height="34" Padding="12,4" Margin="0,0,8,6"
+                                                        Style="{StaticResource SurfaceButton}" Command="{Binding RemoveSelectedFromFolderCommand}" Content="移出文件夹"/>
+                                                <Button Height="34" Padding="12,4" Margin="0,0,0,6"
+                                                        Style="{StaticResource SurfaceButton}" Foreground="{StaticResource ErrorBrush}"
+                                                        Command="{Binding DeleteSelectedCommand}" Content="删除"
+                                                        ToolTip="左键仅删除记录；右键可同时删除本地文件">
+                                                    <Button.ContextMenu>
+                                                        <ContextMenu>
+                                                            <MenuItem Header="同时删除本地文件"
+                                                                      Command="{Binding PlacementTarget.DataContext.DeleteSelectedFilesAndRecordsCommand, RelativeSource={RelativeSource AncestorType=ContextMenu}}"/>
+                                                        </ContextMenu>
+                                                    </Button.ContextMenu>
+                                                </Button>
+                                            </WrapPanel>
+                                        </DataTemplate>
+                                    </controls:SectionPresenter.Resources>
+                                </controls:SectionPresenter>
                             </Grid>
                         </Border>
 
                         <Grid Grid.Row="2" Margin="16,16,0,0">
 
-                    <StackPanel x:Name="PureEmptyPanel" HorizontalAlignment="Center" VerticalAlignment="Center">
+                    <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
                         <StackPanel.Style>
                             <Style TargetType="StackPanel">
-                                <Setter Property="Visibility" Value="Collapsed"/>
                                 <Style.Triggers>
-                                    <MultiDataTrigger>
-                                        <MultiDataTrigger.Conditions>
-                                            <Condition Binding="{Binding TotalHistoryCount}" Value="0"/>
-                                            <Condition Binding="{Binding IsLoadingHistory}" Value="False"/>
-                                        </MultiDataTrigger.Conditions>
-                                        <Setter Property="Visibility" Value="Visible"/>
-                                    </MultiDataTrigger>
-                                </Style.Triggers>
-                            </Style>
-                        </StackPanel.Style>
-                        <TextBlock Text="&#xE81C;" Style="{StaticResource IconGlyph}" FontSize="{StaticResource IconSizeEmptyState}"
-                                   Foreground="{StaticResource TextDisabledBrush}" HorizontalAlignment="Center"/>
-                        <TextBlock Text="还没有下载记录" Margin="0,12,0,0" Style="{StaticResource TextBodyStrong}"/>
-                        <TextBlock Text="完成的媒体会自动出现在这里" Margin="0,4,0,0" Style="{StaticResource TextCaption}"/>
-                    </StackPanel>
-
-                    <StackPanel x:Name="NoMatchPanel" HorizontalAlignment="Center" VerticalAlignment="Center">
-                        <StackPanel.Style>
-                            <Style TargetType="StackPanel">
-                                <Setter Property="Visibility" Value="Collapsed"/>
-                                <Style.Triggers>
-                                    <MultiDataTrigger>
-                                        <MultiDataTrigger.Conditions>
-                                            <Condition Binding="{Binding TotalHistoryCount}" Value="0"/>
-                                            <Condition Binding="{Binding IsLoadingHistory}" Value="False"/>
-                                        </MultiDataTrigger.Conditions>
+                                    <DataTrigger Binding="{Binding IsLoadingHistory}" Value="True">
                                         <Setter Property="Visibility" Value="Collapsed"/>
-                                    </MultiDataTrigger>
-                                    <MultiDataTrigger>
-                                        <MultiDataTrigger.Conditions>
-                                            <Condition Binding="{Binding HasVisibleHistory}" Value="False"/>
-                                            <Condition Binding="{Binding IsLoadingHistory}" Value="False"/>
-                                        </MultiDataTrigger.Conditions>
-                                        <Setter Property="Visibility" Value="Visible"/>
-                                    </MultiDataTrigger>
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding HasVisibleHistory}" Value="True">
+                                        <Setter Property="Visibility" Value="Collapsed"/>
+                                    </DataTrigger>
                                 </Style.Triggers>
                             </Style>
                         </StackPanel.Style>
-                        <TextBlock Text="&#xE721;" Style="{StaticResource IconGlyph}" FontSize="{StaticResource IconSizeEmptyState}"
-                                   Foreground="{StaticResource TextDisabledBrush}" HorizontalAlignment="Center"/>
-                        <TextBlock Text="没有匹配的历史记录" Margin="0,12,0,0" Style="{StaticResource TextBodyStrong}"/>
-                        <Button Content="清除搜索与筛选" Margin="0,12,0,0" Height="32" Padding="12,4"
-                                Style="{StaticResource SurfaceButton}" Command="{Binding ClearFilterAndSearchCommand}"/>
+                        <StackPanel Visibility="{Binding TotalHistoryCount, Converter={StaticResource EqualsToVisibilityConverter}, ConverterParameter=0}">
+                            <TextBlock Text="&#xE81C;" Style="{StaticResource IconGlyph}" FontSize="{StaticResource IconSizeEmptyState}"
+                                       Foreground="{StaticResource TextDisabledBrush}" HorizontalAlignment="Center"/>
+                            <TextBlock Text="还没有下载记录" Margin="0,12,0,0" Style="{StaticResource TextBodyStrong}"/>
+                            <TextBlock Text="完成的媒体会自动出现在这里" Margin="0,4,0,0" Style="{StaticResource TextCaption}"/>
+                        </StackPanel>
+                        <StackPanel>
+                            <StackPanel.Style>
+                                <Style TargetType="StackPanel">
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding TotalHistoryCount}" Value="0">
+                                            <Setter Property="Visibility" Value="Collapsed"/>
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </StackPanel.Style>
+                            <TextBlock Text="&#xE721;" Style="{StaticResource IconGlyph}" FontSize="{StaticResource IconSizeEmptyState}"
+                                       Foreground="{StaticResource TextDisabledBrush}" HorizontalAlignment="Center"/>
+                            <TextBlock Text="没有匹配的历史记录" Margin="0,12,0,0" Style="{StaticResource TextBodyStrong}"/>
+                            <Button Content="清除搜索与筛选" Margin="0,12,0,0" Height="32" Padding="12,4"
+                                    Style="{StaticResource SurfaceButton}" Command="{Binding ClearFilterAndSearchCommand}"/>
+                        </StackPanel>
                     </StackPanel>
 
                     <Border HorizontalAlignment="Center" VerticalAlignment="Top" Padding="12,8" CornerRadius="5"
@@ -685,12 +574,7 @@
                                                             </Style.Triggers>
                                                         </Style>
                                                     </Border.Style>
-                                                    <Grid>
-                                                        <Grid.RowDefinitions>
-                                                            <RowDefinition Height="150"/>
-                                                            <RowDefinition Height="140"/>
-                                                            <RowDefinition Height="50"/>
-                                                        </Grid.RowDefinitions>
+                                                    <Grid controls:Tracks.Rows="150, 140, 50">
                                                         <Border Grid.Row="0" Background="{StaticResource BgSurfaceHighestBrush}" ClipToBounds="True" CornerRadius="11,11,0,0"
                                                                 BorderBrush="{StaticResource BorderPrimaryBrush}" BorderThickness="0,0,0,1">
                                                             <Grid>
@@ -724,12 +608,8 @@
                                                             </Grid>
                                                         </Border>
 
-                                                        <Grid Grid.Row="1" Margin="14,12">
-                                                            <Grid.RowDefinitions>
-                                                                <RowDefinition Height="48"/>
-                                                                <RowDefinition Height="Auto"/>
-                                                                <RowDefinition Height="*"/>
-                                                            </Grid.RowDefinitions>
+                                                        <Grid Grid.Row="1" Margin="14,12"
+                                                              controls:Tracks.Rows="48, Auto, *">
                                                             <TextBlock Text="{Binding Title}" Style="{StaticResource TextCardTitle}"
                                                                        TextWrapping="Wrap" TextTrimming="CharacterEllipsis"
                                                                        LineHeight="22" MaxHeight="44"/>
@@ -756,50 +636,30 @@
                                                                 BorderBrush="{StaticResource BorderPrimaryBrush}" BorderThickness="0,1,0,0"
                                                                 Padding="8,7">
                                                             <Grid>
-                                                                <Grid x:Name="NormalActions">
-                                                                    <Grid.ColumnDefinitions>
-                                                                        <ColumnDefinition Width="*"/>
-                                                                        <ColumnDefinition Width="*"/>
-                                                                        <ColumnDefinition Width="*"/>
-                                                                        <ColumnDefinition Width="*"/>
-                                                                    </Grid.ColumnDefinitions>
-                                                                    <Button Grid.Column="0" Height="34" Margin="2,0" Padding="0"
-                                                                            Background="Transparent" BorderThickness="0" Style="{StaticResource SurfaceButton}"
+                                                                <Grid x:Name="NormalActions"
+                                                                      controls:Tracks.Columns="*, *, *, *">
+                                                                    <Button Grid.Column="0" Content="&#xE768;" Style="{StaticResource MediaAction}"
                                                                             Command="{Binding DataContext.PreviewFileCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
-                                                                            CommandParameter="{Binding AvailableFilePath}" ToolTip="播放或预览文件" AutomationProperties.Name="预览文件">
-                                                                        <TextBlock Text="&#xE768;" Style="{StaticResource IconGlyph}" FontSize="{StaticResource IconSizeSmall}"/>
-                                                                    </Button>
-                                                                    <Button Grid.Column="1" Height="34" Margin="2,0" Padding="0"
-                                                                            Background="Transparent" BorderThickness="0" Style="{StaticResource SurfaceButton}"
+                                                                            CommandParameter="{Binding AvailableFilePath}" ToolTip="播放或预览文件" AutomationProperties.Name="预览文件"/>
+                                                                    <Button Grid.Column="1" Content="&#xE8B7;" Style="{StaticResource MediaAction}"
                                                                             Command="{Binding DataContext.OpenFolderCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
-                                                                            CommandParameter="{Binding AvailableFilePath}" ToolTip="打开所在文件夹" AutomationProperties.Name="打开文件夹">
-                                                                        <TextBlock Text="&#xE8B7;" Style="{StaticResource IconGlyph}" FontSize="{StaticResource IconSizeSmall}"/>
-                                                                    </Button>
-                                                                    <Button Grid.Column="2" Height="34" Margin="2,0" Padding="0"
-                                                                            Background="Transparent" BorderThickness="0" Style="{StaticResource SurfaceButton}"
+                                                                            CommandParameter="{Binding AvailableFilePath}" ToolTip="打开所在文件夹" AutomationProperties.Name="打开文件夹"/>
+                                                                    <Button Grid.Column="2" Content="&#xE8A7;" Style="{StaticResource MediaAction}"
                                                                             Command="{Binding DataContext.OpenSourceUrlCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
-                                                                            CommandParameter="{Binding Url}" ToolTip="打开来源页" AutomationProperties.Name="打开来源页">
-                                                                        <TextBlock Text="&#xE8A7;" Style="{StaticResource IconGlyph}" FontSize="{StaticResource IconSizeSmall}"/>
-                                                                    </Button>
-                                                                    <Button Grid.Column="3" Height="34" Margin="2,0" Padding="0"
-                                                                            Background="Transparent" BorderThickness="0" Style="{StaticResource SurfaceButton}"
+                                                                            CommandParameter="{Binding Url}" ToolTip="打开来源页" AutomationProperties.Name="打开来源页"/>
+                                                                    <Button Grid.Column="3" Content="&#xE74D;" Style="{StaticResource MediaAction}" Foreground="{StaticResource ErrorBrush}"
                                                                             Command="{Binding DataContext.DeleteItemCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
-                                                                            CommandParameter="{Binding Id}" ToolTip="删除记录" AutomationProperties.Name="删除记录">
-                                                                        <TextBlock Text="&#xE74D;" Style="{StaticResource IconGlyph}" FontSize="{StaticResource IconSizeSmall}" Foreground="{StaticResource ErrorBrush}"/>
-                                                                    </Button>
+                                                                            CommandParameter="{Binding Id}" ToolTip="删除记录" AutomationProperties.Name="删除记录"/>
                                                                 </Grid>
-                                                                <Grid x:Name="MissingActions" Visibility="Collapsed">
-                                                                    <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="42"/></Grid.ColumnDefinitions>
+                                                                <Grid x:Name="MissingActions" Visibility="Collapsed"
+                                                                      controls:Tracks.Columns="*, 42">
                                                                     <Button Grid.Column="0" Height="34" Margin="2,0" Padding="12,4"
                                                                             Style="{StaticResource SurfaceButton}" Foreground="{DynamicResource AccentBrush}" Content="重新下载"
                                                                             Command="{Binding DataContext.RedownloadHistoryItemCommand, RelativeSource={RelativeSource AncestorType=Window}}"
                                                                             CommandParameter="{Binding}"/>
-                                                                    <Button Grid.Column="1" Height="34" Margin="4,0,0,0" Padding="0"
-                                                                            Background="Transparent" BorderThickness="0" Style="{StaticResource SurfaceButton}"
+                                                                    <Button Grid.Column="1" Content="&#xE74D;" Style="{StaticResource MediaAction}" Foreground="{StaticResource ErrorBrush}"
                                                                             Command="{Binding DataContext.DeleteItemCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
-                                                                            CommandParameter="{Binding Id}" ToolTip="删除失效记录" AutomationProperties.Name="删除失效记录">
-                                                                        <TextBlock Text="&#xE74D;" Style="{StaticResource IconGlyph}" FontSize="{StaticResource IconSizeSmall}" Foreground="{StaticResource ErrorBrush}"/>
-                                                                    </Button>
+                                                                            CommandParameter="{Binding Id}" ToolTip="删除失效记录" AutomationProperties.Name="删除失效记录"/>
                                                                 </Grid>
                                                             </Grid>
                                                         </Border>

@@ -8,6 +8,33 @@ namespace EasyGet.Tests;
 
 public class CommonConvertersTests
 {
+    [Theory]
+    [InlineData(false, null, false)]
+    [InlineData(true, null, true)]
+    [InlineData(false, "Invert", true)]
+    [InlineData(true, "Invert", false)]
+    public void BooleanVisibility_RoundTripsInBothDirections(bool value, string? mode, bool visible)
+    {
+        var converter = new BoolToVisibilityConverter();
+        var result = converter.Convert(value, typeof(System.Windows.Visibility), mode!, CultureInfo.InvariantCulture);
+        Assert.Equal(visible ? System.Windows.Visibility.Visible : System.Windows.Visibility.Collapsed, result);
+        Assert.Equal(value, converter.ConvertBack(result, typeof(bool), mode!, CultureInfo.InvariantCulture));
+    }
+
+    [Theory]
+    [InlineData(null, true)]
+    [InlineData("", true)]
+    [InlineData("  ", true)]
+    [InlineData("https://example.test", false)]
+    public void PlaceholderAndContentAreMutuallyExclusive(string? value, bool empty)
+    {
+        var converter = new StringToVisibilityConverter();
+        var placeholder = converter.Convert(value!, typeof(System.Windows.Visibility), "Empty", CultureInfo.InvariantCulture);
+        var content = converter.Convert(value!, typeof(System.Windows.Visibility), null!, CultureInfo.InvariantCulture);
+        Assert.Equal(empty ? System.Windows.Visibility.Visible : System.Windows.Visibility.Collapsed, placeholder);
+        Assert.NotEqual(placeholder, content);
+    }
+
     [Fact]
     public void PlatformToColorConverter_ReusesFrozenBrushesCaseInsensitively()
     {

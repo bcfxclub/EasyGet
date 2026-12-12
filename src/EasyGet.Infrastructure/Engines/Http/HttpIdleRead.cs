@@ -1,5 +1,3 @@
-using System.IO;
-
 namespace EasyGet.Services;
 
 internal static class HttpIdleRead

@@ -1,5 +1,3 @@
-using System.IO;
-using EasyGet.Services;
 using EasyGet.Services.Cookies;
 using EasyGet.ViewModels;
 using Microsoft.Extensions.DependencyInjection;
@@ -19,32 +17,32 @@ internal static class DesktopServices
         return services;
     }
 
+    // Resolve aliases lazily, so a host override still supplies the one shared instance.
+    private static void AddShared<TService, TImplementation>(IServiceCollection services)
+        where TService : class where TImplementation : class, TService
+    {
+        services.AddSingleton<TImplementation>();
+        services.AddSingleton<TService>(sp => sp.GetRequiredService<TImplementation>());
+    }
+
+    private static string ConfigRoot(IServiceProvider provider) => provider.GetRequiredService<ConfigService>().ConfigDirectory;
+
     private static void AddStorage(IServiceCollection services)
     {
-        services.AddSingleton<ConfigService>();
-        services.AddSingleton<IAppSettings>(sp => sp.GetRequiredService<ConfigService>());
-        services.AddSingleton<HistoryService>();
-        services.AddSingleton<ISubscriptionScheduleReader>(sp => sp.GetRequiredService<HistoryService>());
+        AddShared<IAppSettings, ConfigService>(services);
+        AddShared<ISubscriptionScheduleReader, HistoryService>(services);
         services.AddSingleton<ICollectionRefreshStore, HistoryCollectionRefreshStore>();
         services.AddSingleton<ExistingCollectionFolderStore>();
         services.AddSingleton<HistoryDirectoryDiscoveryService>();
         services.AddSingleton<HistoryThumbnailService>();
         services.AddSingleton<TaskQueuePersistenceService>();
         services.AddSingleton<DownloadFileDeletionService>();
-        services.AddSingleton<SupportBundleService>(provider =>
-        {
-            var configDirectory = provider.GetRequiredService<ConfigService>().ConfigDirectory;
-            return new SupportBundleService(
-                configDirectory,
-                [
-                    Path.Combine(configDirectory, "logs"),
-                    Path.Combine(AppContext.BaseDirectory, "logs"),
-                    Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "EasyGet", "logs")
-                ]);
-        });
-        services.AddSingleton<UserDataBackupService>(provider =>
-            new UserDataBackupService(UserDataBackupPaths.FromConfigDirectory(
-                provider.GetRequiredService<ConfigService>().ConfigDirectory)));
+        services.AddSingleton(sp => new SupportBundleService(ConfigRoot(sp),
+        [
+            Path.Combine(AppContext.BaseDirectory, "logs"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "EasyGet", "logs")
+        ]));
+        services.AddSingleton(sp => new UserDataBackupService(UserDataBackupPaths.FromConfigDirectory(ConfigRoot(sp))));
     }
 
     private static void AddAuthentication(IServiceCollection services)
@@ -52,44 +50,27 @@ internal static class DesktopServices
         services.AddSingleton<IBrowserProfileDiscoveryService, BrowserProfileDiscoveryService>();
         services.AddSingleton<IBrowserCookieLoginDetector, BrowserCookieLoginDetector>();
         services.AddSingleton<IDefaultBrowserLauncher, DefaultBrowserLauncher>();
-        services.AddSingleton<PlatformCookieVault>(provider =>
-            new PlatformCookieVault(
-                provider.GetRequiredService<ConfigService>().ConfigDirectory));
-        services.AddSingleton<ICookieHealthStore>(provider =>
-            new CookieHealthStore(
-                provider.GetRequiredService<ConfigService>().ConfigDirectory));
+        services.AddSingleton(sp => new PlatformCookieVault(ConfigRoot(sp)));
+        services.AddSingleton<ICookieHealthStore>(sp => new CookieHealthStore(ConfigRoot(sp)));
         services.AddSingleton<IManagedLoginWindowFactory, ManagedLoginWindowFactory>();
-        services.AddSingleton<IManagedLoginSessionService>(provider =>
-            new ManagedLoginSessionService(
-                provider.GetRequiredService<IManagedLoginWindowFactory>(),
-                Path.Combine(
-                    provider.GetRequiredService<ConfigService>().ConfigDirectory,
-                    "sessions")));
-        services.AddSingleton<CookieAcquisitionCoordinator>(provider =>
-            new CookieAcquisitionCoordinator(
-                provider.GetRequiredService<ConfigService>(),
-                provider.GetRequiredService<PlatformCookieVault>(),
-                provider.GetRequiredService<IBrowserProfileDiscoveryService>(),
-                provider.GetRequiredService<ICookieHealthStore>(),
-                provider.GetRequiredService<IManagedLoginSessionService>(),
-                CookieFileLease.DefaultTemporaryDirectory,
-                provider.GetRequiredService<IBrowserCookieLoginDetector>()));
+        services.AddSingleton<IManagedLoginSessionService>(sp => new ManagedLoginSessionService(
+            sp.GetRequiredService<IManagedLoginWindowFactory>(), Path.Combine(ConfigRoot(sp), "sessions")));
+        services.AddSingleton(sp => ActivatorUtilities.CreateInstance<CookieAcquisitionCoordinator>(
+            sp, CookieFileLease.DefaultTemporaryDirectory));
     }
 
     private static void AddDownloads(IServiceCollection services)
     {
-        services.AddSingleton<EnvironmentService>();
-        services.AddSingleton<IEnvironmentProbe>(sp => sp.GetRequiredService<EnvironmentService>());
+        AddShared<IEnvironmentProbe, EnvironmentService>(services);
         services.AddSingleton<DownloadPreflightService>();
         services.AddSingleton<FirstRunReadinessService>();
         services.AddSingleton<FailureRecoveryAdvisor>();
         services.AddSingleton<DownloadDuplicateDetector>();
         services.AddSingleton<IYangshipinDownloadService, YangshipinDownloadService>();
         services.AddSingleton(sp => new XiaohongshuImageDownloadService(
-            sp.GetRequiredService<ConfigService>(), UpdateOnUiThread));
-        services.AddSingleton<YtDlpService>();
+            sp.GetRequiredService<ConfigService>(), UiDispatcher.Invoke));
+        AddShared<IMediaDownloadProvider, YtDlpService>(services);
         services.AddSingleton<IDouyinSidecarHealthService, DouyinSpecialDownloadService>();
-        services.AddSingleton<IMediaDownloadProvider>(sp => sp.GetRequiredService<YtDlpService>());
         services.AddSingleton<M3u8DownloadService>();
         services.AddSingleton<HttpResourceDownloadService>();
         services.AddSingleton<TelegramDownloadService>();
@@ -98,15 +79,6 @@ internal static class DesktopServices
         services.AddSingleton<CollectionRefreshCoordinator>();
         services.AddSingleton<IVideoInfoProvider, YtDlpVideoInfoProvider>();
         services.AddSingleton<DownloadQueue, DownloadManager>();
-    }
-
-    private static void UpdateOnUiThread(Action update)
-    {
-        var dispatcher = System.Windows.Application.Current?.Dispatcher;
-        if (dispatcher is null || dispatcher.CheckAccess())
-            update();
-        else
-            dispatcher.Invoke(update);
     }
 
     private static void AddShell(IServiceCollection services)

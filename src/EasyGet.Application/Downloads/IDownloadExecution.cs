@@ -1,5 +1,3 @@
-using EasyGet.Models;
-
 namespace EasyGet.Services;
 
 /// <summary>The same execution boundary serves the interactive queue and unattended requests.</summary>

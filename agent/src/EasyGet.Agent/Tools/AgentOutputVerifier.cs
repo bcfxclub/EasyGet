@@ -29,6 +29,6 @@ internal static class AgentOutputVerifier
         if (error == null && item.Engine == "m3u8" && requestedFormat == "mp4"
             && !Path.GetExtension(verified[0]).Equals(".mp4", StringComparison.OrdinalIgnoreCase))
             error = new("format_unavailable", "未能封装为 MP4，已保留原始流。", "check_files");
-        return item with { Error = error, Files = verified.ToArray(), Bytes = bytes };
+        return item with { Error = error, Files = [.. verified], Bytes = bytes };
     }
 }

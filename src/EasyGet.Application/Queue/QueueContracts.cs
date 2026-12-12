@@ -1,5 +1,3 @@
-using EasyGet.Models;
-
 namespace EasyGet.Services;
 
 /// <summary>History operations used when a queued item changes state.</summary>

@@ -1,7 +1,4 @@
-using System.Buffers;
-using System.IO;
 using System.Net;
-using System.Net.Http;
 using System.Net.Http.Headers;
 
 namespace EasyGet.Services;
@@ -14,10 +11,6 @@ internal sealed class YangshipinDirectDownloader : IYangshipinDirectDownloader
     private const int DownloadBufferSize = 128 * 1024;
     private const int MaxInterruptedResumeAttempts = 3;
     private const int MaxRedirects = 5;
-    private const long DownloadProgressByteInterval = 512 * 1024;
-    private static readonly TimeSpan DownloadProgressReportInterval =
-        TimeSpan.FromMilliseconds(250);
-
     private readonly ConfigService _configService;
 
     public YangshipinDirectDownloader(ConfigService configService)
@@ -67,8 +60,10 @@ internal sealed class YangshipinDirectDownloader : IYangshipinDirectDownloader
         {
             throw;
         }
-        catch
+        catch (Exception ex) when (ex is HttpRequestException or IOException or TimeoutException or OperationCanceledException)
         {
+            // Metadata is best effort. Keep the preview even if the server rejects a length probe.
+            System.Diagnostics.Debug.WriteLine($"Yangshipin length probe unavailable: {ex.GetType().Name}");
             return 0;
         }
     }
@@ -85,144 +80,95 @@ internal sealed class YangshipinDirectDownloader : IYangshipinDirectDownloader
         ArgumentException.ThrowIfNullOrWhiteSpace(videoId);
         Directory.CreateDirectory(Path.GetDirectoryName(outputPath)
                                   ?? throw new IOException("输出目录无效。"));
-        var buffer = ArrayPool<byte>.Shared.Rent(DownloadBufferSize);
-        var downloaded = YangshipinPartIdentity.PreparePartFile(temporaryPath, videoId);
-        long total = 0;
-        var sessionStartDownloaded = downloaded;
-        var started = DateTime.UtcNow;
-        var lastProgressReport = DateTime.MinValue;
-        var lastProgressDownloaded = downloaded;
+        var originalLength = YangshipinPartIdentity.PreparePartFile(temporaryPath, videoId);
+        var meter = new TransferProgress(originalLength, progress, intervalMs: 250, byteInterval: 512 * 1024);
         var interruptedResumeAttempts = 0;
 
-        try
+        using var client = CreateHttpClient();
+        while (true)
         {
-            using var client = CreateHttpClient();
-            while (true)
+            cancellationToken.ThrowIfCancellationRequested();
+            var attemptStartDownloaded = meter.Downloaded;
+            using var response = await SendAsync(
+                client,
+                HttpMethod.Get,
+                mediaUrl,
+                referer,
+                meter.Downloaded > 0 ? meter.Downloaded : null,
+                null,
+                cancellationToken);
+            if (response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable
+                && meter.Downloaded > 0
+                && response.Content.Headers.ContentRange?.Length == meter.Downloaded)
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                var attemptStartDownloaded = downloaded;
-                using var response = await SendAsync(
-                    client,
-                    HttpMethod.Get,
-                    mediaUrl,
-                    referer,
-                    downloaded > 0 ? downloaded : null,
-                    null,
+                meter.Total = meter.Downloaded;
+                break;
+            }
+
+            response.EnsureSuccessStatusCode();
+            var fileMode = meter.Downloaded > 0 ? FileMode.Append : FileMode.Create;
+            if (meter.Downloaded > 0 && response.StatusCode == HttpStatusCode.OK)
+            {
+                meter.Restart();
+                fileMode = FileMode.Create;
+            }
+
+            meter.Total = response.Content.Headers.ContentRange?.Length
+                    ?? Math.Max(meter.Total, response.Content.Headers.ContentLength ?? 0);
+            if (response.StatusCode == HttpStatusCode.PartialContent
+                && response.Content.Headers.ContentRange?.From is long rangeStart
+                && rangeStart != meter.Downloaded)
+            {
+                throw new IOException("央视频服务器返回了不匹配的续传范围。");
+            }
+
+            YangshipinPartIdentity.WriteMeta(
+                temporaryPath,
+                videoId,
+                meter.Total > 0 ? meter.Total : null);
+
+            try
+            {
+                await using var source = await response.Content.ReadAsStreamAsync(
                     cancellationToken);
-                if (response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable
-                    && downloaded > 0
-                    && response.Content.Headers.ContentRange?.Length == downloaded)
-                {
-                    total = downloaded;
-                    break;
-                }
-
-                response.EnsureSuccessStatusCode();
-                var fileMode = downloaded > 0 ? FileMode.Append : FileMode.Create;
-                if (downloaded > 0 && response.StatusCode == HttpStatusCode.OK)
-                {
-                    downloaded = 0;
-                    sessionStartDownloaded = 0;
-                    fileMode = FileMode.Create;
-                }
-
-                total = response.Content.Headers.ContentRange?.Length
-                        ?? Math.Max(total, response.Content.Headers.ContentLength ?? 0);
-                if (response.StatusCode == HttpStatusCode.PartialContent
-                    && response.Content.Headers.ContentRange?.From is long rangeStart
-                    && rangeStart != downloaded)
-                {
-                    throw new IOException("央视频服务器返回了不匹配的续传范围。");
-                }
-
-                YangshipinPartIdentity.WriteMeta(
+                await using var target = new FileStream(
                     temporaryPath,
-                    videoId,
-                    total > 0 ? total : null);
-
-                try
-                {
-                    await using var source = await response.Content.ReadAsStreamAsync(
-                        cancellationToken);
-                    await using var target = new FileStream(
-                        temporaryPath,
-                        fileMode,
-                        FileAccess.Write,
-                        FileShare.Read,
-                        DownloadBufferSize,
-                        useAsync: true);
-                    while (true)
-                    {
-                        var read = await source.ReadAsync(buffer, cancellationToken);
-                        if (read == 0)
-                            break;
-
-                        await target.WriteAsync(
-                            buffer.AsMemory(0, read),
-                            cancellationToken);
-                        downloaded += read;
-                        var now = DateTime.UtcNow;
-                        var completedKnownTotal = total > 0 && downloaded >= total;
-                        if (progress is not null
-                            && (lastProgressReport == DateTime.MinValue
-                                || completedKnownTotal
-                                || now - lastProgressReport >= DownloadProgressReportInterval
-                                || downloaded - lastProgressDownloaded >= DownloadProgressByteInterval))
-                        {
-                            ReportProgress(
-                                progress,
-                                downloaded,
-                                total,
-                                sessionStartDownloaded,
-                                started,
-                                now);
-                            lastProgressReport = now;
-                            lastProgressDownloaded = downloaded;
-                        }
-                    }
-                }
-                catch (IOException) when (
-                    downloaded > attemptStartDownloaded
-                    && total > 0
-                    && downloaded < total
-                    && interruptedResumeAttempts < MaxInterruptedResumeAttempts
-                    && !cancellationToken.IsCancellationRequested)
-                {
-                    interruptedResumeAttempts++;
-                    continue;
-                }
-
-                if (total <= 0 || downloaded >= total)
-                    break;
-
-                if (interruptedResumeAttempts >= MaxInterruptedResumeAttempts)
-                    throw new IOException("央视频下载多次中断。");
-
-                interruptedResumeAttempts++;
+                    fileMode,
+                    FileAccess.Write,
+                    FileShare.Read,
+                    DownloadBufferSize,
+                    useAsync: true);
+                await HttpTransferStream.CopyAsync(source, target, DownloadBufferSize, cancellationToken, meter.Add,
+                    maxBytes: meter.Total > 0 ? meter.Total - meter.Downloaded : null);
             }
-
-            if (downloaded <= 0 || (total > 0 && downloaded != total))
-                throw new IOException($"央视频下载不完整：{downloaded} / {total} 字节。");
-
-            if (progress is not null && lastProgressDownloaded != downloaded)
+            catch (Exception ex) when (ex is IOException or TimeoutException
+                && meter.Downloaded > attemptStartDownloaded
+                && meter.Total > 0
+                && meter.Downloaded < meter.Total
+                && interruptedResumeAttempts < MaxInterruptedResumeAttempts
+                && !cancellationToken.IsCancellationRequested)
             {
-                ReportProgress(
-                    progress,
-                    downloaded,
-                    total,
-                    sessionStartDownloaded,
-                    started,
-                    DateTime.UtcNow);
+                interruptedResumeAttempts++;
+                continue;
             }
+
+            if (meter.Total <= 0 || meter.Downloaded >= meter.Total)
+                break;
+
+            if (interruptedResumeAttempts >= MaxInterruptedResumeAttempts)
+                throw new IOException("央视频下载多次中断。");
+
+            interruptedResumeAttempts++;
         }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(buffer);
-        }
+
+        if (meter.Downloaded <= 0 || (meter.Total > 0 && meter.Downloaded != meter.Total))
+            throw new IOException($"央视频下载不完整：{meter.Downloaded} / {meter.Total} 字节。");
+
+        meter.Report();
 
         File.Move(temporaryPath, outputPath, overwrite: false);
         YangshipinPartIdentity.DeleteMeta(temporaryPath);
-        return downloaded;
+        return meter.Downloaded;
     }
 
     private HttpClient CreateHttpClient()
@@ -315,29 +261,5 @@ internal sealed class YangshipinDirectDownloader : IYangshipinDirectDownloader
         if (Uri.TryCreate(referer, UriKind.Absolute, out var refererUri))
             request.Headers.Referrer = refererUri;
         return request;
-    }
-
-    private static void ReportProgress(
-        IProgress<DownloadProgress> progress,
-        long downloaded,
-        long total,
-        long sessionStartDownloaded,
-        DateTime started,
-        DateTime now)
-    {
-        var elapsed = Math.Max((now - started).TotalSeconds, 0.1);
-        var sessionBytes = Math.Max(0, downloaded - sessionStartDownloaded);
-        var speed = sessionBytes / elapsed;
-        var percent = total > 0 ? downloaded * 100d / total : 0;
-        var eta = total > 0 && speed > 0 ? (total - downloaded) / speed : 0;
-        progress.Report(new DownloadProgress
-        {
-            Percent = percent,
-            Downloaded = downloaded,
-            Total = total,
-            Speed = speed,
-            Eta = eta,
-            RawLine = "[央视频] 下载中"
-        });
     }
 }

@@ -1,10 +1,10 @@
 using System.Diagnostics;
 using System.Globalization;
-using System.Text;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
+using System.Windows.Documents;
 using System.Windows.Media;
 using System.Windows.Threading;
 
@@ -71,25 +71,30 @@ public static class LayoutDiagnostics
     private static IReadOnlyList<string> FindIssues(FrameworkElement root)
     {
         var issues = new List<string>();
-        Visit(root, root, issues);
+        Visit(root, null, issues, isRoot: true);
         return issues;
     }
 
-    private static void Visit(DependencyObject current, FrameworkElement root, ICollection<string> issues)
+    private static void Visit(DependencyObject current, FrameworkElement? frame, ICollection<string> issues, bool isRoot = false)
     {
-        if (current is FrameworkElement element
-            && element.Visibility == Visibility.Visible
-            && element.IsArrangeValid
-            && element.ActualWidth > 0
-            && element.ActualHeight > 0)
+        if (current is FrameworkElement element)
         {
-            CheckMeasuredText(element, issues);
-            CheckNearestFrameBounds(element, root, issues);
+            if (element.Visibility != Visibility.Visible)
+                return;
+            if (element.IsArrangeValid && element.ActualWidth > 0 && element.ActualHeight > 0)
+            {
+                CheckMeasuredText(element, issues);
+                if (frame is not null && element is TextBlock or Control)
+                    CheckNearestFrameBounds(element, frame, issues);
+            }
+            // Carry the nearest frame down the tree instead of walking back to the root for every label.
+            if (!isRoot && (element is Control || element is Border border
+                && (border.BorderThickness != default || border.ClipToBounds)))
+                frame = element;
         }
-
-        var childCount = VisualTreeHelper.GetChildrenCount(current);
-        for (var index = 0; index < childCount; index++)
-            Visit(VisualTreeHelper.GetChild(current, index), root, issues);
+        var count = VisualTreeHelper.GetChildrenCount(current);
+        for (var i = 0; i < count; i++)
+            Visit(VisualTreeHelper.GetChild(current, i), frame, issues);
     }
 
     private static void CheckMeasuredText(FrameworkElement element, ICollection<string> issues)
@@ -115,15 +120,7 @@ public static class LayoutDiagnostics
 
     private static void CheckTextBlock(TextBlock textBlock, ICollection<string> issues)
     {
-        var formatted = CreateFormattedText(
-            textBlock,
-            textBlock.Text,
-            textBlock.FontFamily,
-            textBlock.FontStyle,
-            textBlock.FontWeight,
-            textBlock.FontStretch,
-            textBlock.FontSize,
-            textBlock.Foreground);
+        var formatted = CreateFormattedText(textBlock, textBlock.Text);
 
         if (textBlock.TextWrapping == TextWrapping.NoWrap)
         {
@@ -157,15 +154,7 @@ public static class LayoutDiagnostics
         if (string.IsNullOrWhiteSpace(text))
             return;
 
-        var formatted = CreateFormattedText(
-            control,
-            text,
-            control.FontFamily,
-            control.FontStyle,
-            control.FontWeight,
-            control.FontStretch,
-            control.FontSize,
-            control.Foreground);
+        var formatted = CreateFormattedText(control, text);
         var availableWidth = control.ActualWidth - reservedSpace.Left - reservedSpace.Right;
         var availableHeight = control.ActualHeight - reservedSpace.Top - reservedSpace.Bottom;
 
@@ -176,15 +165,8 @@ public static class LayoutDiagnostics
             issues.Add($"control text clipping: {Describe(control)} needs {formatted.Height:F1}px, has {availableHeight:F1}px");
     }
 
-    private static void CheckNearestFrameBounds(FrameworkElement element, FrameworkElement root, ICollection<string> issues)
+    private static void CheckNearestFrameBounds(FrameworkElement element, FrameworkElement frame, ICollection<string> issues)
     {
-        if (element is not TextBlock && element is not Control)
-            return;
-
-        var frame = FindNearestFrame(element, root);
-        if (frame is null || ReferenceEquals(frame, element))
-            return;
-
         try
         {
             var bounds = element.TransformToAncestor(frame)
@@ -201,45 +183,12 @@ public static class LayoutDiagnostics
         }
     }
 
-    private static FrameworkElement? FindNearestFrame(DependencyObject element, FrameworkElement root)
-    {
-        var parent = VisualTreeHelper.GetParent(element);
-        while (parent is not null && !ReferenceEquals(parent, root))
-        {
-            if (parent is Border border
-                && (border.BorderThickness != default || border.ClipToBounds))
-            {
-                return border;
-            }
-
-            if (parent is Control control)
-                return control;
-
-            parent = VisualTreeHelper.GetParent(parent);
-        }
-
-        return null;
-    }
-
-    private static FormattedText CreateFormattedText(
-        Visual visual,
-        string text,
-        FontFamily family,
-        FontStyle style,
-        FontWeight weight,
-        FontStretch stretch,
-        double size,
-        Brush foreground)
-    {
-        return new FormattedText(
-            text,
-            CultureInfo.CurrentUICulture,
-            FlowDirection.LeftToRight,
-            new Typeface(family, style, weight, stretch),
-            size,
-            foreground,
-            VisualTreeHelper.GetDpi(visual).PixelsPerDip);
-    }
+    private static FormattedText CreateFormattedText(FrameworkElement element, string text)
+        => new(text, CultureInfo.CurrentUICulture, element.FlowDirection,
+            new Typeface(TextElement.GetFontFamily(element), TextElement.GetFontStyle(element),
+                         TextElement.GetFontWeight(element), TextElement.GetFontStretch(element)),
+            TextElement.GetFontSize(element), TextElement.GetForeground(element),
+            VisualTreeHelper.GetDpi(element).PixelsPerDip);
 
     private static string Describe(FrameworkElement element)
     {
@@ -293,13 +242,7 @@ public static class LayoutDiagnostics
                     return;
                 }
 
-                var message = new StringBuilder()
-                    .Append("[LayoutDiagnostics] ")
-                    .Append(issues.Count)
-                    .AppendLine(" potential layout issue(s):");
-                foreach (var issue in issues)
-                    message.Append("  - ").AppendLine(issue);
-                Debug.WriteLine(message.ToString());
+                Debug.WriteLine($"[LayoutDiagnostics] {issues.Count} potential layout issue(s):\n  - {string.Join("\n  - ", issues)}");
             });
         }
     }

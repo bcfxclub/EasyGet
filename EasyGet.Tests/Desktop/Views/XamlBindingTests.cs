@@ -238,17 +238,22 @@ public class XamlBindingTests
     {
         var source = File.ReadAllText(GetViewPath("DownloadView.xaml"));
 
-        Assert.Contains("IsIdle", source, StringComparison.Ordinal);
-        Assert.Contains("IsParsing", source, StringComparison.Ordinal);
-        Assert.Contains("IsReady", source, StringComparison.Ordinal);
-        Assert.Contains("IsScheduled", source, StringComparison.Ordinal);
-        Assert.Contains("IsDownloadActive", source, StringComparison.Ordinal);
-        Assert.Contains("IsCompleted", source, StringComparison.Ordinal);
-        Assert.Contains("IsFailed", source, StringComparison.Ordinal);
+        var sections = GetSections(XDocument.Parse(source), "PageState");
+        Assert.Equal(Enum.GetNames<EasyGet.ViewModels.DownloadPageState>(), sections);
         Assert.Contains("StartDownloadCommand", source, StringComparison.Ordinal);
         Assert.Contains("OpenCurrentFolderCommand", source, StringComparison.Ordinal);
         Assert.Contains("PlayCurrentFileCommand", source, StringComparison.Ordinal);
         Assert.Contains("RetryCurrentDownloadCommand", source, StringComparison.Ordinal);
+    }
+
+    private static string[] GetSections(XDocument document, string property)
+    {
+        XNamespace x = "http://schemas.microsoft.com/winfx/2006/xaml";
+        var host = Assert.Single(document.Descendants(), node => node.Name.LocalName == "SectionPresenter"
+            && node.Attribute("Section")?.Value == $"{{Binding {property}}}");
+        var resources = host.Elements().Single(node => node.Name.LocalName == "SectionPresenter.Resources");
+        return resources.Elements().Where(node => node.Name.LocalName == "DataTemplate")
+            .Select(node => node.Attribute(x + "Key")!.Value).ToArray();
     }
 
     [Fact]
@@ -278,11 +283,7 @@ public class XamlBindingTests
         Assert.Equal("940", viewport.Attribute("MinHeight")?.Value);
         Assert.Equal("Stretch", content.Attribute("HorizontalAlignment")?.Value);
         Assert.Equal("Stretch", content.Attribute("VerticalAlignment")?.Value);
-        var contentRows = content.Elements()
-            .Single(element => element.Name.LocalName == "Grid.RowDefinitions")
-            .Elements()
-            .Select(element => element.Attribute("Height")?.Value)
-            .ToArray();
+        var contentRows = content.Rows();
         Assert.Equal(new[] { "Auto", "*" }, contentRows);
         Assert.DoesNotContain(root.DescendantsAndSelf(), element =>
             element.Attribute("MaxWidth")?.Value == "1540");
@@ -331,8 +332,7 @@ public class XamlBindingTests
 
         Assert.NotNull(optionsPanel);
         Assert.Null(optionsPanel!.Attribute("Height"));
-        Assert.True(optionsPanel.Descendants().Count(element =>
-            element.Name.LocalName == "RowDefinition") >= 2);
+        Assert.Equal(["Auto", "Auto", "Auto", "Auto"], optionsPanel.Elements().Single().Rows());
         Assert.DoesNotContain(optionsPanel.Descendants(), element =>
             element.Name.LocalName == "DockPanel");
         Assert.Contains("ConcurrentFragmentsText", source, StringComparison.Ordinal);
@@ -530,15 +530,8 @@ public class XamlBindingTests
         Assert.Equal("Recycling", queue.Attribute("VirtualizingPanel.VirtualizationMode")?.Value);
         Assert.Equal("True", queue.Attribute("ScrollViewer.CanContentScroll")?.Value);
 
-        var itemGrid = queue.Descendants()
-            .First(element => element.Name.LocalName == "Grid"
-                              && element.Elements().Any(child => child.Name.LocalName == "Grid.ColumnDefinitions"));
-        var columns = itemGrid.Elements()
-            .Single(element => element.Name.LocalName == "Grid.ColumnDefinitions")
-            .Elements()
-            .Where(element => element.Name.LocalName == "ColumnDefinition")
-            .Select(element => element.Attribute("Width")?.Value)
-            .ToArray();
+        var itemGrid = queue.Descendants().First(node => node.Name.LocalName == "Grid" && node.Columns().Length > 0);
+        var columns = itemGrid.Columns();
         Assert.Equal(new[] { "20", "92", "*", "168", "120" }, columns);
 
         var thumbnail = itemGrid.Descendants()
@@ -557,16 +550,8 @@ public class XamlBindingTests
         var progressHost = itemGrid.Elements().Single(element =>
             element.Name.LocalName == "Grid"
             && element.Attribute("Grid.Column")?.Value == "3");
-        var progressColumns = progressHost.Elements()
-            .Single(element => element.Name.LocalName == "Grid.ColumnDefinitions")
-            .Elements()
-            .Select(element => element.Attribute("Width")?.Value)
-            .ToArray();
-        var progressRows = progressHost.Elements()
-            .Single(element => element.Name.LocalName == "Grid.RowDefinitions")
-            .Elements()
-            .Select(element => element.Attribute("Height")?.Value)
-            .ToArray();
+        var progressColumns = progressHost.Columns();
+        var progressRows = progressHost.Rows();
         Assert.Equal(new[] { "*", "44" }, progressColumns);
         Assert.Equal(new[] { "18", "*" }, progressRows);
 
@@ -599,6 +584,30 @@ public class XamlBindingTests
     public void BatchDownloadViewUsesStatusRelevantRowActions()
     {
         var source = File.ReadAllText(GetViewPath("BatchDownloadView.xaml"));
+
+        Assert.Equal(["False", "True"], GetSections(XDocument.Parse(source), "IsCollectionUpdatesMode"));
+        var document = XDocument.Parse(source);
+        var states = document.Descendants().Where(node => node.Name.LocalName == "DataTrigger"
+            && node.Attribute("Binding")?.Value == "{Binding Status}").ToDictionary(node => node.Attribute("Value")!.Value);
+        // Merging uses the default action row with cancellation only.
+        Assert.Equal(Enum.GetNames<EasyGet.Models.DownloadStatus>().Except(["Merging"]).Order(), states.Keys.Order());
+        XNamespace x = "http://schemas.microsoft.com/winfx/2006/xaml";
+        var action = document.Descendants().Single(node => node.Attribute(x + "Name")?.Value == "PrimaryAction");
+        Assert.Null(action.Attribute("Command"));
+        Assert.Null(action.Attribute("Content"));
+        var actionStyle = document.Descendants().Single(node => node.Attribute(x + "Key")?.Value == "TaskAction");
+        Assert.Contains(actionStyle.Descendants(), node => node.Attribute("Property")?.Value == "Content"
+            && node.Attribute("Value")?.Value == "{x:Null}"
+            && node.Elements().Any(setter => setter.Attribute("Property")?.Value == "Visibility"
+                && setter.Attribute("Value")?.Value == "Collapsed"));
+        foreach (var (status, command) in new[]
+                 {
+                     ("Completed", "OpenTaskFolder"), ("Downloading", "PauseTask"), ("Paused", "ResumeTask"),
+                     ("Failed", "RetryTask"), ("Cancelled", "RetryTask")
+                 })
+            Assert.Contains(states[status].Elements(), node => node.Attribute("TargetName")?.Value == "PrimaryAction"
+                && node.Attribute("Property")?.Value == "Command"
+                && node.Attribute("Value")?.Value.Contains(command + "Command") == true);
 
         Assert.Contains("OpenTaskFolderCommand", source, StringComparison.Ordinal);
         Assert.Contains("PauseTaskCommand", source, StringComparison.Ordinal);
@@ -673,12 +682,7 @@ public class XamlBindingTests
         var compactFolders = document.Descendants().Single(element =>
             element.Name.LocalName == "Grid"
             && (element.Attribute("Style")?.Value ?? "").Contains("CompactHistoryFolders", StringComparison.Ordinal));
-        var compactColumns = compactFolders.Elements()
-            .Single(element => element.Name.LocalName == "Grid.ColumnDefinitions")
-            .Elements()
-            .Where(element => element.Name.LocalName == "ColumnDefinition")
-            .Select(element => element.Attribute("Width")?.Value)
-            .ToArray();
+        var compactColumns = compactFolders.Columns();
         Assert.Equal(new[] { "Auto", "16", "*" }, compactColumns);
 
         var compactTitle = compactFolders.Elements().Single(element =>
@@ -695,8 +699,12 @@ public class XamlBindingTests
         Assert.Contains("ToolPanelBorder", historyContentHost.Parent?.Attribute("Style")?.Value ?? "", StringComparison.Ordinal);
         Assert.Contains("CompactHistoryFolders", source, StringComparison.Ordinal);
         Assert.Contains("IsCompactLayout", source, StringComparison.Ordinal);
-        Assert.Contains("CompactFolderCombo_SelectionChanged", source, StringComparison.Ordinal);
-        Assert.Contains("CompactBatchCombo_SelectionChanged", source, StringComparison.Ordinal);
+        var pickers = compactFolders.Descendants().Where(node => node.Name.LocalName == "ComboBox").ToArray();
+        Assert.Equal(["{Binding HistoryFolders}", "{Binding BatchFolderCards}"],
+            pickers.Select(node => node.Attribute("ItemsSource")?.Value));
+        Assert.All(pickers, node => Assert.Equal("CompactFolder_SelectionChanged", node.Attribute("SelectionChanged")?.Value));
+        Assert.Contains("vm.SelectFolderCommand.Execute(folder)", codeBehind);
+        Assert.Contains("vm.SelectBatchFolderCommand.Execute(group)", codeBehind);
     }
 
     [Fact]
@@ -734,11 +742,7 @@ public class XamlBindingTests
             element.Name.LocalName == "Ellipse"
             && element.Attribute("Style")?.Value == "{StaticResource RecentFolderDot}");
         var batchRow = leadingDot.Parent!;
-        var batchColumns = batchRow.Elements()
-            .Single(element => element.Name.LocalName == "Grid.ColumnDefinitions")
-            .Elements()
-            .Select(element => element.Attribute("Width")?.Value)
-            .ToArray();
+        var batchColumns = batchRow.Columns();
         Assert.Equal("0", leadingDot.Attribute("Grid.Column")?.Value);
         Assert.Equal(new[] { "16", "20", "8", "*", "Auto", "4" }, batchColumns);
         Assert.Contains(batchRow.Elements(), element =>
@@ -807,11 +811,9 @@ public class XamlBindingTests
     {
         var document = XDocument.Load(GetViewPath("HistoryView.xaml"));
         var source = document.ToString(SaveOptions.DisableFormatting);
-        var searchColumn = document.Descendants().FirstOrDefault(element =>
-            element.Name.LocalName == "ColumnDefinition"
-            && element.Attribute("Width")?.Value == "300");
-
-        Assert.NotNull(searchColumn);
+        var search = document.Descendants().Single(element =>
+            element.Attribute(XName.Get("Name", "http://schemas.microsoft.com/winfx/2006/xaml"))?.Value == "HistorySearchBox");
+        Assert.Equal("300", search.Ancestors().First(node => node.Columns().Length > 0).Columns()[0]);
         Assert.Contains("SearchKeyword", source, StringComparison.Ordinal);
         Assert.Contains("SetMediaFilterCommand", source, StringComparison.Ordinal);
         Assert.Contains("SelectionHistoryToolbar", source, StringComparison.Ordinal);
@@ -911,6 +913,7 @@ public class XamlBindingTests
         {
             "常规", "下载", "网络", "账号与 Cookie", "集成", "更新与环境", "数据管理"
         }, categories);
+        Assert.Equal(categories, GetSections(document, "SelectedCategory"));
     }
 
     [Fact]
@@ -923,22 +926,14 @@ public class XamlBindingTests
         var workspace = rootGrid.Elements().Single(element =>
             element.Name.LocalName == "Grid"
             && element.Attribute("Grid.Row")?.Value == "1");
-        var columns = workspace.Elements()
-            .Single(element => element.Name.LocalName == "Grid.ColumnDefinitions")
-            .Elements()
-            .Where(element => element.Name.LocalName == "ColumnDefinition")
-            .ToArray();
+        var columns = workspace.Columns();
         var scroller = workspace.Elements().Single(element =>
             element.Name.LocalName == "ScrollViewer"
             && element.Attribute(x + "Name")?.Value == "SettingsContentScroll");
         var content = scroller.Elements().Single(element =>
             element.Name.LocalName == "Border");
 
-        Assert.Collection(
-            columns,
-            column => Assert.Equal("208", column.Attribute("Width")?.Value),
-            column => Assert.Equal("20", column.Attribute("Width")?.Value),
-            column => Assert.Equal("*", column.Attribute("Width")?.Value));
+        Assert.Equal(["208", "20", "*"], columns);
         Assert.Equal("2", scroller.Attribute("Grid.Column")?.Value);
         Assert.Equal("Left", scroller.Attribute("HorizontalContentAlignment")?.Value);
         Assert.Equal(
@@ -953,7 +948,7 @@ public class XamlBindingTests
     {
         var document = XDocument.Load(GetViewPath("SettingsView.xaml"));
         var content = document.Descendants().FirstOrDefault(element =>
-            element.Name.LocalName == "Grid"
+            element.Name.LocalName == "SectionPresenter"
             && element.Attribute("MaxWidth")?.Value == "1080");
         var telegramInputs = document.Descendants()
             .Where(element => element.Name.LocalName == "TextBox")
@@ -1171,11 +1166,7 @@ public class XamlBindingTests
                 attribute.Value.Contains(commandName, StringComparison.Ordinal)));
 
     private static string?[] GetDirectGridRowHeights(XElement grid)
-        => grid.Elements()
-            .Single(element => element.Name.LocalName == "Grid.RowDefinitions")
-            .Elements()
-            .Select(element => element.Attribute("Height")?.Value)
-            .ToArray();
+        => grid.Rows();
 
     private static string AutomationName(XElement element)
         => element.Attributes()

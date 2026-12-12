@@ -5,7 +5,7 @@ namespace EasyGet.Services;
 /// <summary>Canonicalizes configured destinations without creating or probing directories.</summary>
 internal static class DownloadDirectories
 {
-    private static readonly StringComparer Comparer = OperatingSystem.IsWindows()
+    internal static readonly StringComparer Comparer = OperatingSystem.IsWindows()
         ? StringComparer.OrdinalIgnoreCase
         : StringComparer.Ordinal;
 
@@ -15,12 +15,11 @@ internal static class DownloadDirectories
             ? defaultDownloadPath
             : config.DefaultDownloadPath.Trim();
 
-        config.CollectionDirectories = (config.CollectionDirectories ?? [])
+        config.CollectionDirectories = [.. (config.CollectionDirectories ?? [])
             .Select(NormalizeOptional)
             .Where(path => path.Length > 0)
             .Distinct(Comparer)
-            .Take(100)
-            .ToList();
+            .Take(100)];
         config.SelectedCollectionDirectory = NormalizeOptional(
             config.SelectedCollectionDirectory);
         if (config.SelectedCollectionDirectory.Length > 0

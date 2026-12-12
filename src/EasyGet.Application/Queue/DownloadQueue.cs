@@ -1,5 +1,4 @@
 using System.Collections.ObjectModel;
-using EasyGet.Models;
 
 namespace EasyGet.Services;
 
@@ -23,7 +22,18 @@ public partial class DownloadQueue : IDisposable
     private int _disposed;
 
     /// <summary>所有任务</summary>
-    public ObservableCollection<DownloadTask> Tasks { get; } = [];
+    public SnapshotCollection<DownloadTask> Tasks { get; } = [];
+
+    /// <summary>Remove terminal entries with one collection reset and one persistence request.</summary>
+    public int ClearFinishedTasks()
+    {
+        var unfinished = Tasks.Where(task => task.Status is not
+            (DownloadStatus.Completed or DownloadStatus.Failed or DownloadStatus.Cancelled)).ToArray();
+        var removed = Tasks.Count - unfinished.Length;
+        if (removed > 0)
+            Tasks.ReplaceWith(unfinished);
+        return removed;
+    }
 
     /// <summary>日志回调</summary>
     public event Action<string>? LogReceived;
@@ -86,18 +96,9 @@ public partial class DownloadQueue : IDisposable
     /// <summary>
     /// 更新并发限制
     /// </summary>
-    public void UpdateConcurrencyLimit(int maxConcurrent)
-    {
-        _downloadGate.UpdateLimit(NormalizeConcurrencyLimit(maxConcurrent));
-    }
+    public void UpdateConcurrencyLimit(int maxConcurrent) => _downloadGate.UpdateLimit(NormalizeConcurrencyLimit(maxConcurrent));
 
-    internal static int NormalizeConcurrencyLimit(int maxConcurrent)
-    {
-        return Math.Clamp(
-            maxConcurrent,
-            AppConfig.MinConcurrentDownloadLimit,
-            AppConfig.MaxConcurrentDownloadLimit);
-    }
+    internal static int NormalizeConcurrencyLimit(int maxConcurrent) => DownloadConcurrencyPolicy.ClampDownloads(maxConcurrent);
 
     /// <summary>
     /// 添加并开始下载任务
@@ -130,9 +131,12 @@ public partial class DownloadQueue : IDisposable
         => _ = CancelAsync(taskId);
 
     /// <summary>取消任务，并等待无活动下载尝试的任务完成合集状态持久化。</summary>
-    public async Task CancelAsync(string taskId)
+    public Task CancelAsync(string taskId) => CancelTaskAsync(FindTask(taskId));
+
+    private DownloadTask? FindTask(string id) => Tasks.FirstOrDefault(task => task.Id == id);
+
+    private async Task CancelTaskAsync(DownloadTask? task)
     {
-        var task = Tasks.FirstOrDefault(t => t.Id == taskId);
         if (task is null)
             return;
 
@@ -193,9 +197,10 @@ public partial class DownloadQueue : IDisposable
     }
 
     /// <summary>暂停任务</summary>
-    public void Pause(string taskId)
+    public void Pause(string taskId) => PauseTask(FindTask(taskId));
+
+    internal void PauseTask(DownloadTask? task)
     {
-        var task = Tasks.FirstOrDefault(t => t.Id == taskId);
         if (task is null)
             return;
 
@@ -228,145 +233,70 @@ public partial class DownloadQueue : IDisposable
         LogReceived?.Invoke($"[{DateTime.Now:HH:mm:ss}] 暂停: {task.Title}");
     }
 
-    /// <summary>恢复暂停的任务</summary>
-    public async Task ResumeAsync(string taskId)
+    /// <summary>恢复暂停的任务，优先复用已解析的元数据和部分文件。</summary>
+    public Task ResumeAsync(string taskId) => RestartAsync(FindTask(taskId), retry: false);
+
+    /// <summary>重试失败或已取消的任务。</summary>
+    public Task RetryAsync(string taskId) => RestartAsync(FindTask(taskId), retry: true);
+
+    internal async Task RestartAsync(DownloadTask? task, bool retry)
     {
-        var task = Tasks.FirstOrDefault(t => t.Id == taskId);
-        if (task is null)
+        if (task == null)
             return;
 
-        var attempt = await BeginConditionalAttemptAsync(
-            task,
-            static status => status == DownloadStatus.Paused);
-        if (attempt is null)
+        var previous = task.Status;
+        var attempt = await ClaimAttemptAsync(task, retry
+            ? static status => status is DownloadStatus.Failed or DownloadStatus.Cancelled
+            : static status => status == DownloadStatus.Paused);
+        if (attempt == null)
             return;
 
-        if (Volatile.Read(ref _disposed) != 0)
-        {
-            AbandonAttempt(attempt);
-            return;
-        }
-
-        var removedFromQueue = false;
+        var removed = false;
         try
         {
+            if (retry && !await _subscriptions.TryQueueRetryAsync(task))
+            {
+                FinishAttempt(attempt, current => current.Status = previous);
+                await attempt.Completion;
+                return;
+            }
+
+            if (retry)
+            {
+                task.Progress = 0;
+                task.DownloadedSize = 0;
+                ClearDouyinTaskAttemptState(task);
+            }
             task.Speed = 0;
             task.Eta = 0;
             task.ErrorMessage = "";
-
-            removedFromQueue = Tasks.Remove(task);
-            if (Volatile.Read(ref _disposed) != 0)
+            removed = Tasks.Remove(task);
+            if (!StartEnqueuedAttempt(task, attempt, reuseMetadata: !retry && !string.IsNullOrWhiteSpace(task.Title)))
             {
-                AbandonAttempt(attempt);
-                RestoreTaskIfMissing(task);
-                return;
-            }
-
-            // 恢复的 Resolving 任务标题可能为空，走与首次入队相同的元数据解析路径。
-            if (string.IsNullOrWhiteSpace(task.Title))
-            {
-                if (!StartEnqueuedAttempt(task, attempt) && removedFromQueue)
+                if (removed)
                     RestoreTaskIfMissing(task);
-                return;
-            }
-
-            // 重新入队，但跳过信息解析（已有元数据）
-            Tasks.Add(task);
-
-            _activity.Register();
-            attempt.MarkRegistered();
-            _ = ProcessDownloadAsync(attempt);
-        }
-        catch
-        {
-            FinishAttempt(attempt, currentTask =>
-            {
-                currentTask.Status = DownloadStatus.Failed;
-                currentTask.ErrorMessage = "恢复下载任务失败，请重试";
-            });
-            if (removedFromQueue)
-                RestoreTaskIfMissing(task);
-            throw;
-        }
-    }
-
-    /// <summary>重试失败/已取消的任务</summary>
-    public async Task RetryAsync(string taskId)
-    {
-        var task = Tasks.FirstOrDefault(t => t.Id == taskId);
-        if (task is null)
-            return;
-
-        var previousStatus = task.Status;
-        var attempt = await BeginConditionalAttemptAsync(
-            task,
-            static status => status is DownloadStatus.Failed or DownloadStatus.Cancelled);
-        if (attempt is null)
-            return;
-
-        var removedFromQueue = false;
-        try
-        {
-            if (!await _subscriptions.TryQueueRetryAsync(task).ConfigureAwait(true))
-            {
-                FinishAttempt(attempt, currentTask => currentTask.Status = previousStatus);
-                await attempt.Completion.ConfigureAwait(true);
-                return;
-            }
-
-            // 重置任务状态
-            task.Progress = 0;
-            task.Speed = 0;
-            task.Eta = 0;
-            task.DownloadedSize = 0;
-            task.ErrorMessage = "";
-            ClearDouyinTaskAttemptState(task);
-            // 从队列中移除再重新入队
-            removedFromQueue = Tasks.Remove(task);
-            if (!StartEnqueuedAttempt(task, attempt))
-            {
-                if (removedFromQueue)
-                    RestoreTaskIfMissing(task);
-                await attempt.Completion.ConfigureAwait(true);
+                await attempt.Completion;
             }
         }
         catch
         {
-            FinishAttempt(attempt, currentTask =>
-            {
-                currentTask.Status = DownloadStatus.Failed;
-                currentTask.ErrorMessage = "重试下载任务失败，请重试";
-            });
-            if (removedFromQueue)
+            FailAttempt(attempt, retry ? "重试下载任务失败，请重试" : "恢复下载任务失败，请重试");
+            if (removed)
                 RestoreTaskIfMissing(task);
-            await attempt.Completion.ConfigureAwait(true);
+            await attempt.Completion;
             throw;
         }
     }
 
-    /// <summary>取消所有任务</summary>
-    public void CancelAll()
-        => _ = CancelAllAsync();
+    /// <summary>取消所有任务。</summary>
+    public void CancelAll() => _ = CancelAllAsync();
 
-    public async Task CancelAllAsync()
-    {
-        var cancellations = Tasks
-            .ToArray()
-            .Select(task => CancelOneSafelyAsync(task.Id))
-            .ToArray();
-        await Task.WhenAll(cancellations).ConfigureAwait(false);
-    }
+    public Task CancelAllAsync() => Task.WhenAll(Tasks.ToArray().Select(CancelOneSafelyAsync));
 
-    private async Task CancelOneSafelyAsync(string taskId)
+    private async Task CancelOneSafelyAsync(DownloadTask task)
     {
-        try
-        {
-            await CancelAsync(taskId).ConfigureAwait(false);
-        }
-        catch (Exception)
-        {
-            // A task subscriber must not prevent cancellation of later tasks.
-        }
+        try { await CancelTaskAsync(task).ConfigureAwait(false); }
+        catch (Exception) { /* One subscriber must not block cancellation of the remaining tasks. */ }
     }
 
     public void Dispose()
@@ -380,13 +310,12 @@ public partial class DownloadQueue : IDisposable
         DownloadAttempt[] attemptsToCancel;
         lock (_attemptLock)
         {
-            scheduledToCancel = _scheduledDownloads.Values.ToArray();
+            scheduledToCancel = [.. _scheduledDownloads.Values];
             _scheduledDownloads.Clear();
-            attemptsToCancel = _activeAttempts.Values
+            attemptsToCancel = [.. _activeAttempts.Values
                 .Where(attempt => !attempt.IsFinishing
                     || attempt.WasPauseRequested
-                    || attempt.Task.Status == DownloadStatus.Paused)
-                .ToArray();
+                    || attempt.Task.Status == DownloadStatus.Paused)];
             foreach (var attempt in attemptsToCancel)
                 attempt.RequestCancel();
         }

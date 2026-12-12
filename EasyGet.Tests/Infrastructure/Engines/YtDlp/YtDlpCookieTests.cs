@@ -39,15 +39,11 @@ public class YtDlpCookieTests
         var source = File.ReadAllText(TestRepositoryPaths.GetRootPath(
             Path.Combine("src", "EasyGet.Infrastructure", "Engines", "YtDlp", "YtDlpService.cs")));
 
-        Assert.True(
-            CountOccurrences(source, "_cookieCoordinator.BuildAttemptsAsync(") >= 3,
-            "metadata, playlist, and download must all build the same Cookie attempt plan");
-        Assert.True(
-            CountOccurrences(source, "_cookieCoordinator.AcquireArgumentsAsync(") >= 3,
-            "metadata, playlist, and download must all acquire Cookie arguments through the coordinator");
-        Assert.True(
-            CountOccurrences(source, "acquisitionFailure.ShouldTryNextCookieSource") >= 3,
-            "Cookie source access failures must fall through in all three yt-dlp flows");
+        Assert.Equal(3, CountOccurrences(source, "await foreach (var attempt in AttemptsAsync("));
+        Assert.Equal(1, CountOccurrences(source, "_cookieCoordinator.BuildAttemptsAsync("));
+        Assert.Equal(1, CountOccurrences(source, "_cookieCoordinator.AcquireArgumentsAsync("));
+        Assert.Contains("await using (lease)", source, StringComparison.Ordinal);
+        Assert.Contains("if (!failure.ShouldTryNextCookieSource)", source, StringComparison.Ordinal);
         Assert.Contains("ClassifyAndRecordFailureAsync", source, StringComparison.Ordinal);
         Assert.DoesNotContain("HasBrowserCookies(", source, StringComparison.Ordinal);
         Assert.DoesNotContain("CookieStrategy.BrowserChrome", source, StringComparison.Ordinal);

@@ -1,12 +1,8 @@
-using System.Buffers;
 using System.Diagnostics;
-using System.IO;
 using System.Net.Http;
 using System.Reflection;
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using EasyGet.Models;
 using Microsoft.Win32;
 
 namespace EasyGet.Services;
@@ -18,7 +14,6 @@ public class AppUpdateService : IAppUpdateService
     private const string InnoUninstallKeyName = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\{5A8E1D83-9FE4-41A8-8F8D-DED866E53335}_is1";
     private const int MaxManifestSize = 64 * 1024;
     private const long MaxInstallerSize = 1024L * 1024 * 1024;
-    private const int InstallerDownloadBufferSize = 81920;
     private static readonly HttpClient SharedHttpClient = CreateHttpClient();
     private static readonly object LogSync = new();
     private readonly HttpClient _httpClient;
@@ -69,7 +64,7 @@ public class AppUpdateService : IAppUpdateService
                 ct);
             response.EnsureSuccessStatusCode();
 
-            var json = await ReadManifestAsync(response.Content, ct);
+            var json = await HttpAssetTransfer.ReadTextAsync(response.Content, MaxManifestSize, ct);
             var result = ParseUpdateManifestJson(json, CurrentVersion);
             LogUpdateEvent(
                 "CheckLatestAsync completed",
@@ -132,7 +127,6 @@ public class AppUpdateService : IAppUpdateService
             }
 
             var total = updateInfo.InstallerSize;
-            long totalRead = 0;
             LogUpdateEvent(
                 "Download response accepted",
                 ("contentLength", (response.Content.Headers.ContentLength ?? 0).ToString()),
@@ -140,64 +134,8 @@ public class AppUpdateService : IAppUpdateService
                 ("tempPath", tempPath),
                 ("targetPath", targetPath));
 
-            var buffer = ArrayPool<byte>.Shared.Rent(InstallerDownloadBufferSize);
-            using var sha256 = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-            try
-            {
-                await using (var source = await response.Content.ReadAsStreamAsync(ct))
-                await using (var target = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, InstallerDownloadBufferSize, useAsync: true))
-                {
-                    while (true)
-                    {
-                        int read;
-                        try
-                        {
-                            read = await HttpIdleRead.ReadAsync(
-                                source,
-                                buffer.AsMemory(0, InstallerDownloadBufferSize),
-                                ct);
-                        }
-                        catch (TimeoutException ex)
-                        {
-                            throw new IOException(ex.Message, ex);
-                        }
-                        if (read == 0)
-                            break;
-
-                        if (read > total - totalRead)
-                        {
-                            throw new IOException(
-                                $"更新包大小超过清单声明：已读取至少 {totalRead + read} / 清单声明 {total} 字节。");
-                        }
-
-                        await target.WriteAsync(buffer.AsMemory(0, read), ct);
-                        sha256.AppendData(buffer, 0, read);
-                        totalRead += read;
-
-                        if (total > 0)
-                            progress?.Report(Math.Clamp(totalRead * 100d / total, 0, 100));
-                    }
-
-                    await target.FlushAsync(ct);
-                }
-
-                if (totalRead != total)
-                {
-                    throw new IOException(
-                        $"更新包下载不完整：已下载 {totalRead} / {total} 字节。");
-                }
-
-                var actualSha256 = Convert.ToHexString(sha256.GetHashAndReset());
-                if (!string.Equals(actualSha256, expectedSha256, StringComparison.Ordinal))
-                {
-                    throw new InvalidDataException(
-                        $"更新包 SHA-256 校验失败：实际 {actualSha256} / 清单 {expectedSha256}。");
-                }
-            }
-            finally
-            {
-                ArrayPool<byte>.Shared.Return(buffer);
-            }
+            await HttpAssetTransfer.SaveAsync(response.Content, tempPath, "更新包", total,
+                progress is null ? null : progress.Report, ct, expectedSha256);
 
             LogUpdateEvent(
                 "Download streams disposed before move",
@@ -226,7 +164,7 @@ public class AppUpdateService : IAppUpdateService
                 ("tempSize", GetFileSizeDescription(tempPath)),
                 ("targetSize", GetFileSizeDescription(targetPath)),
                 ("exception", ex.ToString()));
-            TryDeleteFile(tempPath);
+            StorageFiles.TryDeleteFile(tempPath);
             throw;
         }
     }
@@ -370,20 +308,7 @@ public class AppUpdateService : IAppUpdateService
                     ("tempExistsAfterMove", File.Exists(tempPath).ToString()));
                 return;
             }
-            catch (IOException ex) when (attempt < maxAttempts)
-            {
-                lastException = ex;
-                LogUpdateEvent(
-                    "File.Move retry scheduled",
-                    ("attempt", attempt.ToString()),
-                    ("tempPath", tempPath),
-                    ("targetPath", targetPath),
-                    ("tempSize", GetFileSizeDescription(tempPath)),
-                    ("targetSize", GetFileSizeDescription(targetPath)),
-                    ("exception", ex.ToString()));
-                await Task.Delay(TimeSpan.FromMilliseconds(250 * attempt), ct);
-            }
-            catch (UnauthorizedAccessException ex) when (attempt < maxAttempts)
+            catch (Exception ex) when (attempt < maxAttempts && ex is IOException or UnauthorizedAccessException)
             {
                 lastException = ex;
                 LogUpdateEvent(
@@ -439,30 +364,6 @@ public class AppUpdateService : IAppUpdateService
         }
 
         return normalized;
-    }
-
-    private static async Task<string> ReadManifestAsync(HttpContent content, CancellationToken ct)
-    {
-        if (content.Headers.ContentLength is > MaxManifestSize)
-            throw new InvalidDataException("更新清单体积异常，已拒绝读取。");
-
-        await using var source = await content.ReadAsStreamAsync(ct);
-        using var target = new MemoryStream();
-        var buffer = new byte[4096];
-
-        while (true)
-        {
-            var read = await source.ReadAsync(buffer.AsMemory(0, buffer.Length), ct);
-            if (read == 0)
-                break;
-
-            if (read > MaxManifestSize - target.Length)
-                throw new InvalidDataException("更新清单体积异常，已拒绝读取。");
-
-            target.Write(buffer, 0, read);
-        }
-
-        return Encoding.UTF8.GetString(target.GetBuffer(), 0, checked((int)target.Length));
     }
 
     private static int[] ParseVersionParts(string version)
@@ -612,19 +513,6 @@ public class AppUpdateService : IAppUpdateService
         catch (Exception ex)
         {
             return $"unavailable: {ex.Message}";
-        }
-    }
-
-    private static void TryDeleteFile(string path)
-    {
-        try
-        {
-            if (File.Exists(path))
-                File.Delete(path);
-        }
-        catch
-        {
-            // 下载异常优先返回原始错误，临时文件留待下次覆盖。
         }
     }
 

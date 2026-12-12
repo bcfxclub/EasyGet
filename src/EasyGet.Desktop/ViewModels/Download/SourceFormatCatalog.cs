@@ -1,47 +1,34 @@
-using EasyGet.Services;
-
 namespace EasyGet.ViewModels;
 
 public sealed record SourceFormatChoice(string DisplayName, string Selector, long ExpectedBytes = 0);
 
 internal static class SourceFormatCatalog
 {
-    internal static IReadOnlyList<SourceFormatChoice> Build(
-        VideoInfo? videoInfo,
-        string outputFormat)
+    internal static bool IsAudio(string? format)
+        => format?.StartsWith("mp3", StringComparison.OrdinalIgnoreCase) == true
+           || format?.StartsWith("m4a", StringComparison.OrdinalIgnoreCase) == true;
+
+    internal static IReadOnlyList<SourceFormatChoice> Build(VideoInfo? videoInfo, string outputFormat)
     {
-        var audioOnly = outputFormat.StartsWith("mp3", StringComparison.OrdinalIgnoreCase)
-                        || outputFormat.StartsWith("m4a", StringComparison.OrdinalIgnoreCase);
-        var choices = new List<SourceFormatChoice>
+        var audio = IsAudio(outputFormat);
+        var formats = videoInfo?.AvailableFormats ?? [];
+        var choices = new List<SourceFormatChoice>(formats.Count + 1)
         {
-            new(
-                audioOnly ? "自动选择最佳音频" : "自动选择（按画质上限）",
-                "")
+            new(audio ? "自动选择最佳音频" : "自动选择（按画质上限）", "")
         };
-        if (videoInfo?.AvailableFormats is not { Count: > 0 } formats)
+        if (formats.Count == 0)
             return choices;
 
-        IEnumerable<VideoFormatInfo> candidates;
-        if (audioOnly)
+        var preferAudio = audio && formats.Any(f => f.HasAudio && !f.HasVideo);
+        var selectors = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var format in formats)
         {
-            var audioOnlyFormats = formats.Where(format => format.HasAudio && !format.HasVideo).ToArray();
-            candidates = audioOnlyFormats.Length > 0
-                ? audioOnlyFormats
-                : formats.Where(format => format.HasAudio);
+            if (audio ? !format.HasAudio || (preferAudio && format.HasVideo) : !format.HasVideo)
+                continue;
+            var selector = audio || format.IsCombined ? format.FormatId : $"{format.FormatId}+ba/b";
+            if (selectors.Add(selector))
+                choices.Add(new(BuildSourceFormatDisplayName(format, audio), selector, format.FileSize));
         }
-        else
-        {
-            candidates = formats.Where(format => format.HasVideo);
-        }
-
-        choices.AddRange(candidates
-            .Select(format => new SourceFormatChoice(
-                BuildSourceFormatDisplayName(format, audioOnly),
-                audioOnly || format.IsCombined
-                    ? format.FormatId
-                    : $"{format.FormatId}+ba/b",
-                format.FileSize))
-            .DistinctBy(choice => choice.Selector, StringComparer.Ordinal));
         return choices;
     }
 
@@ -98,34 +85,21 @@ internal static class SourceFormatCatalog
         if (string.IsNullOrWhiteSpace(codec) || codec.Equals("none", StringComparison.OrdinalIgnoreCase))
             return "";
 
-        var normalized = codec.ToLowerInvariant();
-        if (normalized.StartsWith("avc1", StringComparison.Ordinal)
-            || normalized.StartsWith("h264", StringComparison.Ordinal))
-            return "H.264";
-        if (normalized.StartsWith("hev1", StringComparison.Ordinal)
-            || normalized.StartsWith("hvc1", StringComparison.Ordinal)
-            || normalized.StartsWith("hevc", StringComparison.Ordinal))
-            return "H.265";
-        if (normalized.StartsWith("av01", StringComparison.Ordinal))
-            return "AV1";
-        if (normalized.StartsWith("vp9", StringComparison.Ordinal))
-            return "VP9";
-        if (normalized.StartsWith("vp8", StringComparison.Ordinal))
-            return "VP8";
-        if (normalized.StartsWith("mp4a", StringComparison.Ordinal)
-            || normalized.StartsWith("aac", StringComparison.Ordinal))
-            return "AAC";
-        if (normalized.StartsWith("opus", StringComparison.Ordinal))
-            return "Opus";
-        if (normalized.StartsWith("vorbis", StringComparison.Ordinal))
-            return "Vorbis";
-        if (normalized.StartsWith("eac3", StringComparison.Ordinal))
-            return "E-AC-3";
-        if (normalized.StartsWith("ac3", StringComparison.Ordinal))
-            return "AC-3";
+        foreach (var (prefix, name) in Codecs)
+            if (codec.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                return name;
 
         var separator = codec.IndexOf('.');
         var shortName = separator > 0 ? codec[..separator] : codec;
         return shortName.Length <= 16 ? shortName : shortName[..16];
     }
+
+    private static readonly (string Prefix, string Label)[] Codecs =
+    [
+        ("avc1", "H.264"), ("h264", "H.264"),
+        ("hev1", "H.265"), ("hvc1", "H.265"), ("hevc", "H.265"),
+        ("av01", "AV1"), ("vp9", "VP9"), ("vp8", "VP8"),
+        ("mp4a", "AAC"), ("aac", "AAC"), ("opus", "Opus"),
+        ("vorbis", "Vorbis"), ("eac3", "E-AC-3"), ("ac3", "AC-3")
+    ];
 }

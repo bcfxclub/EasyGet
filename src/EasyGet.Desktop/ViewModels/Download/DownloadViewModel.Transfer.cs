@@ -1,51 +1,29 @@
 using System.ComponentModel;
 using System.Diagnostics;
-using System.IO;
-using CommunityToolkit.Mvvm.Input;
-using EasyGet.Models;
-using EasyGet.Services;
 
 namespace EasyGet.ViewModels;
 
 public partial class DownloadViewModel
 {
-    /// <summary>
-    /// 开始下载
-    /// </summary>
+    private string? ValidateStart()
+    {
+        if (IsLoadingCollectionFolders)
+            return "正在读取已有合集，请稍后再开始下载。";
+        if (IsDownloading || IsPreparingDownload)
+            return "当前任务正在准备或进行中。如需同时建立多个下载任务，请使用左侧“批量下载”功能。";
+        if (string.IsNullOrWhiteSpace(Url))
+            return "请输入视频链接";
+        if (_inputUrls.Length != 1)
+            return "未能从输入中识别出有效链接";
+        return PreviewInfo == null ? "请先解析链接，再开始下载。" : null;
+    }
+
     [RelayCommand]
     private async Task StartDownload()
     {
-        if (IsLoadingCollectionFolders)
-        {
-            UrlError = "正在读取已有合集，请稍后再开始下载。";
+        UrlError = ValidateStart();
+        if (UrlError != null || PreviewInfo is not { } preview)
             return;
-        }
-
-        if (IsDownloading || IsPreparingDownload)
-        {
-            UrlError = "当前任务正在准备或进行中。如需同时建立多个下载任务，请使用左侧“批量下载”功能。";
-            return;
-        }
-
-        if (string.IsNullOrWhiteSpace(Url))
-        {
-            UrlError = "请输入视频链接";
-            return;
-        }
-
-        var cleanUrl = _inputUrls.Length == 1 ? _inputUrls[0] : null;
-        if (string.IsNullOrWhiteSpace(cleanUrl))
-        {
-            UrlError = "未能从输入中识别出有效链接";
-            return;
-        }
-
-        var previewInfo = PreviewInfo;
-        if (previewInfo is null)
-        {
-            UrlError = "请先解析链接，再开始下载。";
-            return;
-        }
 
         DateTimeOffset? scheduledStartUtc = null;
         if (IsScheduledDownloadEnabled)
@@ -63,60 +41,34 @@ public partial class DownloadViewModel
             scheduledStartUtc = scheduledStart.ToUniversalTime();
         }
 
-        var preparation = new DownloadPreparationSnapshot(
-            _inputRevision,
-            cleanUrl,
-            previewInfo,
-            CustomFileName,
-            SelectedFormat,
-            SelectedQuality,
-            SelectedSourceFormat?.Selector ?? "",
-            SelectedSourceFormat?.ExpectedBytes ?? 0,
-            SelectedSubtitle,
-            DownloadDirectory,
-            SelectedCollectionFolder);
-        CancelDownloadPreparation();
-        var preparationCts = new CancellationTokenSource();
-        _downloadPreparationCts = preparationCts;
-        IsPreparingDownload = true;
-        try
+        // Snapshot UI choices before any asynchronous validation or duplicate prompt.
+        var task = new DownloadTask
         {
-            await PrepareAndEnqueueDownloadAsync(
-                preparation,
-                scheduledStartUtc,
-                preparationCts.Token);
-        }
-        catch (OperationCanceledException) when (preparationCts.IsCancellationRequested)
-        {
-        }
-        finally
-        {
-            if (ReferenceEquals(_downloadPreparationCts, preparationCts))
-            {
-                _downloadPreparationCts = null;
-                IsPreparingDownload = false;
-            }
-
-            preparationCts.Dispose();
-        }
+            Url = _inputUrls[0],
+            Title = string.IsNullOrWhiteSpace(CustomFileName) ? preview.Title : CustomFileName,
+            Format = DownloadOptionValues.ParseFormat(SelectedFormat),
+            Quality = DownloadOptionValues.ParseQuality(SelectedQuality),
+            Subtitle = DownloadOptionValues.ParseSubtitle(SelectedSubtitle),
+            SourceFormatSelector = SelectedSourceFormat?.Selector ?? "",
+            OutputDirectory = DownloadDirectory,
+            ScheduledStartTimeUtc = scheduledStartUtc
+        };
+        var expected = SelectedSourceFormat is { ExpectedBytes: > 0 } selected ? selected.ExpectedBytes : preview.FileSize;
+        var collection = SelectedCollectionFolder;
+        await RunPendingAsync(token => PrepareAndEnqueueDownloadAsync(task, preview, expected, collection, token),
+            preparing: true);
     }
 
-    private async Task PrepareAndEnqueueDownloadAsync(
-        DownloadPreparationSnapshot preparation,
-        DateTimeOffset? scheduledStartUtc,
-        CancellationToken cancellationToken)
+    private async Task PrepareAndEnqueueDownloadAsync(DownloadTask task, VideoInfo preview, long expectedBytes,
+        ExistingCollectionFolder? existingCollection, CancellationToken cancellationToken)
     {
-        var existingCollection = preparation.ExistingCollection;
-        var requestedDownloadDirectory = preparation.DownloadDirectory;
-        DownloadBatchContext? batch = null;
         if (_historyService is not null && _duplicateDetector is not null)
         {
             var duplicate = await _duplicateDetector.DetectAsync(
-                preparation.Url,
+                task.Url,
                 _historyService,
                 cancellationToken: cancellationToken);
-            if (!IsCurrentPreparation(preparation, cancellationToken))
-                return;
+            cancellationToken.ThrowIfCancellationRequested();
 
             if (duplicate.IsDuplicate)
             {
@@ -128,6 +80,7 @@ public partial class DownloadViewModel
             }
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
         if (existingCollection is not null)
         {
             if (!Directory.Exists(existingCollection.Directory))
@@ -141,11 +94,15 @@ public partial class DownloadViewModel
 
             try
             {
-                batch = BatchDownloadOrganizer.ReuseExisting(
+                var batch = BatchDownloadOrganizer.ReuseExisting(
                     existingCollection.Directory,
                     existingCollection.BatchId,
                     existingCollection.Name,
                     existingCollection.Name);
+                task.OutputDirectory = task.BatchDirectory = batch.Directory;
+                task.BatchId = batch.Id;
+                task.BatchName = batch.Name;
+                task.CollectionTitle = batch.CollectionTitle;
             }
             catch (Exception ex) when (ex is ArgumentException
                                        or NotSupportedException
@@ -158,63 +115,31 @@ public partial class DownloadViewModel
             }
         }
 
-        if (!IsCurrentPreparation(preparation, cancellationToken))
-            return;
-
-        var preflight = _preflightService.Check(
-            batch?.Directory ?? requestedDownloadDirectory,
-            preparation.ExpectedBytes > 0
-                ? preparation.ExpectedBytes
-                : preparation.PreviewInfo.FileSize);
+        // Directory creation, write checks and free-space probes may be slow.
+        var preflight = await Task.Run(() => _preflightService.Check(task.OutputDirectory, expectedBytes), cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
         if (!preflight.CanProceed)
         {
             UrlError = preflight.BlockingMessage;
             return;
         }
 
-        var outputDirectory = preflight.OutputDirectory;
-        foreach (var warning in preflight.Issues.Where(issue =>
-                     issue.Severity == DownloadPreflightSeverity.Warning))
-        {
-            LogLines.Add($"[{DateTime.Now:HH:mm:ss}] 提示: {warning.Message}");
-        }
+        task.OutputDirectory = preflight.OutputDirectory;
+        foreach (var issue in preflight.Issues)
+            if (issue.Severity == DownloadPreflightSeverity.Warning)
+                AppendLogLine($"[{DateTime.Now:HH:mm:ss}] 提示: {SensitiveText.Redact(issue.Message)}");
 
-        var task = new DownloadTask
-        {
-            Url = preparation.Url,
-            Title = string.IsNullOrWhiteSpace(preparation.CustomFileName)
-                ? preparation.PreviewInfo.Title
-                : preparation.CustomFileName,
-            Format = DownloadOptionValues.ParseFormat(preparation.Format),
-            Quality = DownloadOptionValues.ParseQuality(preparation.Quality),
-            SourceFormatSelector = preparation.SourceFormatSelector,
-            Subtitle = DownloadOptionValues.ParseSubtitle(preparation.Subtitle),
-            OutputDirectory = outputDirectory,
-            BatchId = batch?.Id ?? "",
-            BatchName = batch?.Name ?? "",
-            BatchDirectory = batch?.Directory ?? "",
-            CollectionTitle = batch?.CollectionTitle ?? "",
-            CollectionItemIndex = 0,
-            CollectionItemCount = 0,
-            ScheduledStartTimeUtc = scheduledStartUtc
-        };
-
-        if (!IsCurrentPreparation(preparation, cancellationToken))
-            return;
-
-        IsDownloading = scheduledStartUtc is null;
-        PageState = scheduledStartUtc is null
-            ? DownloadPageState.Downloading
-            : DownloadPageState.Scheduled;
-
+        cancellationToken.ThrowIfCancellationRequested();
+        IsDownloading = task.ScheduledStartTimeUtc is null;
+        PageState = IsDownloading ? DownloadPageState.Downloading : DownloadPageState.Scheduled;
         CurrentTask = task;
         try
         {
-            await _downloadManager.EnqueueAsync(task, preparation.PreviewInfo);
+            await _downloadManager.EnqueueAsync(task, preview);
         }
         catch (Exception)
         {
-            if (CurrentTask == task && IsCurrentPreparation(preparation, cancellationToken))
+            if (CurrentTask == task && !cancellationToken.IsCancellationRequested)
             {
                 DetachCurrentTask();
                 PageState = DownloadPageState.Ready;
@@ -225,6 +150,8 @@ public partial class DownloadViewModel
 
     private void OnCurrentTaskPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
+        if (sender != CurrentTask)
+            return;
         if (e.PropertyName is nameof(DownloadTask.DownloadedSize) or nameof(DownloadTask.FileSize))
         {
             _transferRefresh.Request();
@@ -266,157 +193,88 @@ public partial class DownloadViewModel
     }
 
     [RelayCommand]
-    private async Task TogglePause()
+    private Task TogglePause() => RunTaskCommandAsync(task =>
     {
-        var task = CurrentTask;
-        if (task?.Status == DownloadStatus.Downloading)
+        if (task.Status == DownloadStatus.Downloading)
             _downloadManager.Pause(task.Id);
-        else if (task?.Status == DownloadStatus.Paused)
+        else if (task.Status == DownloadStatus.Paused)
+            return _downloadManager.ResumeAsync(task.Id);
+        return Task.CompletedTask;
+    }, "暂停或恢复下载失败，请在队列中重试。");
+
+    [RelayCommand]
+    private Task CancelDownload()
+        => RunTaskCommandAsync(task => _downloadManager.CancelAsync(task.Id), "取消下载失败，请在队列中重试。");
+
+    [RelayCommand]
+    private Task RetryCurrentDownload()
+        => RunTaskCommandAsync(task => _downloadManager.RetryAsync(task.Id), "重试失败，请检查队列状态。");
+
+    // The manager owns status changes. A removed or already completed task can
+    // reject a command, so never switch the page to a fictitious running state.
+    private async Task RunTaskCommandAsync(Func<DownloadTask, Task> run, string failure)
+    {
+        if (CurrentTask is not { } task)
+            return;
+        try
         {
-            try
-            {
-                await _downloadManager.ResumeAsync(task.Id);
-            }
-            catch (Exception)
-            {
-                RequestShowNotification?.Invoke("恢复下载失败，请在队列中重试。", false);
-            }
+            await run(task);
+        }
+        catch (Exception ex)
+        {
+            Debug.WriteLine($"Download command failed: {ex.GetType().Name}");
+            if (CurrentTask == task)
+                RequestShowNotification?.Invoke(failure, false);
         }
     }
 
     [RelayCommand]
-    private async Task CancelDownload()
-    {
-        // Let the manager's status notification decide the result, even if cancel races completion.
-        if (CurrentTask is { } task)
-            await _downloadManager.CancelAsync(task.Id);
-    }
+    private Task OpenCurrentFolder() => LaunchOutputAsync(play: false);
 
     [RelayCommand]
-    private async Task OpenCurrentFolder()
+    private Task PlayCurrentFile() => LaunchOutputAsync(play: true);
+
+    private async Task LaunchOutputAsync(bool play)
     {
-        var task = CurrentTask;
-        if (task is null)
+        if (CurrentTask is not { } task)
             return;
-
-        await Task.Run(() =>
+        var path = task.OutputFilePath;
+        var directory = task.OutputDirectory;
+        try
         {
-            try
+            await Task.Run(() =>
             {
-                if (!string.IsNullOrWhiteSpace(task.OutputFilePath))
+                if (play)
                 {
-                    if (File.Exists(task.OutputFilePath) || Directory.Exists(task.OutputFilePath))
+                    var target = MediaPreviewFileResolver.Resolve(path);
+                    if (!File.Exists(target))
+                        throw new FileNotFoundException();
+                    _startProcess(new ProcessStartInfo(target)
                     {
-                        _startProcess(new ProcessStartInfo
-                        {
-                            FileName = "explorer.exe",
-                            Arguments = $"/select,\"{task.OutputFilePath}\"",
-                            UseShellExecute = true
-                        });
-                        return;
-                    }
-                }
-
-                if (!string.IsNullOrWhiteSpace(task.OutputDirectory) && Directory.Exists(task.OutputDirectory))
-                {
-                    _startProcess(new ProcessStartInfo
-                    {
-                        FileName = task.OutputDirectory,
-                        UseShellExecute = true
-                    });
-                }
-            }
-            catch
-            {
-            }
-        });
-    }
-
-    [RelayCommand]
-    private async Task PlayCurrentFile()
-    {
-        var filePath = CurrentTask?.OutputFilePath;
-        if (string.IsNullOrWhiteSpace(filePath))
-            return;
-
-        await Task.Run(() =>
-        {
-            try
-            {
-                var targetPath = MediaPreviewFileResolver.Resolve(filePath);
-                if (File.Exists(targetPath))
-                {
-                    _startProcess(new ProcessStartInfo
-                    {
-                        FileName = targetPath,
                         UseShellExecute = true,
-                        WorkingDirectory = Path.GetDirectoryName(targetPath) ?? ""
+                        WorkingDirectory = Path.GetDirectoryName(target) ?? ""
                     });
                 }
-            }
-            catch
-            {
-            }
-        });
+                else if (File.Exists(path) || Directory.Exists(path))
+                    _startProcess(new ProcessStartInfo("explorer.exe", $"/select,\"{path}\"") { UseShellExecute = true });
+                else if (Directory.Exists(directory))
+                    _startProcess(new ProcessStartInfo(directory) { UseShellExecute = true });
+                else
+                    throw new DirectoryNotFoundException();
+            });
+        }
+        catch (Exception ex) when (ex is IOException or Win32Exception or UnauthorizedAccessException
+                                   or ArgumentException or InvalidOperationException or NotSupportedException)
+        {
+            RequestShowNotification?.Invoke(play ? "无法打开文件，请检查文件和默认播放器。" : "无法打开下载目录，请检查保存位置。", false);
+        }
     }
 
-    [RelayCommand]
-    private async Task RetryCurrentDownload()
-    {
-        var task = CurrentTask;
-        if (task is null)
-            return;
-
-        IsDownloading = true;
-        PageState = DownloadPageState.Downloading;
-        await _downloadManager.RetryAsync(task.Id);
-    }
-
-    private static void StartProcess(ProcessStartInfo startInfo)
-    {
-        Process.Start(startInfo);
-    }
-
-    private bool IsCurrentPreparation(
-        DownloadPreparationSnapshot preparation,
-        CancellationToken cancellationToken)
-        => !cancellationToken.IsCancellationRequested
-           && preparation.InputRevision == _inputRevision;
+    private static void StartProcess(ProcessStartInfo startInfo) => Process.Start(startInfo);
 
     private void DetachCurrentTask()
     {
         CurrentTask = null;
         IsDownloading = false;
     }
-
-    private void CancelDownloadPreparation()
-    {
-        var cts = _downloadPreparationCts;
-        _downloadPreparationCts = null;
-        if (cts is not null)
-        {
-            try
-            {
-                cts.Cancel();
-            }
-            catch (ObjectDisposedException)
-            {
-            }
-        }
-
-        IsPreparingDownload = false;
-    }
-
-    private sealed record DownloadPreparationSnapshot(
-        int InputRevision,
-        string Url,
-        VideoInfo PreviewInfo,
-        string CustomFileName,
-        string Format,
-        string Quality,
-        string SourceFormatSelector,
-        long ExpectedBytes,
-        string Subtitle,
-        string DownloadDirectory,
-        ExistingCollectionFolder? ExistingCollection);
 }

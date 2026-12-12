@@ -1,83 +1,69 @@
-using EasyGet.Models;
-using Microsoft.Data.Sqlite;
 using static EasyGet.Services.CollectionSubscriptionSql;
 
 namespace EasyGet.Services;
 
-/// <summary>Loads full subscriptions or their schedules on the owner's connection and transaction.</summary>
-internal sealed class CollectionSubscriptionReader(SqliteConnection connection)
+/// <summary>Reads schedules separately so a due check never materializes the item history.</summary>
+internal readonly struct CollectionSubscriptionReader(HistoryDatabase db)
 {
-    public async Task<List<CollectionSubscription>> ReadAllAsync(
-        SqliteTransaction? transaction = null)
-    {
-        var subscriptions = await ReadSchedulesAsync(transaction);
-        foreach (var subscription in subscriptions)
-            subscription.Items = await ReadItemsAsync(subscription.Id, transaction);
-        return subscriptions;
-    }
+    private const string ItemOrder = "local_sequence, position, id";
+    private const string Selection = $"SELECT {CollectionSubscriptionColumns} FROM collection_subscriptions";
 
-    public async Task<List<CollectionSubscription>> ReadSchedulesAsync(
-        SqliteTransaction? transaction = null)
+    public List<CollectionSubscription> ReadAll()
     {
-        var subscriptions = new List<CollectionSubscription>();
-        using (var command = connection.CreateCommand())
+        var subscriptions = ReadSchedules();
+        if (subscriptions.Count == 0)
+            return subscriptions;
+
+        // A single ordered scan replaces one command and sort per subscription.
+        var parents = subscriptions.ToDictionary(s => s.Id);
+        using var command = db.Command($"""
+            SELECT {CollectionSubscriptionItemColumns} FROM collection_subscription_items
+            ORDER BY subscription_id, {ItemOrder}
+            """);
+        using var reader = command.ExecuteReader();
+        while (reader.Read())
         {
-            command.Transaction = transaction;
-            command.CommandText = $"SELECT {CollectionSubscriptionColumns} FROM collection_subscriptions ORDER BY title COLLATE NOCASE, id";
-            using var reader = await command.ExecuteReaderAsync();
-            while (await reader.ReadAsync())
-                subscriptions.Add(ReadCollectionSubscription(reader));
+            var item = ReadCollectionSubscriptionItem(reader);
+            if (parents.TryGetValue(item.SubscriptionId, out var parent))
+                parent.Items.Add(item);
         }
         return subscriptions;
     }
 
-    public Task<CollectionSubscription?> ReadAsync(
-        long subscriptionId,
-        SqliteTransaction? transaction = null,
-        bool includeItems = true)
-        => ReadOneAsync(
-            $"SELECT {CollectionSubscriptionColumns} FROM collection_subscriptions WHERE id = $key LIMIT 1",
-            subscriptionId, transaction, includeItems);
+    public List<CollectionSubscription> ReadSchedules()
+        => db.Query($"{Selection} ORDER BY title COLLATE NOCASE, id", ReadCollectionSubscription);
 
-    public Task<CollectionSubscription?> ReadByKeyAsync(
-        string canonicalKey,
-        SqliteTransaction? transaction = null,
-        bool includeItems = true)
-        => ReadOneAsync(
-            $"SELECT {CollectionSubscriptionColumns} FROM collection_subscriptions WHERE canonical_key = $key ORDER BY id LIMIT 1",
-            canonicalKey, transaction, includeItems);
+    public CollectionSubscription? Read(long id, bool includeItems = true)
+        => ReadOne($"{Selection} WHERE id = $key LIMIT 1", id, includeItems);
 
-    private async Task<CollectionSubscription?> ReadOneAsync(
-        string sql, object key, SqliteTransaction? transaction, bool includeItems)
+    public CollectionSubscription? ReadByKey(string key, bool includeItems = true)
+        => ReadOne($"{Selection} WHERE canonical_key = $key ORDER BY id LIMIT 1", key, includeItems);
+
+    private CollectionSubscription? ReadOne(string sql, object key, bool includeItems)
     {
-        CollectionSubscription? subscription = null;
-        using (var command = connection.CreateCommand())
+        var result = db.Query(sql, ReadCollectionSubscription, ("$key", key)).FirstOrDefault();
+        if (includeItems && result is not null)
+            result.Items = ReadItems(result.Id);
+        return result;
+    }
+
+    public List<CollectionSubscriptionItem> ReadItems(long id)
+        => db.Query($"""
+            SELECT {CollectionSubscriptionItemColumns} FROM collection_subscription_items
+            WHERE subscription_id = $id ORDER BY {ItemOrder}
+            """, ReadCollectionSubscriptionItem, ("$id", id));
+
+    // Snapshot comparison only consumes these four values. Historical timestamps, titles,
+    // URLs and task bindings remain stored and are read once after the commit.
+    public List<CollectionSubscriptionItem> ReadIdentities(long id)
+        => db.Query("""
+            SELECT id, entry_key, local_sequence, is_present FROM collection_subscription_items
+            WHERE subscription_id = $id ORDER BY local_sequence, position, id
+            """, reader => new CollectionSubscriptionItem
         {
-            command.Transaction = transaction;
-            command.CommandText = sql;
-            command.Parameters.AddWithValue("$key", key);
-            using var reader = await command.ExecuteReaderAsync();
-            if (await reader.ReadAsync())
-                subscription = ReadCollectionSubscription(reader);
-        }
-
-        if (includeItems && subscription is not null)
-            subscription.Items = await ReadItemsAsync(subscription.Id, transaction);
-        return subscription;
-    }
-
-    public async Task<List<CollectionSubscriptionItem>> ReadItemsAsync(
-        long subscriptionId,
-        SqliteTransaction? transaction = null)
-    {
-        var items = new List<CollectionSubscriptionItem>();
-        using var command = connection.CreateCommand();
-        command.Transaction = transaction;
-        command.CommandText = $"SELECT {CollectionSubscriptionItemColumns} FROM collection_subscription_items WHERE subscription_id = $subscriptionId ORDER BY local_sequence, position, id";
-        command.Parameters.AddWithValue("$subscriptionId", subscriptionId);
-        using var reader = await command.ExecuteReaderAsync();
-        while (await reader.ReadAsync())
-            items.Add(ReadCollectionSubscriptionItem(reader));
-        return items;
-    }
+            Id = HistorySqlite.ReadNonNegativeInt64(reader, 0),
+            EntryKey = HistorySqlite.ReadString(reader, 1),
+            LocalSequence = (int)Math.Min(int.MaxValue, HistorySqlite.ReadNonNegativeInt64(reader, 2)),
+            IsPresent = HistorySqlite.ReadNonNegativeInt64(reader, 3) != 0
+        }, ("$id", id));
 }

@@ -1,125 +1,72 @@
-using System;
-using System.Linq;
 using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Animation;
+using EasyGet.Controls;
 
 namespace EasyGet.Behaviors;
 
 public static class Motion
 {
-    public static readonly DependencyProperty PageEnterProperty =
-        DependencyProperty.RegisterAttached(
-            "PageEnter",
-            typeof(bool),
-            typeof(Motion),
-            new PropertyMetadata(false, OnPageEnterChanged));
+    public static readonly DependencyProperty PageEnterProperty = DependencyProperty.RegisterAttached(
+        "PageEnter", typeof(bool), typeof(Motion), new PropertyMetadata(false, OnPageEnterChanged));
 
     public static void SetPageEnter(DependencyObject element, bool value)
-    {
-        element.SetValue(PageEnterProperty, value);
-    }
+        => element.SetValue(PageEnterProperty, value);
 
-    public static bool GetPageEnter(DependencyObject element)
-    {
-        return (bool)element.GetValue(PageEnterProperty);
-    }
+    public static bool GetPageEnter(DependencyObject element) => (bool)element.GetValue(PageEnterProperty);
 
-    private static void OnPageEnterChanged(DependencyObject dependencyObject, DependencyPropertyChangedEventArgs e)
+    private static void OnPageEnterChanged(DependencyObject sender, DependencyPropertyChangedEventArgs e)
     {
-        if (dependencyObject is not FrameworkElement element)
+        if (sender is not FrameworkElement element)
             return;
-
         element.Loaded -= OnPageEnterLoaded;
         if (e.NewValue is true)
             element.Loaded += OnPageEnterLoaded;
     }
 
     private static void OnPageEnterLoaded(object sender, RoutedEventArgs e)
+        => Enter((FrameworkElement)sender, 0, 10, 160);
+
+    internal static void Enter(FrameworkElement element, double opacity, double offset, int milliseconds)
     {
-        if (sender is not FrameworkElement element || !GetPageEnter(element))
-            return;
-
-        var translate = EnsureTranslateTransform(element);
-        var easing = new CubicEase { EasingMode = EasingMode.EaseOut };
-        var duration = new Duration(TimeSpan.FromMilliseconds(160));
-
-        element.Opacity = 0;
-        translate.Y = 10;
-
-        element.BeginAnimation(
-            UIElement.OpacityProperty,
-            new DoubleAnimation(1, duration)
-            {
-                EasingFunction = easing
-            });
-
-        translate.BeginAnimation(
-            TranslateTransform.YProperty,
-            new DoubleAnimation(0, duration)
-            {
-                EasingFunction = easing
-            });
+        element.BeginAnimation(UIElement.OpacityProperty, Transition(opacity, 1, milliseconds));
+        Translation(element).BeginAnimation(TranslateTransform.YProperty, Transition(offset, 0, milliseconds));
     }
 
     // ========== AnimateRemove 附加属性 ==========
 
-    public static readonly DependencyProperty AnimateRemoveProperty =
-        DependencyProperty.RegisterAttached(
-            "AnimateRemove",
-            typeof(bool),
-            typeof(Motion),
-            new PropertyMetadata(false, OnAnimateRemoveChanged));
+    public static readonly DependencyProperty AnimateRemoveProperty = DependencyProperty.RegisterAttached(
+        "AnimateRemove", typeof(bool), typeof(Motion), new PropertyMetadata(false, OnAnimateRemoveChanged));
 
-    public static readonly DependencyProperty RemoveCommandProperty =
-        DependencyProperty.RegisterAttached(
-            "RemoveCommand",
-            typeof(System.Windows.Input.ICommand),
-            typeof(Motion),
-            new PropertyMetadata(null));
+    public static readonly DependencyProperty RemoveCommandProperty = DependencyProperty.RegisterAttached(
+        "RemoveCommand", typeof(ICommand), typeof(Motion));
 
-    public static readonly DependencyProperty RemoveParameterProperty =
-        DependencyProperty.RegisterAttached(
-            "RemoveParameter",
-            typeof(object),
-            typeof(Motion),
-            new PropertyMetadata(null));
+    public static readonly DependencyProperty RemoveParameterProperty = DependencyProperty.RegisterAttached(
+        "RemoveParameter", typeof(object), typeof(Motion));
 
     public static void SetAnimateRemove(DependencyObject element, bool value)
-    {
-        element.SetValue(AnimateRemoveProperty, value);
-    }
+        => element.SetValue(AnimateRemoveProperty, value);
 
-    public static bool GetAnimateRemove(DependencyObject element)
-    {
-        return (bool)element.GetValue(AnimateRemoveProperty);
-    }
+    public static bool GetAnimateRemove(DependencyObject element) => (bool)element.GetValue(AnimateRemoveProperty);
 
-    public static void SetRemoveCommand(DependencyObject element, System.Windows.Input.ICommand value)
-    {
-        element.SetValue(RemoveCommandProperty, value);
-    }
+    public static void SetRemoveCommand(DependencyObject element, ICommand value)
+        => element.SetValue(RemoveCommandProperty, value);
 
-    public static System.Windows.Input.ICommand GetRemoveCommand(DependencyObject element)
-    {
-        return (System.Windows.Input.ICommand)element.GetValue(RemoveCommandProperty);
-    }
+    public static ICommand? GetRemoveCommand(DependencyObject element)
+        => (ICommand?)element.GetValue(RemoveCommandProperty);
 
     public static void SetRemoveParameter(DependencyObject element, object value)
-    {
-        element.SetValue(RemoveParameterProperty, value);
-    }
+        => element.SetValue(RemoveParameterProperty, value);
 
-    public static object GetRemoveParameter(DependencyObject element)
-    {
-        return element.GetValue(RemoveParameterProperty);
-    }
+    public static object? GetRemoveParameter(DependencyObject element)
+        => element.GetValue(RemoveParameterProperty);
 
-    private static void OnAnimateRemoveChanged(DependencyObject dependencyObject, DependencyPropertyChangedEventArgs e)
+    private static void OnAnimateRemoveChanged(DependencyObject sender, DependencyPropertyChangedEventArgs e)
     {
-        if (dependencyObject is not System.Windows.Controls.Button button)
+        if (sender is not Button button)
             return;
-
         button.Click -= OnRemoveButtonClick;
         if (e.NewValue is true)
             button.Click += OnRemoveButtonClick;
@@ -127,95 +74,56 @@ public static class Motion
 
     private static void OnRemoveButtonClick(object sender, RoutedEventArgs e)
     {
-        if (sender is not System.Windows.Controls.Button button || !GetAnimateRemove(button))
-            return;
-
-        var parentItem = FindAncestor<System.Windows.Controls.ListBoxItem>(button);
-        if (parentItem == null)
+        // Container recycling may change the button's command parameter during the animation.
+        var button = (Button)sender;
+        var command = GetRemoveCommand(button);
+        var parameter = GetRemoveParameter(button);
+        if (ItemsControl.ContainerFromElement(null, button) is not ListBoxItem row)
         {
-            ExecuteRemoveCommand(button);
+            UiCommands.TryExecute(command, parameter);
             return;
         }
 
-        var translate = EnsureTranslateTransform(parentItem);
-        var easing = new CubicEase { EasingMode = EasingMode.EaseOut };
-        var duration = new Duration(TimeSpan.FromMilliseconds(180));
-
-        var fadeAnim = new DoubleAnimation(0, duration) { EasingFunction = easing };
-        var slideAnim = new DoubleAnimation(-50, duration) { EasingFunction = easing };
-
-        fadeAnim.Completed += (s, ev) =>
+        var item = row.DataContext;
+        var translate = Translation(row);
+        var fade = Transition(1, 0, 180);
+        fade.Completed += (_, _) =>
         {
-            ExecuteRemoveCommand(button);
-            parentItem.Dispatcher.BeginInvoke(new Action(() =>
-            {
-                var listBox = FindAncestor<System.Windows.Controls.ListBox>(parentItem);
-                if (listBox != null && listBox.Items.Contains(parentItem.DataContext))
-                {
-                    var durationFast = new Duration(TimeSpan.FromMilliseconds(150));
-                    parentItem.BeginAnimation(UIElement.OpacityProperty, new DoubleAnimation(1, durationFast) { EasingFunction = easing });
-                    translate.BeginAnimation(TranslateTransform.XProperty, new DoubleAnimation(0, durationFast) { EasingFunction = easing });
-                }
-            }));
+            UiCommands.TryExecute(command, parameter);
+            if (!ReferenceEquals(row.DataContext, item) ||
+                ItemsControl.ItemsControlFromItemContainer(row) is not ListBox list || !list.Items.Contains(item))
+                return;
+
+            row.BeginAnimation(UIElement.OpacityProperty, Transition(0, 1, 150));
+            translate.BeginAnimation(TranslateTransform.XProperty, Transition(-50, 0, 150));
+        };
+        row.BeginAnimation(UIElement.OpacityProperty, fade);
+        translate.BeginAnimation(TranslateTransform.XProperty, Transition(0, -50, 180));
+    }
+
+    private static DoubleAnimation Transition(double from, double to, int milliseconds)
+        => new(from, to, TimeSpan.FromMilliseconds(milliseconds))
+        {
+            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+            FillBehavior = FillBehavior.Stop
         };
 
-        parentItem.BeginAnimation(UIElement.OpacityProperty, fadeAnim);
-        translate.BeginAnimation(TranslateTransform.XProperty, slideAnim);
-    }
-
-    private static void ExecuteRemoveCommand(System.Windows.Controls.Button button)
+    private static TranslateTransform Translation(UIElement element)
     {
-        var command = GetRemoveCommand(button);
-        if (command != null)
+        var transform = element.RenderTransform;
+        if (transform is TranslateTransform { IsFrozen: false } single)
+            return single;
+        if (transform is TransformGroup { IsFrozen: false } group)
         {
-            var parameter = GetRemoveParameter(button);
-            if (command.CanExecute(parameter))
-            {
-                command.Execute(parameter);
-            }
-        }
-    }
-
-    private static T? FindAncestor<T>(DependencyObject current) where T : DependencyObject
-    {
-        do
-        {
-            if (current is T ancestor)
-                return ancestor;
-            current = VisualTreeHelper.GetParent(current);
-        }
-        while (current != null);
-        return null;
-    }
-
-    private static TranslateTransform EnsureTranslateTransform(UIElement element)
-    {
-        if (element.RenderTransform is TranslateTransform translate)
-            return translate;
-
-        if (element.RenderTransform is TransformGroup group)
-        {
-            var existingTranslate = group.Children.OfType<TranslateTransform>().FirstOrDefault();
-            if (existingTranslate is not null)
-                return existingTranslate;
-
-            translate = new TranslateTransform();
-            group.Children.Add(translate);
-            return translate;
+            var existing = group.Children.OfType<TranslateTransform>().FirstOrDefault(t => !t.IsFrozen);
+            if (existing is not null)
+                return existing;
         }
 
-        translate = new TranslateTransform();
-        if (element.RenderTransform is not null && element.RenderTransform != Transform.Identity)
-        {
-            var existing = element.RenderTransform;
-            group = new TransformGroup();
-            group.Children.Add(existing);
-            group.Children.Add(translate);
-            element.RenderTransform = group;
-            return translate;
-        }
-
-        element.RenderTransform = translate;
-        return translate;
+        var translation = new TranslateTransform();
+        element.RenderTransform = transform is null || transform == Transform.Identity
+            ? translation
+            : new TransformGroup { Children = { transform, translation } };
+        return translation;
     }
 }

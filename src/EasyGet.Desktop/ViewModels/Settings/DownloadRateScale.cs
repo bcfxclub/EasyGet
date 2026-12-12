@@ -1,5 +1,3 @@
-using EasyGet.Models;
-
 namespace EasyGet.ViewModels;
 
 internal static class DownloadRateScale

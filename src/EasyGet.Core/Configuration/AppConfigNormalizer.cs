@@ -36,15 +36,9 @@ internal static class AppConfigNormalizer
             config.ConcurrentFragments = defaults.ConcurrentFragments;
         }
 
-        config.ConcurrentFragments = Math.Clamp(
-            config.ConcurrentFragments,
-            AppConfig.MinConcurrentFragments,
-            AppConfig.MaxConcurrentFragments);
+        config.ConcurrentFragments = DownloadConcurrencyPolicy.ClampFragments(config.ConcurrentFragments);
 
-        config.MaxConcurrentDownloads = Math.Clamp(
-            config.MaxConcurrentDownloads,
-            AppConfig.MinConcurrentDownloadLimit,
-            AppConfig.MaxConcurrentDownloadLimit);
+        config.MaxConcurrentDownloads = DownloadConcurrencyPolicy.ClampDownloads(config.MaxConcurrentDownloads);
 
         config.GlobalDownloadRateLimitKilobytesPerSecond = Math.Clamp(
             config.GlobalDownloadRateLimitKilobytesPerSecond,

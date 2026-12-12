@@ -1,5 +1,3 @@
-using EasyGet.Models;
-
 namespace EasyGet.Services;
 
 /// <summary>记录任务最近的事件，并格式化直播、转写、数据库和作者摘要。</summary>

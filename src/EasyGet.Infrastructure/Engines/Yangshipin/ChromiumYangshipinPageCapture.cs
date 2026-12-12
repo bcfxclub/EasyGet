@@ -1,9 +1,7 @@
 using System.Diagnostics;
-using System.IO;
 using System.Net;
 using System.Text;
 using System.Text.RegularExpressions;
-using EasyGet.Models;
 
 namespace EasyGet.Services;
 
@@ -41,41 +39,17 @@ internal sealed partial class ChromiumYangshipinPageCapture : IYangshipinPageCap
                     profileDirectory,
                     urlInfo.PageUrl,
                     _configService.Config);
-                using var process = Process.Start(startInfo)
-                    ?? throw new InvalidOperationException("无法启动 Chrome/Edge。");
-                var standardOutputTask = process.StandardOutput.ReadToEndAsync();
-                var standardErrorTask = process.StandardError.ReadToEndAsync();
-                using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(
-                    cancellationToken);
-                timeoutSource.CancelAfter(BrowserTimeout);
-
-                try
-                {
-                    await process.WaitForExitAsync(timeoutSource.Token);
-                }
-                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-                {
-                    TryKill(process);
-                    await DrainOutputAsync(standardOutputTask, standardErrorTask);
-                    throw;
-                }
-                catch (OperationCanceledException)
-                {
-                    TryKill(process);
-                    await DrainOutputAsync(standardOutputTask, standardErrorTask);
-                    throw new TimeoutException("央视频页面解析超时。");
-                }
-
-                var dom = await standardOutputTask;
-                _ = await standardErrorTask;
-                if (process.ExitCode != 0 && string.IsNullOrWhiteSpace(dom))
+                var result = await MediaProcessRunner.RunProcessAsync(startInfo, BrowserTimeout, cancellationToken);
+                var dom = result.StandardOutput;
+                if (result.ExitCode != 0 && string.IsNullOrWhiteSpace(dom))
                     throw new InvalidOperationException("Chrome/Edge 未能加载央视频页面。");
 
                 return ParseDumpedDom(dom, urlInfo);
             }
             finally
             {
-                TryDeleteDirectory(profileDirectory);
+                // Browser processes can briefly retain profile files after exit.
+                StorageFiles.TryDeleteDirectory(profileDirectory);
             }
         }
         finally
@@ -227,44 +201,6 @@ internal sealed partial class ChromiumYangshipinPageCapture : IYangshipinPageCap
             Path.Combine(localAppData, "Google", "Chrome", "Application", "chrome.exe")
         ];
         return candidates.FirstOrDefault(File.Exists);
-    }
-
-    private static async Task DrainOutputAsync(params Task<string>[] tasks)
-    {
-        try
-        {
-            await Task.WhenAny(Task.WhenAll(tasks), Task.Delay(TimeSpan.FromSeconds(2)));
-        }
-        catch
-        {
-            // Process cleanup is best effort after cancellation or timeout.
-        }
-    }
-
-    private static void TryKill(Process process)
-    {
-        try
-        {
-            if (!process.HasExited)
-                process.Kill(entireProcessTree: true);
-        }
-        catch
-        {
-            // Best effort cleanup.
-        }
-    }
-
-    private static void TryDeleteDirectory(string path)
-    {
-        try
-        {
-            if (Directory.Exists(path))
-                Directory.Delete(path, recursive: true);
-        }
-        catch
-        {
-            // Browser processes can briefly retain profile files after exit.
-        }
     }
 
     [GeneratedRegex(

@@ -1,6 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
-using EasyGet.Models;
+using static EasyGet.Services.MediaJson;
 
 namespace EasyGet.Services;
 
@@ -75,8 +75,8 @@ internal static class DouyinSidecarMessageParser
                 message.DiscoveryItemCount = GetOptionalInt32(details.Value, "item_count");
                 message.DiscoveryItems = GetDiscoveryItems(details.Value);
                 message.SelfTestImportsOk = GetOptionalBool(details.Value, "imports_ok");
-                message.SelfTestCheckedModules = GetOptionalStringList(details.Value, "checked_modules");
-                message.SelfTestFailedModules = GetOptionalStringList(details.Value, "failed_modules");
+                message.SelfTestCheckedModules = ReadStrings(details.Value, "checked_modules");
+                message.SelfTestFailedModules = ReadStrings(details.Value, "failed_modules");
                 message.AuthorSummaries = GetAuthorSummaries(details.Value);
                 message.TranscriptFileCount = GetOptionalInt32(details.Value, "transcript_file_count");
                 if (GetOptionalObject(details.Value, "database") is { } database)
@@ -103,18 +103,15 @@ internal static class DouyinSidecarMessageParser
         }
     }
 
-    private static DouyinSidecarEventKind ParseEventKind(string value)
+    private static DouyinSidecarEventKind ParseEventKind(string value) => value.Trim().ToLowerInvariant() switch
     {
-        return value.Trim().ToLowerInvariant() switch
-        {
-            "progress" or "download_progress" or "downloading" => DouyinSidecarEventKind.Progress,
-            "success" or "completed" or "complete" or "done" or "ok" => DouyinSidecarEventKind.Success,
-            "failed" or "failure" or "error" => DouyinSidecarEventKind.Failed,
-            "cancelled" or "canceled" or "cancel" => DouyinSidecarEventKind.Cancelled,
-            "log" or "message" => DouyinSidecarEventKind.Log,
-            _ => DouyinSidecarEventKind.Unknown
-        };
-    }
+        "progress" or "download_progress" or "downloading" => DouyinSidecarEventKind.Progress,
+        "success" or "completed" or "complete" or "done" or "ok" => DouyinSidecarEventKind.Success,
+        "failed" or "failure" or "error" => DouyinSidecarEventKind.Failed,
+        "cancelled" or "canceled" or "cancel" => DouyinSidecarEventKind.Cancelled,
+        "log" or "message" => DouyinSidecarEventKind.Log,
+        _ => DouyinSidecarEventKind.Unknown
+    };
 
     private static bool HasProgressFields(JsonElement element)
         => HasProperty(element, "percent")
@@ -122,295 +119,96 @@ internal static class DouyinSidecarMessageParser
            || HasProperty(element, "downloaded_bytes")
            || HasProperty(element, "total_bytes");
 
-    private static bool HasProperty(JsonElement element, string propertyName)
-        => element.ValueKind == JsonValueKind.Object
-           && element.TryGetProperty(propertyName, out _);
+    private static bool HasProperty(JsonElement element, string name)
+        => element.Field(name).ValueKind != JsonValueKind.Undefined;
 
-    private static JsonElement? GetOptionalObject(JsonElement element, string propertyName)
+    private static JsonElement? GetOptionalObject(JsonElement element, string name)
+        => element.Field(name) is { ValueKind: JsonValueKind.Object } value ? value : null;
+
+    private static List<string> GetStringList(JsonElement? primary, JsonElement secondary, JsonElement root, string name)
     {
-        if (element.ValueKind == JsonValueKind.Object
-            && element.TryGetProperty(propertyName, out var value)
-            && value.ValueKind == JsonValueKind.Object)
-        {
-            return value;
-        }
-
-        return null;
-    }
-
-    private static List<string> GetStringList(
-        JsonElement? primary,
-        JsonElement secondary,
-        JsonElement fallback,
-        string propertyName)
-    {
-        var primaryValues = GetOptionalStringList(primary, propertyName);
-        if (primaryValues.Count > 0)
-            return primaryValues;
-
-        var secondaryValues = GetOptionalStringList(secondary, propertyName);
-        if (secondaryValues.Count > 0)
-            return secondaryValues;
-
-        return GetOptionalStringList(fallback, propertyName);
-    }
-
-    private static List<string> GetOptionalStringList(JsonElement? element, string propertyName)
-    {
-        if (!element.HasValue
-            || element.Value.ValueKind != JsonValueKind.Object
-            || !element.Value.TryGetProperty(propertyName, out var value))
-        {
-            return [];
-        }
-
-        if (value.ValueKind == JsonValueKind.String)
-        {
-            var singleValue = value.GetString();
-            return string.IsNullOrWhiteSpace(singleValue) ? [] : [singleValue];
-        }
-
-        if (value.ValueKind != JsonValueKind.Array)
-            return [];
-
-        var results = new List<string>();
-        foreach (var item in value.EnumerateArray())
-        {
-            if (item.ValueKind != JsonValueKind.String)
-                continue;
-
-            var itemValue = item.GetString();
-            if (!string.IsNullOrWhiteSpace(itemValue))
-                results.Add(itemValue);
-        }
-
-        return results;
+        if (primary.HasValue && ReadStrings(primary.Value, name) is { Count: > 0 } preferred)
+            return preferred;
+        return ReadStrings(secondary, name) is { Count: > 0 } values ? values : ReadStrings(root, name);
     }
 
     private static IReadOnlyList<DouyinDiscoveryItem> GetDiscoveryItems(JsonElement details)
-    {
-        if (details.ValueKind != JsonValueKind.Object
-            || !details.TryGetProperty("items", out var items)
-            || items.ValueKind != JsonValueKind.Array)
-        {
-            return [];
-        }
-
-        var results = new List<DouyinDiscoveryItem>();
-        foreach (var item in items.EnumerateArray())
-        {
-            if (item.ValueKind != JsonValueKind.Object)
-                continue;
-
-            results.Add(new DouyinDiscoveryItem(
-                Word: GetOptionalString(item, "word"),
-                HotValue: GetOptionalInt64(item, "hot_value"),
-                Position: GetOptionalInt32(item, "position"),
-                AwemeId: GetOptionalString(item, "aweme_id"),
-                Description: GetOptionalString(item, "desc"),
-                AuthorNickname: GetOptionalString(item, "author_nickname"),
-                SecUid: GetOptionalString(item, "sec_uid"),
-                Url: GetOptionalString(item, "url")));
-        }
-
-        return results;
-    }
+        => details.Objects("items").Select(item => new DouyinDiscoveryItem(
+            Word: GetOptionalString(item, "word"),
+            HotValue: GetOptionalInt64(item, "hot_value"),
+            Position: GetOptionalInt32(item, "position"),
+            AwemeId: GetOptionalString(item, "aweme_id"),
+            Description: GetOptionalString(item, "desc"),
+            AuthorNickname: GetOptionalString(item, "author_nickname"),
+            SecUid: GetOptionalString(item, "sec_uid"),
+            Url: GetOptionalString(item, "url"))).ToArray();
 
     private static IReadOnlyList<DouyinManifestAuthorSummary> GetAuthorSummaries(JsonElement details)
+        => details.Objects("author_summaries")
+            .Select(a => new DouyinManifestAuthorSummary(GetOptionalString(a, "author_name").Trim(),
+                GetOptionalInt32(a, "work_count") ?? 0))
+            .Where(a => a.AuthorName.Length > 0 && a.WorkCount > 0).ToArray();
+
+    // Search every alias in the nested object before falling back to the root.
+    private static T First<T>(JsonElement primary, JsonElement fallback, string[] names,
+        Func<JsonElement, string, T> read, T missing)
     {
-        if (details.ValueKind != JsonValueKind.Object
-            || !details.TryGetProperty("author_summaries", out var authors)
-            || authors.ValueKind != JsonValueKind.Array)
+        foreach (var name in names)
         {
-            return [];
-        }
-
-        var results = new List<DouyinManifestAuthorSummary>();
-        foreach (var author in authors.EnumerateArray())
-        {
-            if (author.ValueKind != JsonValueKind.Object)
-                continue;
-
-            var authorName = GetOptionalString(author, "author_name").Trim();
-            var workCount = GetOptionalInt32(author, "work_count") ?? 0;
-            if (string.IsNullOrWhiteSpace(authorName) || workCount <= 0)
-                continue;
-
-            results.Add(new DouyinManifestAuthorSummary(authorName, workCount));
-        }
-
-        return results;
-    }
-
-    private static string GetString(JsonElement primary, JsonElement fallback, params string[] propertyNames)
-    {
-        foreach (var propertyName in propertyNames)
-        {
-            var value = GetOptionalString(primary, propertyName);
-            if (!string.IsNullOrWhiteSpace(value))
+            var value = read(primary, name);
+            if (value != null && (value is not string text || !string.IsNullOrWhiteSpace(text)))
                 return value;
         }
-
-        foreach (var propertyName in propertyNames)
-        {
-            var value = GetOptionalString(fallback, propertyName);
-            if (!string.IsNullOrWhiteSpace(value))
-                return value;
-        }
-
-        return "";
+        return fallback.ValueKind != JsonValueKind.Object || fallback.Equals(primary)
+            ? missing : First(fallback, default, names, read, missing);
     }
 
-    private static double? GetDouble(JsonElement primary, JsonElement fallback, params string[] propertyNames)
-    {
-        foreach (var propertyName in propertyNames)
+    private static string GetString(JsonElement primary, JsonElement fallback, params string[] names)
+        => First(primary, fallback, names, GetOptionalString, "");
+
+    private static double? GetDouble(JsonElement primary, JsonElement fallback, params string[] names)
+        => First<double?>(primary, fallback, names, GetOptionalDouble, null);
+
+    private static long? GetInt64(JsonElement primary, JsonElement fallback, params string[] names)
+        => First<long?>(primary, fallback, names, GetOptionalInt64, null);
+
+    private static int? GetInt32(JsonElement? primary, JsonElement secondary, JsonElement root, params string[] names)
+        => ToInt32(GetInt64(primary ?? default, secondary, names) ?? GetInt64(root, default, names));
+
+    private static int? GetOptionalInt32(JsonElement element, string name)
+        => ToInt32(GetOptionalInt64(element, name));
+
+    private static int? ToInt32(long? value)
+        => value is { } n ? (int)Math.Clamp(n, int.MinValue, int.MaxValue) : null;
+
+    private static bool? GetOptionalBool(JsonElement element, string name)
+        => element.Field(name) switch
         {
-            var value = GetOptionalDouble(primary, propertyName);
-            if (value.HasValue)
-                return value;
-        }
+            { ValueKind: JsonValueKind.True } => true,
+            { ValueKind: JsonValueKind.False } => false,
+            { ValueKind: JsonValueKind.String } text when bool.TryParse(text.GetString(), out var value) => value,
+            _ => null
+        };
 
-        foreach (var propertyName in propertyNames)
+    private static double? GetOptionalDouble(JsonElement element, string name)
+        => element.Field(name) switch
         {
-            var value = GetOptionalDouble(fallback, propertyName);
-            if (value.HasValue)
-                return value;
-        }
+            { ValueKind: JsonValueKind.Number } n when n.TryGetDouble(out var number) => number,
+            { ValueKind: JsonValueKind.String } s when double.TryParse(s.GetString(), NumberStyles.Float,
+                CultureInfo.InvariantCulture, out var number) => number,
+            _ => null
+        };
 
-        return null;
-    }
-
-    private static long? GetInt64(JsonElement primary, JsonElement fallback, params string[] propertyNames)
-    {
-        foreach (var propertyName in propertyNames)
+    private static long? GetOptionalInt64(JsonElement element, string name)
+        => element.Field(name) switch
         {
-            var value = GetOptionalInt64(primary, propertyName);
-            if (value.HasValue)
-                return value;
-        }
-
-        foreach (var propertyName in propertyNames)
-        {
-            var value = GetOptionalInt64(fallback, propertyName);
-            if (value.HasValue)
-                return value;
-        }
-
-        return null;
-    }
-
-    private static int? GetInt32(JsonElement? primary, JsonElement secondary, JsonElement fallback, params string[] propertyNames)
-    {
-        var value = primary.HasValue
-            ? GetInt64(primary.Value, secondary, propertyNames)
-            : null;
-        value ??= GetInt64(secondary, fallback, propertyNames);
-        if (!value.HasValue)
-            return null;
-
-        return (int)Math.Clamp(value.Value, int.MinValue, int.MaxValue);
-    }
-
-    private static int? GetOptionalInt32(JsonElement element, string propertyName)
-    {
-        var value = GetOptionalInt64(element, propertyName);
-        if (!value.HasValue)
-            return null;
-
-        return (int)Math.Clamp(value.Value, int.MinValue, int.MaxValue);
-    }
-
-    private static string GetOptionalString(JsonElement element, string propertyName)
-    {
-        if (element.ValueKind != JsonValueKind.Object
-            || !element.TryGetProperty(propertyName, out var value)
-            || value.ValueKind != JsonValueKind.String)
-        {
-            return "";
-        }
-
-        return value.GetString() ?? "";
-    }
-
-    private static bool? GetOptionalBool(JsonElement element, string propertyName)
-    {
-        if (element.ValueKind != JsonValueKind.Object
-            || !element.TryGetProperty(propertyName, out var value))
-        {
-            return null;
-        }
-
-        if (value.ValueKind == JsonValueKind.True)
-            return true;
-        if (value.ValueKind == JsonValueKind.False)
-            return false;
-        if (value.ValueKind == JsonValueKind.String
-            && bool.TryParse(value.GetString(), out var boolValue))
-        {
-            return boolValue;
-        }
-
-        return null;
-    }
-
-    private static double? GetOptionalDouble(JsonElement element, string propertyName)
-    {
-        if (element.ValueKind != JsonValueKind.Object
-            || !element.TryGetProperty(propertyName, out var value))
-        {
-            return null;
-        }
-
-        if (value.ValueKind == JsonValueKind.Number && value.TryGetDouble(out var number))
-            return number;
-
-        if (value.ValueKind == JsonValueKind.String
-            && double.TryParse(
-                value.GetString(),
-                NumberStyles.Float,
-                CultureInfo.InvariantCulture,
-                out var stringNumber))
-        {
-            return stringNumber;
-        }
-
-        return null;
-    }
-
-    private static long? GetOptionalInt64(JsonElement element, string propertyName)
-    {
-        if (element.ValueKind != JsonValueKind.Object
-            || !element.TryGetProperty(propertyName, out var value))
-        {
-            return null;
-        }
-
-        if (value.ValueKind == JsonValueKind.Number)
-        {
-            if (value.TryGetInt64(out var number))
-                return number;
-
-            if (value.TryGetDouble(out var doubleNumber)
-                && double.IsFinite(doubleNumber)
-                && doubleNumber >= long.MinValue
-                && doubleNumber <= long.MaxValue)
-            {
-                return (long)doubleNumber;
-            }
-        }
-
-        if (value.ValueKind == JsonValueKind.String
-            && long.TryParse(
-                value.GetString(),
-                NumberStyles.Integer,
-                CultureInfo.InvariantCulture,
-                out var stringNumber))
-        {
-            return stringNumber;
-        }
-
-        return null;
-    }
+            { ValueKind: JsonValueKind.Number } n when n.TryGetInt64(out var integer) => integer,
+            { ValueKind: JsonValueKind.Number } n when n.TryGetDouble(out var d)
+                && d is >= long.MinValue and <= long.MaxValue => (long)d,
+            { ValueKind: JsonValueKind.String } s when long.TryParse(s.GetString(), NumberStyles.Integer,
+                CultureInfo.InvariantCulture, out var integer) => integer,
+            _ => null
+        };
 
     private static string SelectFirstNonEmpty(params string?[] values)
         => values.FirstOrDefault(value => !string.IsNullOrWhiteSpace(value))?.Trim() ?? "";

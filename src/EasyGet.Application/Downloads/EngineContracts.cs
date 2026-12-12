@@ -1,5 +1,3 @@
-using EasyGet.Models;
-
 namespace EasyGet.Services;
 
 /// <summary>Default provider for URLs not handled by a dedicated transport.</summary>

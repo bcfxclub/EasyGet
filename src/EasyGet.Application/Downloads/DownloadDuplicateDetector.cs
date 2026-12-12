@@ -1,6 +1,4 @@
-using System.Text;
-using System.IO;
-using EasyGet.Models;
+using static EasyGet.Services.Cookies.MediaPlatformResolver;
 
 namespace EasyGet.Services;
 
@@ -33,34 +31,16 @@ public sealed record DownloadDuplicateResult(
 /// The path probe is injectable so callers can use a real filesystem, a sandbox,
 /// or a virtual storage provider.
 /// </summary>
-public sealed class DownloadDuplicateDetector
+public sealed class DownloadDuplicateDetector(Func<string, bool>? pathExists = null)
 {
-    private static readonly HashSet<string> TrackingParameters = new(
-        [
-            "fbclid",
-            "gclid",
-            "dclid",
-            "msclkid",
-            "mc_cid",
-            "mc_eid",
-            "igshid",
-            "spm",
-            "spm_id_from",
-            "share_source",
-            "share_medium",
-            "share_plat",
-            "share_session_id",
-            "ref_src"
-        ],
-        StringComparer.OrdinalIgnoreCase);
-
-    private readonly Func<string, bool> _pathExists;
-
-    public DownloadDuplicateDetector(Func<string, bool>? pathExists = null)
+    private static readonly HashSet<string> TrackingParameters = new(StringComparer.OrdinalIgnoreCase)
     {
-        _pathExists = pathExists ?? new Func<string, bool>(
+        "fbclid", "gclid", "dclid", "msclkid", "mc_cid", "mc_eid", "igshid", "spm",
+        "spm_id_from", "share_source", "share_medium", "share_plat", "share_session_id", "ref_src"
+    };
+
+    private readonly Func<string, bool> _pathExists = pathExists ?? new Func<string, bool>(
             path => File.Exists(path) || Directory.Exists(path));
-    }
 
     public async Task<DownloadDuplicateResult> DetectAsync(
         string url,
@@ -82,52 +62,42 @@ public sealed class DownloadDuplicateDetector
     {
         ArgumentNullException.ThrowIfNull(history);
         var normalizedUrl = NormalizeUrl(url);
-        var historyMatches = history
-            .Where(item => item is not null && UrlsMatch(normalizedUrl, item.Url))
-            .ToArray();
-
-        var explicitExistingPath = FindExistingPath(candidateOutputPaths);
-        if (explicitExistingPath is not null)
+        var candidate = FindExistingPath(candidateOutputPaths);
+        DownloadHistory? first = null;
+        foreach (var item in history)
         {
-            return new DownloadDuplicateResult(
-                DownloadDuplicateKind.FileMatch,
-                DownloadDuplicateSuggestion.OpenExistingPath,
-                normalizedUrl,
-                historyMatches.FirstOrDefault(),
-                explicitExistingPath);
+            if (item is null || TryNormalize(item.Url) != normalizedUrl)
+                continue;
+
+            first ??= item;
+            var existing = candidate ?? FindExistingPath(item.EnumerateOutputFilePaths().Append(item.BatchDirectory));
+            if (existing != null)
+                return FileMatch(item, existing);
         }
 
-        foreach (var match in historyMatches)
-        {
-            var existingPath = FindExistingPath(EnumerateHistoryPaths(match));
-            if (existingPath is not null)
-            {
-                return new DownloadDuplicateResult(
-                    DownloadDuplicateKind.FileMatch,
-                    DownloadDuplicateSuggestion.OpenExistingPath,
-                    normalizedUrl,
-                    match,
-                    existingPath);
-            }
-        }
+        if (candidate != null)
+            return FileMatch(null, candidate);
+        return first == null
+            ? new(DownloadDuplicateKind.None, DownloadDuplicateSuggestion.ProceedWithDownload, normalizedUrl)
+            : new(DownloadDuplicateKind.HistoryMatch, DownloadDuplicateSuggestion.ReviewHistory, normalizedUrl, first);
 
-        var historyMatch = historyMatches.FirstOrDefault();
-        return historyMatch is null
-            ? new DownloadDuplicateResult(
-                DownloadDuplicateKind.None,
-                DownloadDuplicateSuggestion.ProceedWithDownload,
-                normalizedUrl)
-            : new DownloadDuplicateResult(
-                DownloadDuplicateKind.HistoryMatch,
-                DownloadDuplicateSuggestion.ReviewHistory,
-                normalizedUrl,
-                historyMatch);
+        DownloadDuplicateResult FileMatch(DownloadHistory? item, string path)
+            => new(DownloadDuplicateKind.FileMatch, DownloadDuplicateSuggestion.OpenExistingPath, normalizedUrl, item, path);
     }
 
     public static string NormalizeUrl(string url)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(url);
-        if (TelegramLinkParser.Parse(url) is { } telegram)
+        return TryNormalize(url) ?? throw new ArgumentException(
+            "A valid absolute media URL without embedded credentials is required.", nameof(url));
+    }
+
+    private static string? TryNormalize(string? url)
+    {
+        if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.UserInfo.Length > 0)
+            return null;
+
+        if (TelegramLinkParser.ParseMessage(uri, out _) is { } telegram)
         {
             var target = telegram.chatTarget.StartsWith("-100", StringComparison.Ordinal)
                 ? "c/" + telegram.chatTarget[4..]
@@ -135,76 +105,49 @@ public sealed class DownloadDuplicateDetector
             var range = telegram.endId is { } end ? $"-{end}" : "";
             return $"https://t.me/{target}/{telegram.startId}{range}";
         }
-        if (!Uri.TryCreate(url.Trim(), UriKind.Absolute, out var parsed)
-            || parsed.Scheme is not ("http" or "https")
-            || string.IsNullOrWhiteSpace(parsed.Host)
-            || !string.IsNullOrEmpty(parsed.UserInfo))
-        {
-            throw new ArgumentException(
-                "A valid absolute HTTP or HTTPS URL without embedded credentials is required.",
-                nameof(url));
-        }
+        if (uri.Scheme is not ("http" or "https") || uri.Host.Length == 0)
+            return null;
 
-        if (TryNormalizeYouTubeShortUrl(parsed, out var youtubeUrl))
-            parsed = youtubeUrl;
+        // Normalize the original URI only once, including YouTube short links.
+        var host = uri.IdnHost;
+        var path = uri.AbsolutePath.TrimEnd('/');
+        var shortLink = host == "youtu.be" && path.Length > 1 && !path.AsSpan(1).Contains('/');
+        if (host != uri.Host && uri.HostNameType == UriHostNameType.Dns)
+            uri = new UriBuilder(uri) { Host = host }.Uri;
+        var prefix = shortLink ? "https://www.youtube.com/watch"
+            : uri.GetLeftPart(UriPartial.Authority) + (path.Length == 0 ? "/" : path);
 
-        var builder = new UriBuilder(parsed)
-        {
-            Scheme = parsed.Scheme.ToLowerInvariant(),
-            Host = parsed.IdnHost.ToLowerInvariant(),
-            Fragment = "",
-            Query = BuildNormalizedQuery(parsed.Query, parsed.IdnHost)
-        };
-        if ((builder.Scheme == Uri.UriSchemeHttp && builder.Port == 80)
-            || (builder.Scheme == Uri.UriSchemeHttps && builder.Port == 443))
-        {
-            builder.Port = -1;
-        }
-
-        var path = parsed.GetComponents(UriComponents.Path, UriFormat.UriEscaped);
-        builder.Path = NormalizePath(path);
-        return builder.Uri.AbsoluteUri;
+        if (uri.Query.Length == 0 && !shortLink)
+            return prefix;
+        var parts = ParseQuery(uri.Query, host);
+        if (shortLink)
+            parts.Add(new QueryPart("v", path[1..]));
+        if (parts.Count == 0)
+            return prefix;
+        if (parts.Count == 1)
+            return prefix + "?" + parts[0].Encode();
+        var sorted = parts.OrderBy(part => part.Name, StringComparer.Ordinal)
+            .ThenBy(part => part.Value, StringComparer.Ordinal);
+        return prefix + "?" + string.Join('&', sorted.Select(part => part.Encode()));
     }
 
-    /// <summary>Index history once when a batch needs only duplicate membership, not file recovery details.</summary>
+    /// <summary>Index only the requested URLs. Stop reading history once all have matched.</summary>
     internal static HashSet<string> FindHistoryDuplicateUrls(
         IEnumerable<string> urls, IEnumerable<DownloadHistory> history)
     {
         ArgumentNullException.ThrowIfNull(urls);
         ArgumentNullException.ThrowIfNull(history);
-        var knownUrls = new HashSet<string>(StringComparer.Ordinal);
+        var inputs = urls.Select(url => (url, key: NormalizeUrl(url))).ToArray();
+        var pending = inputs.Select(item => item.key).ToHashSet(StringComparer.Ordinal);
+        if (pending.Count == 0)
+            return [];
         foreach (var item in history)
         {
-            if (string.IsNullOrWhiteSpace(item?.Url))
-                continue;
-            try { knownUrls.Add(NormalizeUrl(item.Url)); }
-            catch (ArgumentException) { /* Invalid legacy rows are not duplicate candidates. */ }
+            if (TryNormalize(item?.Url) is { } key && pending.Remove(key) && pending.Count == 0)
+                break;
         }
-
-        var duplicates = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var url in urls)
-        {
-            if (knownUrls.Contains(NormalizeUrl(url)))
-                duplicates.Add(url);
-        }
-        return duplicates;
-    }
-
-    private static bool UrlsMatch(string normalizedUrl, string candidate)
-    {
-        if (string.IsNullOrWhiteSpace(candidate))
-            return false;
-        try
-        {
-            return string.Equals(
-                normalizedUrl,
-                NormalizeUrl(candidate),
-                StringComparison.Ordinal);
-        }
-        catch (ArgumentException)
-        {
-            return false;
-        }
+        return inputs.Where(item => !pending.Contains(item.key)).Select(item => item.url)
+            .ToHashSet(StringComparer.Ordinal);
     }
 
     private string? FindExistingPath(IEnumerable<string>? paths)
@@ -233,89 +176,16 @@ public sealed class DownloadDuplicateDetector
         return null;
     }
 
-    private static IEnumerable<string> EnumerateHistoryPaths(DownloadHistory history)
-    {
-        if (!string.IsNullOrWhiteSpace(history.FilePath))
-            yield return history.FilePath;
-        foreach (var attachment in history.AttachmentFilePaths ?? [])
-        {
-            if (!string.IsNullOrWhiteSpace(attachment))
-                yield return attachment;
-        }
-        if (!string.IsNullOrWhiteSpace(history.BatchDirectory))
-            yield return history.BatchDirectory;
-    }
-
-    private static bool TryNormalizeYouTubeShortUrl(Uri uri, out Uri normalized)
-    {
-        normalized = uri;
-        if (!string.Equals(uri.IdnHost, "youtu.be", StringComparison.OrdinalIgnoreCase))
-            return false;
-
-        var videoId = uri.AbsolutePath.Trim('/');
-        if (videoId.Length == 0 || videoId.Contains('/'))
-            return false;
-
-        var query = ParseQuery(uri.Query).ToList();
-        query.Add(new QueryPart("v", videoId));
-        var builder = new UriBuilder(Uri.UriSchemeHttps, "www.youtube.com")
-        {
-            Path = "/watch",
-            Query = BuildNormalizedQuery(query, "www.youtube.com"),
-            Fragment = ""
-        };
-        normalized = builder.Uri;
-        return true;
-    }
-
-    private static string NormalizePath(string escapedPath)
-    {
-        var path = string.IsNullOrEmpty(escapedPath) ? "/" : "/" + escapedPath.TrimStart('/');
-        if (path.Length > 1)
-            path = path.TrimEnd('/');
-        return path;
-    }
-
-    private static string BuildNormalizedQuery(string query, string host)
-        => BuildNormalizedQuery(ParseQuery(query), host);
-
-    private static string BuildNormalizedQuery(IEnumerable<QueryPart> queryParts, string host)
-    {
-        var filtered = queryParts
-            .Where(part => !IsTrackingParameter(host, part.Name))
-            .OrderBy(part => part.Name, StringComparer.Ordinal)
-            .ThenBy(part => part.Value, StringComparer.Ordinal)
-            .ToArray();
-        if (filtered.Length == 0)
-            return "";
-
-        var result = new StringBuilder();
-        for (var index = 0; index < filtered.Length; index++)
-        {
-            if (index > 0)
-                result.Append('&');
-            result.Append(Uri.EscapeDataString(filtered[index].Name));
-            if (filtered[index].HasEquals || filtered[index].Value.Length > 0)
-                result.Append('=').Append(Uri.EscapeDataString(filtered[index].Value));
-        }
-
-        return result.ToString();
-    }
-
-    private static IReadOnlyList<QueryPart> ParseQuery(string query)
+    private static List<QueryPart> ParseQuery(string query, string host)
     {
         var result = new List<QueryPart>();
         foreach (var segment in query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
         {
             var separator = segment.IndexOf('=');
-            var rawName = separator < 0 ? segment : segment[..separator];
-            var rawValue = separator < 0 ? "" : segment[(separator + 1)..];
-            result.Add(new QueryPart(
-                DecodeQueryComponent(rawName),
-                DecodeQueryComponent(rawValue),
-                separator >= 0));
+            var name = DecodeQueryComponent(separator < 0 ? segment : segment[..separator]);
+            if (!IsTrackingParameter(host, name))
+                result.Add(new(name, separator < 0 ? "" : DecodeQueryComponent(segment[(separator + 1)..]), separator >= 0));
         }
-
         return result;
     }
 
@@ -341,9 +211,8 @@ public sealed class DownloadDuplicateDetector
                && name.Equals("vd_source", StringComparison.OrdinalIgnoreCase);
     }
 
-    private static bool HostMatches(string host, string domain)
-        => string.Equals(host, domain, StringComparison.OrdinalIgnoreCase)
-           || host.EndsWith('.' + domain, StringComparison.OrdinalIgnoreCase);
-
-    private sealed record QueryPart(string Name, string Value, bool HasEquals = true);
+    private readonly record struct QueryPart(string Name, string Value, bool HasEquals = true)
+    {
+        public string Encode() => Uri.EscapeDataString(Name) + (HasEquals ? "=" + Uri.EscapeDataString(Value) : "");
+    }
 }

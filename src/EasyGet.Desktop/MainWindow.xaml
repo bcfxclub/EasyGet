@@ -297,18 +297,15 @@
                                 </TextBlock>
                             </StackPanel>
                         </Border>
-                        <Button Style="{StaticResource WindowControlButton}" ToolTip="最小化"
-                                AutomationProperties.Name="最小化" Click="MinimizeButton_Click">
-                            <TextBlock Text="&#xE921;" Style="{StaticResource IconGlyph}" FontSize="{StaticResource IconSizeSmall}"/>
-                        </Button>
-                        <Button Style="{StaticResource WindowControlButton}" ToolTip="最大化或还原"
-                                AutomationProperties.Name="最大化或还原" Click="MaximizeButton_Click">
-                            <TextBlock Text="&#xE922;" Style="{StaticResource IconGlyph}" FontSize="{StaticResource IconSizeSmall}"/>
-                        </Button>
-                        <Button Style="{StaticResource WindowCloseButton}" ToolTip="关闭"
-                                AutomationProperties.Name="关闭" Click="CloseButton_Click">
-                            <TextBlock Text="&#xE8BB;" Style="{StaticResource IconGlyph}" FontSize="{StaticResource IconSizeSmall}"/>
-                        </Button>
+                        <Button Content="&#xE921;"
+                                Style="{StaticResource WindowControlButton}" ToolTip="最小化"
+                                AutomationProperties.Name="最小化" Click="MinimizeButton_Click"/>
+                        <Button Content="&#xE922;"
+                                Style="{StaticResource WindowControlButton}" ToolTip="最大化或还原"
+                                AutomationProperties.Name="最大化或还原" Click="MaximizeButton_Click"/>
+                        <Button Content="&#xE8BB;"
+                                Style="{StaticResource WindowCloseButton}" ToolTip="关闭"
+                                AutomationProperties.Name="关闭" Click="CloseButton_Click"/>
                     </StackPanel>
                 </Grid>
             </Border>
@@ -387,7 +384,7 @@
                 </Border>
 
                 <Grid Grid.Column="1" MinWidth="0" Background="{StaticResource BgPrimaryBrush}">
-                    <controls:CachedPageHost Page="{Binding CurrentPage}"/>
+                    <controls:CachedPageHost x:Name="PageHost" Page="{Binding CurrentPage}"/>
 
                     <ItemsControl ItemsSource="{Binding Notifications}"
                                   Width="354"
@@ -452,15 +449,14 @@
                                                     Content="{Binding ActionLabel}"
                                                     Visibility="{Binding HasAction, Converter={StaticResource BoolToVisibility}}"/>
 
-                                            <Button Grid.Row="0" Grid.Column="3" Width="34" Height="34" MinHeight="34"
+                                            <Button Content="&#xE8BB;"
+                                                    Grid.Row="0" Grid.Column="3" Width="34" Height="34" MinHeight="34"
                                                     Margin="4,0,0,0"
                                                     Style="{StaticResource ToolbarIconButton}"
                                                     Background="{StaticResource TransparentBrush}"
                                                     BorderThickness="0"
                                                     ToolTip="关闭通知" AutomationProperties.Name="关闭通知"
-                                                    Command="{Binding CloseCommand}">
-                                                <TextBlock Text="&#xE8BB;" Style="{StaticResource IconGlyph}" FontSize="{StaticResource IconSizeSmall}"/>
-                                            </Button>
+                                                    Command="{Binding CloseCommand}"/>
 
                                             <ProgressBar Grid.Row="1" Grid.ColumnSpan="4"
                                                          Margin="0,10,0,-8" Height="2"

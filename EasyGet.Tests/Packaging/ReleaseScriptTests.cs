@@ -587,13 +587,13 @@ public class ReleaseScriptTests
         var root = TestRepositoryPaths.Root;
         var projectPath = Path.Combine(root, "EasyGet.csproj");
         var project = File.ReadAllText(projectPath);
-        var sourceFiles = Directory.EnumerateFiles(Path.Combine(root, "src"), "*.cs", SearchOption.AllDirectories)
-            .Where(path =>
-                !path.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
-                && !path.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
-                && !path.Contains($"{Path.DirectorySeparatorChar}artifacts{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase)
-                && !path.Contains($"{Path.DirectorySeparatorChar}EasyGet.Tests{Path.DirectorySeparatorChar}", StringComparison.OrdinalIgnoreCase))
-            .Select(File.ReadAllText);
+        var sourceRoot = Path.Combine(root, "src");
+        var excluded = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "bin", "obj", "artifacts", "EasyGet.Tests" };
+        // The checkout itself may live under an artifacts directory.
+        var sourceFiles = Directory.EnumerateFiles(sourceRoot, "*.cs", SearchOption.AllDirectories)
+            .Where(path => !Path.GetRelativePath(sourceRoot, path).Split(Path.DirectorySeparatorChar).Any(excluded.Contains))
+            .Select(File.ReadAllText)
+            .ToArray();
 
         Assert.DoesNotContain("<UseWindowsForms>true</UseWindowsForms>", project, StringComparison.Ordinal);
         Assert.All(sourceFiles, source => Assert.DoesNotContain("System.Windows.Forms", source, StringComparison.Ordinal));

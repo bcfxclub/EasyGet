@@ -61,10 +61,7 @@ public sealed class CollectionSubscription
 
     public List<CollectionSubscriptionItem> Items { get; set; } = [];
 
-    public int PendingNewCount => Items.Count(item =>
-        item.IsPresent
-        && item.State is CollectionSubscriptionItemState.New
-            or CollectionSubscriptionItemState.Failed);
+    public int PendingNewCount => Items.Count(item => item.IsPending);
 }
 
 /// <summary>
@@ -73,6 +70,8 @@ public sealed class CollectionSubscription
 /// </summary>
 public sealed class CollectionSubscriptionItem
 {
+    internal bool IsPending => IsPresent && State is CollectionSubscriptionItemState.New or CollectionSubscriptionItemState.Failed;
+
     public long Id { get; set; }
 
     public long SubscriptionId { get; set; }
@@ -133,6 +132,12 @@ public sealed class CollectionSubscriptionItemSnapshot
 /// </summary>
 public sealed class CollectionSubscriptionItemStateUpdate
 {
+    // Queue transitions always check ownership. Missing nextTaskId releases the existing claim.
+    internal static CollectionSubscriptionItemStateUpdate Transition(
+        string key, CollectionSubscriptionItemState state, string expectedTaskId, string nextTaskId = "")
+        => new() { EntryKey = key, State = state, ExpectedTaskId = expectedTaskId, TaskId = nextTaskId };
+
+
     public string EntryKey { get; set; } = "";
 
     public CollectionSubscriptionItemState State { get; set; }

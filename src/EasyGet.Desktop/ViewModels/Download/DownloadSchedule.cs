@@ -4,6 +4,8 @@ namespace EasyGet.ViewModels;
 
 internal static class DownloadSchedule
 {
+    private static readonly string[] Formats = ["yyyy-MM-dd HH:mm", "yyyy/M/d H:mm", "yyyy-M-d H:mm"];
+
     internal static bool TryParse(
         string text,
         DateTimeOffset now,
@@ -13,15 +15,9 @@ internal static class DownloadSchedule
     {
         scheduledStart = default;
         error = "";
-        var formats = new[]
-        {
-            "yyyy-MM-dd HH:mm",
-            "yyyy/M/d H:mm",
-            "yyyy-M-d H:mm"
-        };
         if (!DateTime.TryParseExact(
                 text?.Trim(),
-                formats,
+                Formats,
                 CultureInfo.InvariantCulture,
                 DateTimeStyles.AllowWhiteSpaces,
                 out var localTime))

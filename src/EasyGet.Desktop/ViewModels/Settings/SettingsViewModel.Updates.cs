@@ -1,9 +1,3 @@
-using System.IO;
-using CommunityToolkit.Mvvm.ComponentModel;
-using CommunityToolkit.Mvvm.Input;
-using EasyGet.Models;
-using EasyGet.Services;
-
 namespace EasyGet.ViewModels;
 
 public partial class SettingsViewModel
@@ -50,18 +44,6 @@ public partial class SettingsViewModel
         && IsAppUpdateDownloaded
         && !string.IsNullOrWhiteSpace(_downloadedInstallerPath);
 
-    partial void OnIsAppUpdateAvailableChanged(bool value) => NotifyAppUpdateActionStateChanged();
-    partial void OnIsAppUpdateDownloadedChanged(bool value) => NotifyAppUpdateActionStateChanged();
-    partial void OnIsCheckingAppUpdateChanged(bool value) => NotifyAppUpdateActionStateChanged();
-    partial void OnIsDownloadingAppUpdateChanged(bool value) => NotifyAppUpdateActionStateChanged();
-
-    private void NotifyAppUpdateActionStateChanged()
-    {
-        OnPropertyChanged(nameof(CanCheckAppUpdate));
-        OnPropertyChanged(nameof(CanDownloadAppUpdate));
-        OnPropertyChanged(nameof(CanInstallAppUpdate));
-    }
-
     [RelayCommand]
     private async Task CheckAppUpdate()
     {
@@ -91,7 +73,6 @@ public partial class SettingsViewModel
         finally
         {
             IsCheckingAppUpdate = false;
-            NotifyAppUpdateActionStateChanged();
         }
     }
 
@@ -128,7 +109,6 @@ public partial class SettingsViewModel
         finally
         {
             IsDownloadingAppUpdate = false;
-            NotifyAppUpdateActionStateChanged();
         }
     }
 

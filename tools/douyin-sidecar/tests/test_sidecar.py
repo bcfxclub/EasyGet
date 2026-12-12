@@ -2106,6 +2106,55 @@ class SidecarRunnerTests(unittest.TestCase):
 
 
 class SidecarConfigTests(unittest.TestCase):
+    def test_appended_manifest_entries_are_selected_by_utf8_byte_offset(self):
+        sidecar = load_sidecar_module()
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            path = root / sidecar.MANIFEST_FILE_NAME
+            path.write_text('{"desc":"历史条目"}\n', encoding="utf-8")
+            start = path.stat().st_size
+            media = root / "new.mp4"
+            media.write_bytes(b"data")
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write('{"desc":"新增","file_paths":["new.mp4"]}\n')
+            files, entries = sidecar.manifest_output_files(root, start_byte=start)
+            self.assertEqual(files, [str(media.resolve())])
+            self.assertEqual([item["desc"] for item in entries], ["新增"])
+            # A byte offset inside a previous UTF-8 record skips that complete line.
+            self.assertEqual(entries, sidecar.manifest_output_files(root, start_byte=11)[1])
+
+    def test_discovery_stream_counts_all_rows_and_validates_beyond_the_preview(self):
+        sidecar = load_sidecar_module()
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work) / "results.jsonl"
+            count = sidecar.MAX_DISCOVERY_EVENT_ITEMS + 2
+            path.write_text('{"word":"test"}\n' * count, encoding="utf-8")
+            args = sidecar.parse_args(["--output-dir", work, "--hot-board"])
+            with mock.patch.object(Path, "read_text", side_effect=AssertionError("must stream JSONL")):
+                event = sidecar.make_discovery_result_event(
+                    args, path, sidecar.read_jsonl_items(path), [], "subprocess", 0,
+                )
+            self.assertEqual(event["details"]["item_count"], count)
+            self.assertEqual(len(event["details"]["items"]), sidecar.MAX_DISCOVERY_EVENT_ITEMS)
+            self.assertTrue(event["details"]["items_truncated"])
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write("invalid\n")
+            with self.assertRaisesRegex(ValueError, f"line {count + 1}"):
+                list(sidecar.read_jsonl_items(path))
+
+    def test_kept_debug_config_is_redacted_and_live_config_is_temporary(self):
+        sidecar = load_sidecar_module()
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            config = {"cookies": {"synthetic": "sensitive-test-value"}, "proxy": "http://user:secret@example.test"}
+            with sidecar._runner_config(config, root, keep=True, discovery=True) as path:
+                self.assertEqual(json.loads(path.read_text(encoding="utf-8")), config)
+                self.assertNotIn(root, path.parents)
+            self.assertFalse(path.exists())
+            kept = root / sidecar.SIDECAR_STATE_DIR_NAME / "last-discovery-config.json"
+            self.assertNotIn("sensitive-test-value", kept.read_text(encoding="utf-8"))
+            self.assertNotIn("user:secret", kept.read_text(encoding="utf-8"))
+
     def test_build_config_defaults_optional_media_outputs_to_false(self):
         sidecar = load_sidecar_module()
 

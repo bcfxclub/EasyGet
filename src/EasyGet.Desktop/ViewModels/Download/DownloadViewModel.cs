@@ -4,17 +4,13 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Windows;
-using CommunityToolkit.Mvvm.ComponentModel;
-using CommunityToolkit.Mvvm.Input;
-using EasyGet.Models;
-using EasyGet.Services;
 
 namespace EasyGet.ViewModels;
 
 /// <summary>
 /// 单视频下载页 ViewModel
 /// </summary>
-public partial class DownloadViewModel : ObservableObject
+public partial class DownloadViewModel : ObservableObject, IDisposable
 {
     private const int MaxLogLines = 200;
 
@@ -31,11 +27,11 @@ public partial class DownloadViewModel : ObservableObject
     private readonly CoalescedUiRefresh _transferRefresh;
     private readonly object _pendingLogGate = new();
     private readonly Queue<string> _pendingLogLines = new();
-    private bool _isFlushingLogs;
-    private CancellationTokenSource? _parseCts;
-    private CancellationTokenSource? _downloadPreparationCts;
-    private int _parseRequestId;
-    private int _inputRevision;
+    private readonly SnapshotCollection<string> _logs = [];
+    private readonly SnapshotCollection<SourceFormatChoice> _formats = [];
+    private readonly ExistingCollectionFolderStore? _ownedFolders;
+    private string? _logText;
+    private CancellationTokenSource? _pendingRequest;
     private string[] _inputUrls = [];
 
     // 输入
@@ -121,16 +117,16 @@ public partial class DownloadViewModel : ObservableObject
     private bool _isDownloading;
 
     // 日志
-    public ObservableCollection<string> LogLines { get; } = [];
-    public ObservableCollection<SourceFormatChoice> SourceFormatOptions { get; } = [];
+    public ObservableCollection<string> LogLines => _logs;
+    public ObservableCollection<SourceFormatChoice> SourceFormatOptions => _formats;
     public ReadOnlyObservableCollection<ExistingCollectionFolder> ExistingCollectionFolders
         => _destination.ExistingCollectionFolders;
-    public string LogText => string.Join(Environment.NewLine, LogLines);
+    public string LogText => _logText ??= string.Join(Environment.NewLine, LogLines);
 
     // 选项列表
-    public string[] FormatOptions { get; } = ["mp4", "mkv", "webm", "mp3 (仅音频)", "m4a (仅音频)"];
-    public string[] QualityOptions { get; } = ["最高画质", "2160p (4K)", "1080p", "720p", "480p"];
-    public string[] SubtitleOptions { get; } = ["不下载", "自动字幕", "全部字幕"];
+    public string[] FormatOptions { get; } = [.. MediaOptions.SupportedFormats.Select(DownloadOptionValues.DisplayFormat)];
+    public string[] QualityOptions { get; } = [.. MediaOptions.SupportedQualities.Select(q => DownloadOptionValues.DisplayQuality(q, show4K: true))];
+    public string[] SubtitleOptions { get; } = [.. MediaOptions.SupportedSubtitles.Select(DownloadOptionValues.DisplaySubtitle)];
 
     public bool IsIdle => PageState == DownloadPageState.Idle;
     public bool IsParsing => PageState == DownloadPageState.Parsing;
@@ -236,19 +232,19 @@ public partial class DownloadViewModel : ObservableObject
         _preflightService = preflightService ?? new DownloadPreflightService();
         _historyService = historyService;
         _duplicateDetector = duplicateDetector;
-        _destination = new DownloadDestinationViewModel(configService,
-            collectionFolderStore ?? new ExistingCollectionFolderStore(historyService, configService),
-            selectDirectory);
+        if (collectionFolderStore == null)
+            _ownedFolders = collectionFolderStore = new ExistingCollectionFolderStore(historyService, configService);
+        _destination = new DownloadDestinationViewModel(configService, collectionFolderStore, selectDirectory);
         _destination.PropertyChanged += OnDestinationPropertyChanged;
         _destination.NotificationRequested += (message, success) => RequestShowNotification?.Invoke(message, success);
         _startProcess = startProcess;
         _readClipboardText = readClipboardText ?? ReadClipboardText;
         _logRefresh = new CoalescedUiRefresh(FlushLogLines, logDispatcher);
-        _transferRefresh = new CoalescedUiRefresh(() => OnPropertyChanged(nameof(CurrentTransferText)));
+        _transferRefresh = new CoalescedUiRefresh(() => OnPropertyChanged(nameof(CurrentTransferText)), logDispatcher);
         LogLines.CollectionChanged += (_, _) =>
         {
-            if (!_isFlushingLogs)
-                OnPropertyChanged(nameof(LogText));
+            _logText = null;
+            OnPropertyChanged(nameof(LogText));
         };
         RebuildSourceFormatOptions();
 
@@ -269,39 +265,37 @@ public partial class DownloadViewModel : ObservableObject
 
     private void FlushLogLines()
     {
-        string[] lines;
+        string[] snapshot;
         lock (_pendingLogGate)
         {
-            lines = _pendingLogLines.ToArray();
+            if (_pendingLogLines.Count == 0)
+                return;
+
+            // Only copy the retained suffix. One reset also means one log-scroll request.
+            var keep = Math.Min(_logs.Count, MaxLogLines - _pendingLogLines.Count);
+            snapshot = new string[keep + _pendingLogLines.Count];
+            for (var i = 0; i < keep; i++)
+                snapshot[i] = _logs[_logs.Count - keep + i];
+            _pendingLogLines.CopyTo(snapshot, keep);
             _pendingLogLines.Clear();
         }
-        if (lines.Length == 0)
-            return;
+        _logs.ReplaceWith(snapshot);
+    }
 
-        _isFlushingLogs = true;
-        try
-        {
-            foreach (var line in lines)
-                LogLines.Add(line);
-            while (LogLines.Count > MaxLogLines)
-                LogLines.RemoveAt(0);
-        }
-        finally
-        {
-            _isFlushingLogs = false;
-            OnPropertyChanged(nameof(LogText));
-        }
+    private static string[] ReadInput(string? text)
+        => [.. ShareUrlExtractor.EnumerateValidUrls(text).Distinct(StringComparer.Ordinal).Take(2)];
+
+    private void ResetPreview()
+    {
+        CancelPendingRequest();
+        PreviewInfo = null;
+        CustomFileName = ParseErrorMessage = "";
     }
 
     partial void OnUrlChanged(string value)
     {
-        _inputUrls = ShareUrlExtractor.EnumerateValidUrls(value).Distinct(StringComparer.Ordinal).Take(2).ToArray();
-        CancelParse();
-        CancelDownloadPreparation();
-        _inputRevision++;
-        PreviewInfo = null;
-        CustomFileName = "";
-        ParseErrorMessage = "";
+        _inputUrls = ReadInput(value);
+        ResetPreview();
         UrlError = _inputUrls.Length == 0 && !string.IsNullOrWhiteSpace(value)
             ? "未识别到有效链接，请粘贴网页地址、媒体直链或 Telegram 消息链接。"
             : null;
@@ -313,24 +307,13 @@ public partial class DownloadViewModel : ObservableObject
         ParseCommand.NotifyCanExecuteChanged();
     }
 
-    private bool ShouldRetainCurrentTaskOnUrlChange()
+    private bool ShouldRetainCurrentTaskOnUrlChange() => CurrentTask?.Status switch
     {
-        if (CurrentTask is null)
-            return false;
-
-        if (CurrentTask.Status is DownloadStatus.Scheduled
-            or DownloadStatus.Resolving
-            or DownloadStatus.Downloading
-            or DownloadStatus.Paused
-            or DownloadStatus.Merging)
-        {
-            return true;
-        }
-
-        // 刚入队时 Status 可能仍是 Waiting，但页面已进入下载/计划态。
-        return PageState is DownloadPageState.Scheduled or DownloadPageState.Downloading
-            && CurrentTask.Status == DownloadStatus.Waiting;
-    }
+        DownloadStatus.Scheduled or DownloadStatus.Resolving or DownloadStatus.Downloading
+            or DownloadStatus.Paused or DownloadStatus.Merging => true,
+        DownloadStatus.Waiting => IsScheduled || IsDownloadActive,
+        _ => false
+    };
 
     partial void OnPageStateChanged(DownloadPageState value)
         => ParseCommand.NotifyCanExecuteChanged();
@@ -338,8 +321,12 @@ public partial class DownloadViewModel : ObservableObject
     partial void OnPreviewInfoChanged(VideoInfo? value)
         => RebuildSourceFormatOptions();
 
-    partial void OnSelectedFormatChanged(string value)
-        => RebuildSourceFormatOptions();
+    partial void OnSelectedFormatChanged(string? oldValue, string newValue)
+    {
+        // Choices depend on the source and media kind, never the destination container.
+        if (SourceFormatCatalog.IsAudio(oldValue) != SourceFormatCatalog.IsAudio(newValue))
+            RebuildSourceFormatOptions();
+    }
 
     partial void OnIsScheduledDownloadEnabledChanged(bool value)
         => ScheduleValidationMessage = "";
@@ -374,23 +361,9 @@ public partial class DownloadViewModel : ObservableObject
     public void Initialize()
     {
         var config = _configService.Config;
-        SelectedFormat = config.DefaultFormat;
-        SelectedQuality = config.DefaultQuality switch
-        {
-            "best" => "最高画质",
-            "2160" => "2160p (4K)",
-            "1080" => "1080p",
-            "720" => "720p",
-            "480" => "480p",
-            _ => "最高画质"
-        };
-        SelectedSubtitle = config.DefaultSubtitle switch
-        {
-            "none" => "不下载",
-            "auto" => "自动字幕",
-            "all" => "全部字幕",
-            _ => "不下载"
-        };
+        SelectedFormat = DownloadOptionValues.DisplayFormat(config.DefaultFormat);
+        SelectedQuality = DownloadOptionValues.DisplayQuality(config.DefaultQuality, show4K: true);
+        SelectedSubtitle = DownloadOptionValues.DisplaySubtitle(config.DefaultSubtitle);
         RefreshRuntimeConfigDisplay();
     }
 
@@ -422,19 +395,19 @@ public partial class DownloadViewModel : ObservableObject
             return;
         }
 
-        if (TryImportMultipleLinks(text))
-            return;
-        if (ShareUrlExtractor.EnumerateValidUrls(text).FirstOrDefault() is { } url)
-            Url = url;
+        var urls = ReadInput(text);
+        if (urls.Length > 1)
+            BatchImportRequested?.Invoke(text!);
+        else if (urls.Length == 1)
+            Url = urls[0];
         else
             RequestShowNotification?.Invoke("剪贴板中没有可识别的链接。", false);
     }
 
     internal bool TryImportMultipleLinks(string? text)
     {
-        if (text is null || !ShareUrlExtractor.EnumerateValidUrls(text).Distinct(StringComparer.Ordinal).Skip(1).Any())
+        if (text == null || ReadInput(text).Length < 2)
             return false;
-
         BatchImportRequested?.Invoke(text);
         return true;
     }
@@ -502,24 +475,12 @@ public partial class DownloadViewModel : ObservableObject
             return;
         }
 
-        CancelParse();
-        CancelDownloadPreparation();
-        _inputRevision++;
-        var requestId = ++_parseRequestId;
-        using var cts = new CancellationTokenSource();
-        _parseCts = cts;
-        PreviewInfo = null;
-        CustomFileName = "";
-        ParseErrorMessage = "";
+        ResetPreview();
         DetachCurrentTask();
-        PageState = DownloadPageState.Parsing;
-
-        try
+        await RunPendingAsync(async token =>
         {
-            var info = await _videoInfoProvider.GetVideoInfoAsync(cleanUrl, cts.Token);
-            if (cts.IsCancellationRequested || requestId != _parseRequestId)
-                return;
-
+            var info = await _videoInfoProvider.GetVideoInfoAsync(cleanUrl, token);
+            token.ThrowIfCancellationRequested();
             if (info is null)
             {
                 ShowParseError("解析失败，请检查链接或稍后重试。");
@@ -528,23 +489,44 @@ public partial class DownloadViewModel : ObservableObject
 
             if (string.IsNullOrWhiteSpace(info.Url))
                 info.Url = cleanUrl;
-
             PreviewInfo = info;
-            CustomFileName = PreviewInfo.Title;
+            CustomFileName = info.Title;
             PageState = DownloadPageState.Ready;
-        }
-        catch (OperationCanceledException)
+        }, preparing: false);
+    }
+
+    // Parsing and preparation are mutually exclusive. Only the request owner disposes
+    // its source, even when a provider finishes after a new URL has been entered.
+    private async Task RunPendingAsync(Func<CancellationToken, Task> run, bool preparing)
+    {
+        using var owner = new CancellationTokenSource();
+        _pendingRequest = owner;
+        if (preparing)
+            IsPreparingDownload = true;
+        else
+            PageState = DownloadPageState.Parsing;
+        try
         {
+            await run(owner.Token);
         }
         catch (Exception ex)
         {
-            if (!cts.IsCancellationRequested && requestId == _parseRequestId)
-                ShowParseError($"解析失败: {ex.Message}", (ex as VideoInfoFetchException)?.DiagnosticLines);
+            if (owner.IsCancellationRequested)
+                return;
+            if (preparing)
+                UrlError = $"准备下载失败：{SensitiveText.Redact(ex.Message)}";
+            else if (ex is OperationCanceledException)
+                ShowParseError("解析超时或被中断，请重试。");
+            else
+                ShowParseError($"解析失败: {ex.Message}", (ex as MediaMetadataException)?.DiagnosticLines);
         }
         finally
         {
-            if (_parseCts == cts)
-                _parseCts = null;
+            if (_pendingRequest == owner)
+            {
+                _pendingRequest = null;
+                IsPreparingDownload = false;
+            }
         }
     }
 
@@ -561,9 +543,9 @@ public partial class DownloadViewModel : ObservableObject
             {
                 System.Windows.Clipboard.SetDataObject(text, true);
             }
-            catch
+            catch (COMException)
             {
-                // 剪贴板被占用时静默忽略
+                RequestShowNotification?.Invoke("剪贴板正被占用，请稍后再试。", false);
             }
         }
     }
@@ -588,15 +570,19 @@ public partial class DownloadViewModel : ObservableObject
     [RelayCommand]
     private void CancelParse()
     {
-        _parseRequestId++;
-        _parseCts?.Cancel();
-        _parseCts?.Dispose();
-        _parseCts = null;
-        if (PageState == DownloadPageState.Parsing)
-        {
-            PageState = DownloadPageState.Idle;
-        }
+        if (IsParsing)
+            CancelPendingRequest();
         CustomFileName = "";
+    }
+
+    private void CancelPendingRequest()
+    {
+        var pending = _pendingRequest;
+        _pendingRequest = null;
+        if (IsParsing)
+            PageState = DownloadPageState.Idle;
+        IsPreparingDownload = false;
+        pending?.Cancel();
     }
 
     private void ShowParseError(string message, IReadOnlyList<string>? diagnosticLines = null)
@@ -626,16 +612,13 @@ public partial class DownloadViewModel : ObservableObject
 
     private void RebuildSourceFormatOptions()
     {
-        var previousSelector = SelectedSourceFormat?.Selector;
+        var selector = SelectedSourceFormat?.Selector;
         var choices = BuildSourceFormatChoices(PreviewInfo, SelectedFormat);
-        SourceFormatOptions.Clear();
-        foreach (var choice in choices)
-            SourceFormatOptions.Add(choice);
-
-        SelectedSourceFormat = SourceFormatOptions.FirstOrDefault(choice =>
-                                   string.Equals(choice.Selector, previousSelector, StringComparison.Ordinal))
-                               ?? SourceFormatOptions.FirstOrDefault();
-        OnPropertyChanged(nameof(HasResolvedSourceFormats));
+        var previous = HasResolvedSourceFormats;
+        _formats.ReplaceWith(choices);
+        SelectedSourceFormat = choices.FirstOrDefault(choice => choice.Selector == selector) ?? choices[0];
+        if (previous != HasResolvedSourceFormats)
+            OnPropertyChanged(nameof(HasResolvedSourceFormats));
     }
 
     internal static string DescribeProxyStatus(AppConfig config)
@@ -708,5 +691,15 @@ public partial class DownloadViewModel : ObservableObject
             _lastClipboardPromptUrl = extracted;
             ClipboardLinkDetected?.Invoke(extracted);
         }
+    }
+
+    public void Dispose()
+    {
+        _downloadManager.LogReceived -= AppendLogLine;
+        _destination.PropertyChanged -= OnDestinationPropertyChanged;
+        _destination.Dispose();
+        _ownedFolders?.Dispose();
+        CancelPendingRequest();
+        DetachCurrentTask();
     }
 }

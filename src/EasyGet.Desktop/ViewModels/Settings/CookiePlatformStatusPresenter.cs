@@ -1,4 +1,3 @@
-using EasyGet.Models;
 using EasyGet.Services.Cookies;
 
 namespace EasyGet.ViewModels;

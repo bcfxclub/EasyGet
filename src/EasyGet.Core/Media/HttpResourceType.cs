@@ -33,38 +33,24 @@ internal static class HttpResourceType
     };
 
     public static bool IsResourceUrl(string? url)
+        => Uri.TryCreate(url, UriKind.Absolute, out var uri) && IsResource(uri);
+
+    internal static bool IsResource(Uri? uri) => uri?.Scheme is "http" or "https"
+        && SupportedExtensions.Contains(Path.GetExtension(uri.AbsolutePath).TrimStart('.'));
+
+    public static string ResolveExtension(string? url, string? extensionHint = null, string? mimeType = null)
+        => GetExtension(Uri.TryCreate(url, UriKind.Absolute, out var uri) ? uri : null, extensionHint, mimeType);
+
+    internal static string GetExtension(Uri? uri, string? hint, string? mime)
     {
-        if (!TryCreateHttpUri(url, out var uri))
-            return false;
-
-        var extension = Path.GetExtension(uri.AbsolutePath).TrimStart('.');
-        return SupportedExtensions.Contains(extension);
-    }
-
-    public static string ResolveExtension(
-        string? url,
-        string? extensionHint = null,
-        string? mimeType = null)
-    {
-        var normalizedHint = NormalizeExtension(extensionHint);
-        if (normalizedHint.Length > 0 && SupportedExtensions.Contains(normalizedHint))
-            return normalizedHint;
-
-        if (TryCreateHttpUri(url, out var uri))
-        {
-            var fromUrl = NormalizeExtension(Path.GetExtension(uri.AbsolutePath));
-            if (fromUrl.Length > 0 && SupportedExtensions.Contains(fromUrl))
-                return fromUrl;
-        }
-
-        var normalizedMimeType = mimeType?.Split(';', 2)[0].Trim() ?? "";
-        return MimeExtensions.GetValueOrDefault(normalizedMimeType, "bin");
+        var normalized = NormalizeExtension(hint);
+        if (SupportedExtensions.Contains(normalized))
+            return normalized;
+        if (IsResource(uri))
+            return NormalizeExtension(Path.GetExtension(uri!.AbsolutePath));
+        return MimeExtensions.GetValueOrDefault(mime?.Split(';', 2)[0].Trim() ?? "", "bin");
     }
 
     internal static string NormalizeExtension(string? extension)
         => (extension ?? "").Trim().TrimStart('.').ToLowerInvariant();
-
-    private static bool TryCreateHttpUri(string? url, out Uri uri)
-        => Uri.TryCreate(url?.Trim(), UriKind.Absolute, out uri!)
-           && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps);
 }

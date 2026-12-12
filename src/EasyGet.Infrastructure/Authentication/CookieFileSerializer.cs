@@ -100,28 +100,23 @@ public static class CookieFileSerializer
 
         var lines = CreateHeader();
         foreach (var cookie in cookies)
-        {
-            if (!IsAllowedDomain(cookie.Domain, platform)
-                || !HasSafeFields(cookie.Domain, cookie.Path, cookie.Name, cookie.Value))
-            {
-                continue;
-            }
-
-            var domain = cookie.Domain.Trim();
-            var includeSubdomains = domain.StartsWith(".", StringComparison.Ordinal) ? "TRUE" : "FALSE";
-            var path = string.IsNullOrWhiteSpace(cookie.Path) ? "/" : cookie.Path;
-            var secure = cookie.Secure || cookie.Name.StartsWith("__Secure-", StringComparison.OrdinalIgnoreCase);
-            lines.Add(BuildRow(
-                domain,
-                includeSubdomains,
-                path,
-                secure,
-                Math.Max(0, cookie.ExpiresUnix),
-                cookie.Name,
-                cookie.Value));
-        }
+            AppendCookie(lines, platform, cookie.Domain, cookie.Path, cookie.Name, cookie.Value,
+                cookie.Secure, cookie.ExpiresUnix, includeSubdomains: cookie.Domain.Trim().StartsWith('.'));
 
         return lines;
+    }
+
+    private static void AppendCookie(List<string> lines, MediaPlatformDefinition platform,
+        string domain, string path, string name, string value, bool secure, long expires, bool includeSubdomains)
+    {
+        if (!IsAllowedDomain(domain, platform) || string.IsNullOrWhiteSpace(name)
+            || !HasSafeFields(domain, path, name, value))
+            return;
+
+        lines.Add(BuildRow(domain.Trim(), includeSubdomains ? "TRUE" : "FALSE",
+            string.IsNullOrWhiteSpace(path) ? "/" : path,
+            secure || name.StartsWith("__Secure-", StringComparison.OrdinalIgnoreCase),
+            Math.Max(0, expires), name, value));
     }
 
     private static List<string> CreateHeader()
@@ -165,30 +160,10 @@ public static class CookieFileSerializer
         foreach (var item in EnumerateCookieJsonItems(document.RootElement))
         {
             var domain = GetCookieDomain(item, out var domainImpliesHostOnly);
-            var name = GetOptionalString(item, "name");
-            var value = GetCookieValue(item);
-            var path = GetOptionalString(item, "path");
-            if (string.IsNullOrWhiteSpace(path))
-                path = "/";
-
-            if (!IsAllowedDomain(domain, platform)
-                || string.IsNullOrWhiteSpace(name)
-                || !HasSafeFields(domain, path, name, value))
-            {
-                continue;
-            }
-
             var hostOnly = GetOptionalBoolean(item, "hostOnly") || domainImpliesHostOnly;
-            var secure = GetOptionalBoolean(item, "secure")
-                         || name.StartsWith("__Secure-", StringComparison.OrdinalIgnoreCase);
-            lines.Add(BuildRow(
-                domain,
-                hostOnly ? "FALSE" : "TRUE",
-                path,
-                secure,
-                GetCookieExpiry(item),
-                name,
-                value));
+            AppendCookie(lines, platform, domain, GetOptionalString(item, "path"),
+                GetOptionalString(item, "name"), GetCookieValue(item), GetOptionalBoolean(item, "secure"),
+                GetCookieExpiry(item), !hostOnly);
         }
     }
 
@@ -268,28 +243,11 @@ public static class CookieFileSerializer
 
     private static IEnumerable<JsonElement> EnumerateCookieJsonItems(JsonElement root)
     {
-        if (root.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var item in root.EnumerateArray())
+        var rows = root.ValueKind == JsonValueKind.Array ? root :
+            root.Field("cookies") is { ValueKind: JsonValueKind.Array } cookies ? cookies : root.Field("data");
+        if (rows.ValueKind == JsonValueKind.Array)
+            foreach (var item in rows.EnumerateArray())
                 yield return item;
-            yield break;
-        }
-
-        if (root.ValueKind != JsonValueKind.Object)
-            yield break;
-
-        foreach (var propertyName in new[] { "cookies", "data" })
-        {
-            if (!root.TryGetProperty(propertyName, out var cookies)
-                || cookies.ValueKind != JsonValueKind.Array)
-            {
-                continue;
-            }
-
-            foreach (var item in cookies.EnumerateArray())
-                yield return item;
-            yield break;
-        }
     }
 
     private static string GetCookieValue(JsonElement item)
@@ -334,66 +292,35 @@ public static class CookieFileSerializer
         return 0;
     }
 
-    private static string GetOptionalString(JsonElement element, string propertyName)
-    {
-        if (element.ValueKind != JsonValueKind.Object
-            || !element.TryGetProperty(propertyName, out var value))
+    private static string GetOptionalString(JsonElement item, string name)
+        => item.Field(name) switch
         {
-            return "";
-        }
-
-        return value.ValueKind switch
-        {
-            JsonValueKind.String => value.GetString() ?? "",
-            JsonValueKind.Number => value.GetRawText(),
-            JsonValueKind.True => "true",
-            JsonValueKind.False => "false",
+            { ValueKind: JsonValueKind.String } text => text.GetString() ?? "",
+            { ValueKind: JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False } raw => raw.GetRawText(),
             _ => ""
         };
-    }
 
-    private static bool GetOptionalBoolean(JsonElement element, string propertyName)
-    {
-        if (element.ValueKind != JsonValueKind.Object
-            || !element.TryGetProperty(propertyName, out var value))
+    private static bool GetOptionalBoolean(JsonElement item, string name)
+        => item.Field(name) switch
         {
-            return false;
-        }
-
-        return value.ValueKind switch
-        {
-            JsonValueKind.True => true,
-            JsonValueKind.False => false,
-            JsonValueKind.String => bool.TryParse(value.GetString(), out var parsed) && parsed,
-            JsonValueKind.Number => value.TryGetInt32(out var number) && number != 0,
+            { ValueKind: JsonValueKind.True } => true,
+            { ValueKind: JsonValueKind.String } text => bool.TryParse(text.GetString(), out var parsed) && parsed,
+            { ValueKind: JsonValueKind.Number } raw => raw.TryGetInt32(out var number) && number != 0,
             _ => false
         };
-    }
 
-    private static long GetOptionalUnixTime(JsonElement element, string propertyName)
+    private static long GetOptionalUnixTime(JsonElement item, string name)
     {
-        if (element.ValueKind != JsonValueKind.Object
-            || !element.TryGetProperty(propertyName, out var value))
+        var seconds = item.Field(name) switch
         {
-            return 0;
-        }
-
-        var seconds = value.ValueKind switch
-        {
-            JsonValueKind.Number when value.TryGetDouble(out var number) => number,
-            JsonValueKind.String when double.TryParse(
-                value.GetString(),
-                NumberStyles.Float,
-                CultureInfo.InvariantCulture,
-                out var number) => number,
+            { ValueKind: JsonValueKind.Number } n when n.TryGetDouble(out var number) => number,
+            { ValueKind: JsonValueKind.String } s when double.TryParse(s.GetString(), NumberStyles.Float,
+                CultureInfo.InvariantCulture, out var number) => number,
             _ => 0
         };
-
         if (!double.IsFinite(seconds) || seconds <= 0)
             return 0;
-        if (seconds >= long.MaxValue)
-            return long.MaxValue;
-        return (long)seconds;
+        return seconds >= long.MaxValue ? long.MaxValue : (long)seconds;
     }
 
     private static bool LooksLikeNetscapeCookieFile(string content)

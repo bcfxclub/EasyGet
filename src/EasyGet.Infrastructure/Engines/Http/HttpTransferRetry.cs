@@ -1,6 +1,4 @@
-using System.IO;
 using System.Net;
-using System.Net.Http;
 using System.Net.Sockets;
 
 namespace EasyGet.Services;
@@ -42,6 +40,31 @@ internal static class HttpTransferRetry
 
         // 并发的 HLS 分片不要在同一时刻再次打满连接。
         return TimeSpan.FromMilliseconds(350 * attempt + Random.Shared.Next(150));
+    }
+
+    internal static async Task<T> GetBufferedAsync<T>(HttpClient client, string url, string part,
+        Func<HttpResponseMessage, Task<T>> read, Action<string>? log, CancellationToken ct)
+    {
+        for (var attempt = 1; ; attempt++)
+        {
+            ct.ThrowIfCancellationRequested();
+            try
+            {
+                using var response = await client.GetAsync(url, ct);
+                EnsureSuccess(response);
+                return await read(response);
+            }
+            catch (Exception ex) when (ex is HttpRequestException or IOException or TaskCanceledException
+                                       or System.Security.Cryptography.CryptographicException)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (attempt >= 3 || Delay(ex, attempt) is not { } delay)
+                    throw new IOException($"无法获取 M3U8 {part}: {ex.Message}", ex);
+
+                log?.Invoke($"[m3u8] {part}请求失败，将在第 {attempt} 次重试: {ex.Message}");
+                await Task.Delay(delay, ct);
+            }
+        }
     }
 
     private sealed class ServerBusyException(HttpStatusCode status, TimeSpan delay)

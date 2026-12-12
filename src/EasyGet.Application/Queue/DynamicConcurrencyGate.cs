@@ -1,11 +1,11 @@
 namespace EasyGet.Services;
 
+/// <summary>FIFO permits with a live limit. Lowering the limit never cancels an active transfer.</summary>
 internal sealed class DynamicConcurrencyGate
 {
-    private readonly object _syncRoot = new();
     private readonly LinkedList<Waiter> _waiters = [];
     private int _limit;
-    private int _activeCount;
+    private int _active;
 
     public DynamicConcurrencyGate(int initialLimit)
     {
@@ -15,23 +15,20 @@ internal sealed class DynamicConcurrencyGate
 
     public Task WaitAsync(CancellationToken cancellationToken = default)
     {
-        if (cancellationToken.IsCancellationRequested)
-            return Task.FromCanceled(cancellationToken);
-
-        lock (_syncRoot)
+        lock (_waiters)
         {
             if (cancellationToken.IsCancellationRequested)
                 return Task.FromCanceled(cancellationToken);
-
-            if (_activeCount < _limit && _waiters.Count == 0)
+            if (_active < _limit && _waiters.Count == 0)
             {
-                _activeCount++;
+                _active++;
                 return Task.CompletedTask;
             }
 
-            var waiter = new Waiter(this, cancellationToken);
+            var waiter = new Waiter(this);
             waiter.Node = _waiters.AddLast(waiter);
-            waiter.RegisterCancellation();
+            waiter.Registration = cancellationToken.UnsafeRegister(
+                static (state, token) => ((Waiter)state!).Cancel(token), waiter);
             return waiter.Task;
         }
     }
@@ -39,102 +36,51 @@ internal sealed class DynamicConcurrencyGate
     public void UpdateLimit(int limit)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(limit, 1);
-
-        List<Waiter>? grantedWaiters;
-        lock (_syncRoot)
+        lock (_waiters)
         {
             _limit = limit;
-            grantedWaiters = GrantAvailableWaiters();
+            GrantAvailable();
         }
-
-        CompleteGrantedWaiters(grantedWaiters);
     }
 
     public void Release()
     {
-        List<Waiter>? grantedWaiters;
-        lock (_syncRoot)
+        lock (_waiters)
         {
-            if (_activeCount == 0)
+            if (_active == 0)
                 throw new InvalidOperationException("No active concurrency slot to release.");
-
-            _activeCount--;
-            grantedWaiters = GrantAvailableWaiters();
+            _active--;
+            GrantAvailable();
         }
-
-        CompleteGrantedWaiters(grantedWaiters);
     }
 
-    private List<Waiter>? GrantAvailableWaiters()
+    private void GrantAvailable()
     {
-        List<Waiter>? grantedWaiters = null;
-        while (_activeCount < _limit && _waiters.First is not null)
+        // Unregister never waits for an in-flight callback. Continuations always run outside the lock.
+        while (_active < _limit && _waiters.First is { } node)
         {
-            var waiter = _waiters.First.Value;
             _waiters.RemoveFirst();
-            waiter.Node = null;
-            _activeCount++;
-            (grantedWaiters ??= []).Add(waiter);
+            _active++;
+            node.Value.Registration.Unregister();
+            node.Value.TrySetResult();
         }
-
-        return grantedWaiters;
     }
 
-    private static void CompleteGrantedWaiters(List<Waiter>? waiters)
+    private sealed class Waiter(DynamicConcurrencyGate owner)
+        : TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
     {
-        if (waiters is null)
-            return;
+        public LinkedListNode<Waiter> Node { get; set; } = null!;
+        public CancellationTokenRegistration Registration { get; set; }
 
-        foreach (var waiter in waiters)
-            waiter.Grant();
-    }
-
-    private void Cancel(Waiter waiter)
-    {
-        lock (_syncRoot)
+        public void Cancel(CancellationToken token)
         {
-            if (waiter.Node is null)
-                return;
-
-            _waiters.Remove(waiter.Node);
-            waiter.Node = null;
-        }
-
-        waiter.Cancel();
-    }
-
-    private sealed class Waiter(
-        DynamicConcurrencyGate owner,
-        CancellationToken cancellationToken)
-    {
-        private readonly TaskCompletionSource _completion = new(
-            TaskCreationOptions.RunContinuationsAsynchronously);
-        private CancellationTokenRegistration _cancellationRegistration;
-
-        public LinkedListNode<Waiter>? Node { get; set; }
-        public Task Task => _completion.Task;
-
-        public void RegisterCancellation()
-        {
-            if (cancellationToken.CanBeCanceled)
+            lock (owner._waiters)
             {
-                _cancellationRegistration = cancellationToken.Register(
-                    static state => ((Waiter)state!).RequestCancellation(),
-                    this);
+                if (Node.List == null)
+                    return;
+                owner._waiters.Remove(Node);
+                TrySetCanceled(token);
             }
-        }
-
-        private void RequestCancellation() => owner.Cancel(this);
-
-        public void Grant()
-        {
-            _cancellationRegistration.Unregister();
-            _completion.TrySetResult();
-        }
-
-        public void Cancel()
-        {
-            _completion.TrySetCanceled(cancellationToken);
         }
     }
 }

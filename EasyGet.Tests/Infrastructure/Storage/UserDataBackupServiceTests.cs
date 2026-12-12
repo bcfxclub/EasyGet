@@ -189,6 +189,159 @@ public sealed class UserDataBackupServiceTests
     }
 
     [Fact]
+    public async Task RestoreLegacySettings_SurvivesDesktopSaveAndRestartWithoutChangingLocalAccess()
+    {
+        using var root = new TestDirectory();
+        var source = CreatePaths(root, "source");
+        var target = CreatePaths(root, "target");
+        await SeedHistoryAsync(source.HistoryDatabasePath, "https://example.test/old", "Restored history");
+        await File.WriteAllTextAsync(source.SettingsFilePath, """
+            {"configVersion":3,"themeColor":"Rose","defaultFormat":"mkv","defaultQuality":"720",
+             "maxConcurrentDownloads":4,"smartCookieEnabled":true,"agentUseLocalSessions":true,
+             "tgApiHash":"foreign","proxyAddress":"http://foreign.test"}
+            """);
+        var zip = root.Path("restore.zip");
+        await new UserDataBackupService(source).CreateBackupAsync(zip);
+
+        var config = new ConfigService(root.Path("target"));
+        var local = config.Config;
+        local.DefaultDownloadPath = root.Path("downloads");
+        local.SmartCookieEnabled = local.AgentUseLocalSessions = false;
+        local.TgApiHash = "local";
+        local.ProxyAddress = "http://localhost:9000";
+        local.ThemeColor = "Blue";
+        Assert.True(await config.SaveAsync());
+        Assert.True(await config.SaveAsync()); // A newer config.backup.json exists.
+        using var history = new HistoryService(target.HistoryDatabasePath);
+        var environment = new EnvironmentService(config);
+        using var manager = new DownloadManager(new YtDlpService(config, environment), history, config);
+        using var telegram = new TelegramDownloadService(config);
+        var vm = new EasyGet.ViewModels.SettingsViewModel(config, environment, manager, telegram,
+            userDataBackupService: new UserDataBackupService(target));
+
+        await vm.RestoreBackupFileAsync(zip);
+        Assert.Same(local, config.Config);
+        Assert.Equal("Restored history", Assert.Single(await history.GetAllAsync()).Title);
+        Assert.Equal("Rose", vm.SelectedThemeColor);
+        Assert.Equal("720p", vm.DefaultQuality);
+        Assert.Equal("mkv", vm.DefaultFormat);
+        Assert.False(vm.AgentUseLocalSessions);
+        Assert.False(vm.SmartCookieEnabled);
+        Assert.Equal("local", vm.TgApiHash);
+        Assert.Equal("http://localhost:9000", vm.ProxyAddress);
+        using (var disk = JsonDocument.Parse(await File.ReadAllTextAsync(target.SettingsFilePath)))
+            Assert.Equal(AppConfig.CurrentConfigVersion, disk.RootElement.GetProperty("configVersion").GetInt32());
+
+        // Match the application's shutdown sequence, including a subsequent view-model edit.
+        vm.MinimizeToTray = !vm.MinimizeToTray;
+        Assert.True(await vm.FlushPendingSaveAsync());
+        Assert.True(await config.SaveAsync());
+        var reopened = new ConfigService(root.Path("target"));
+        await reopened.LoadAsync();
+        Assert.Equal("Rose", reopened.Config.ThemeColor);
+        Assert.Equal("mkv", reopened.Config.DefaultFormat);
+        Assert.Equal("720", reopened.Config.DefaultQuality);
+        Assert.False(reopened.Config.AgentUseLocalSessions);
+        Assert.False(reopened.Config.SmartCookieEnabled);
+        Assert.Equal("local", reopened.Config.TgApiHash);
+        Assert.Equal("http://localhost:9000", reopened.Config.ProxyAddress);
+    }
+
+    [Fact]
+    public async Task RestoreMissingPrimary_PreservesFallbackSettingsWithoutEnablingAgentSessions()
+    {
+        using var root = new TestDirectory();
+        var source = CreatePaths(root, "source");
+        var target = CreatePaths(root, "target");
+        await SeedHistoryAsync(source.HistoryDatabasePath, "https://example.test/from", "Imported");
+        await WriteSettingsAsync(source.SettingsFilePath, "Rose", "foreign", "foreign");
+        var archive = root.Path("transfer.zip");
+        await new UserDataBackupService(source).CreateBackupAsync(archive);
+        Directory.CreateDirectory(root.Path("target"));
+        await File.WriteAllTextAsync(root.Path("target", "config.backup.json"), """
+            {"configVersion":5,"agentUseLocalSessions":true,"smartCookieEnabled":false,"tgApiHash":"local"}
+            """);
+        await new UserDataBackupService(target).RestoreBackupAsync(archive);
+        using var settings = JsonDocument.Parse(await File.ReadAllBytesAsync(target.SettingsFilePath));
+        Assert.Equal("local", settings.RootElement.GetProperty("tgApiHash").GetString());
+        Assert.False(settings.RootElement.GetProperty("agentUseLocalSessions").GetBoolean());
+        Assert.False(settings.RootElement.GetProperty("smartCookieEnabled").GetBoolean());
+        Assert.Equal("Rose", settings.RootElement.GetProperty("themeColor").GetString());
+    }
+
+    [Fact]
+    public async Task RestoreBusyDatabase_RollsBackSettingsAndRetainsLocalHistory()
+    {
+        using var root = new TestDirectory();
+        var source = CreatePaths(root, "source");
+        var target = CreatePaths(root, "target");
+        await SeedHistoryAsync(source.HistoryDatabasePath, "https://example.test/from", "Imported");
+        await WriteSettingsAsync(source.SettingsFilePath, "Rose", "foreign", "foreign");
+        await SeedHistoryAsync(target.HistoryDatabasePath, "https://example.test/to", "Local");
+        var config = new ConfigService(root.Path("target"));
+        config.Config.ThemeColor = "Blue";
+        config.Config.DefaultDownloadPath = root.Path("downloads");
+        config.Config.TgApiHash = "local";
+        config.Config.AgentUseLocalSessions = false;
+        Assert.True(await config.SaveAsync());
+        var original = await File.ReadAllBytesAsync(target.SettingsFilePath);
+        var zip = root.Path("restore.zip");
+        await new UserDataBackupService(source).CreateBackupAsync(zip);
+
+        using (var writer = new Microsoft.Data.Sqlite.SqliteConnection(
+            new Microsoft.Data.Sqlite.SqliteConnectionStringBuilder
+            {
+                DataSource = target.HistoryDatabasePath, Pooling = false
+            }.ToString()))
+        {
+            writer.Open();
+            using var activeWrite = writer.BeginTransaction(deferred: false);
+            await Assert.ThrowsAsync<Microsoft.Data.Sqlite.SqliteException>(() =>
+                new UserDataBackupService(target).RestoreWithConfigAsync(zip, config));
+        }
+
+        Assert.Equal(original, await File.ReadAllBytesAsync(target.SettingsFilePath));
+        Assert.Equal("Blue", config.Config.ThemeColor);
+        Assert.False(config.Config.AgentUseLocalSessions);
+        Assert.Equal("local", config.Config.TgApiHash);
+        Assert.Single(Directory.EnumerateFiles(target.SafetyBackupDirectory, "*.zip"));
+        Assert.Empty(Directory.EnumerateFiles(root.Path("target"), "*.restore-*"));
+        using var history = new HistoryService(target.HistoryDatabasePath);
+        Assert.Equal("Local", Assert.Single(await history.GetAllAsync()).Title);
+    }
+
+    [Fact]
+    public async Task RestoreBackupAsync_UsesValidatedDatabaseAndSettingsIfSourceArchiveIsReplaced()
+    {
+        using var root = new TestDirectory();
+        var source = CreatePaths(root, "source");
+        var target = CreatePaths(root, "target");
+        await SeedHistoryAsync(source.HistoryDatabasePath, "https://example.test/one", "Validated row");
+        await SeedHistoryAsync(target.HistoryDatabasePath, "https://example.test/two", "Local row");
+        await WriteSettingsAsync(source.SettingsFilePath, "Rose", "source-cookie", "source-hash");
+        await WriteSettingsAsync(target.SettingsFilePath, "Blue", "local-cookie", "local-hash");
+        var path = root.Path("original.zip");
+        await new UserDataBackupService(source).CreateBackupAsync(path);
+        var replaced = false;
+        var service = new UserDataBackupService(target, () =>
+        {
+            // The safety backup timestamp is requested between validation and replacement.
+            File.WriteAllText(path, "the selected archive was changed");
+            replaced = true;
+            return DateTimeOffset.UnixEpoch;
+        });
+
+        var restored = await service.RestoreBackupAsync(path);
+        Assert.True(replaced);
+        Assert.True(File.Exists(restored.SafetyBackupPath));
+        using var history = new HistoryService(target.HistoryDatabasePath);
+        Assert.Equal("Validated row", Assert.Single(await history.GetAllAsync()).Title);
+        using var settings = JsonDocument.Parse(await File.ReadAllTextAsync(target.SettingsFilePath));
+        Assert.Equal("Rose", settings.RootElement.GetProperty("themeColor").GetString());
+        Assert.Equal("local-cookie", settings.RootElement.GetProperty("cookieContent").GetString());
+    }
+
+    [Fact]
     public async Task RestoreBackupAsync_RoundTripsCollectionSubscriptionItemsAndBatchMetadata()
     {
         using var root = new TestDirectory();

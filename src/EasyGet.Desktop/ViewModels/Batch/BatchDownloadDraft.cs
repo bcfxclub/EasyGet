@@ -1,47 +1,32 @@
-using CommunityToolkit.Mvvm.ComponentModel;
-using EasyGet.Models;
-using EasyGet.Services;
-
 namespace EasyGet.ViewModels;
 
-public partial class BatchDownloadDraft : ObservableObject
+public partial class BatchDownloadDraft(
+    string url,
+    string title,
+    bool hasProvidedTitle,
+    int collectionItemIndex = 0,
+    int collectionItemCount = 0,
+    string collectionEntryKey = "",
+    IReadOnlyList<MediaResourceInfo>? resources = null) : ObservableObject
 {
-    public BatchDownloadDraft(
-        string url,
-        string title,
-        bool hasProvidedTitle,
-        int collectionItemIndex = 0,
-        int collectionItemCount = 0,
-        string collectionEntryKey = "",
-        IReadOnlyList<MediaResourceInfo>? resources = null)
-    {
-        Url = url;
-        _title = title;
-        HasProvidedTitle = hasProvidedTitle;
-        CollectionItemIndex = collectionItemIndex;
-        CollectionItemCount = collectionItemCount;
-        CollectionEntryKey = collectionEntryKey;
-        Resources = resources ?? [];
-    }
+    public string Url { get; } = url;
 
-    public string Url { get; }
+    public bool HasProvidedTitle { get; } = hasProvidedTitle;
 
-    public bool HasProvidedTitle { get; }
+    public int CollectionItemIndex { get; } = collectionItemIndex;
 
-    public int CollectionItemIndex { get; }
+    public int CollectionItemCount { get; } = collectionItemCount;
 
-    public int CollectionItemCount { get; }
+    public string CollectionEntryKey { get; } = collectionEntryKey;
 
-    public string CollectionEntryKey { get; }
-
-    public IReadOnlyList<MediaResourceInfo> Resources { get; }
+    public IReadOnlyList<MediaResourceInfo> Resources { get; } = resources ?? [];
 
     public bool HasResources => Resources.Count > 0;
 
     internal VideoInfo? ResolvedInfo { get; set; }
 
     [ObservableProperty]
-    private string _title;
+    private string _title = title;
 
     partial void OnTitleChanged(string value)
     {

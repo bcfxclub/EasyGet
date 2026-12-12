@@ -1,4 +1,3 @@
-using System.IO;
 using System.Text;
 
 namespace EasyGet.Services.Cookies;
@@ -50,7 +49,7 @@ public sealed class CookieFileLease : IAsyncDisposable
         if (Interlocked.Exchange(ref _disposed, 1) != 0)
             return;
 
-        TryDelete(FilePath);
+        StorageFiles.TryDeleteFile(FilePath);
         await ValueTask.CompletedTask;
     }
 
@@ -122,21 +121,8 @@ public sealed class CookieFileLease : IAsyncDisposable
         }
         catch
         {
-            TryDelete(filePath);
+            StorageFiles.TryDeleteFile(filePath);
             throw;
-        }
-    }
-
-    private static void TryDelete(string path)
-    {
-        try
-        {
-            File.Delete(path);
-        }
-        catch (Exception ex) when (ex is IOException
-                                   or UnauthorizedAccessException
-                                   or System.Security.SecurityException)
-        {
         }
     }
 }

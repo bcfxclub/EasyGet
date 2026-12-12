@@ -1,11 +1,23 @@
-using System.IO;
 using EasyGet.Services.Cookies;
 
 namespace EasyGet.Services.Agent;
 
 internal sealed record AgentRequest(string Command)
 {
-    public string[] Urls { get; init; } = [];
+    private readonly string[] _urls = [];
+    private readonly HashSet<string> _platforms = [];
+
+    // A record copy that replaces URLs must also replace the allowed origin set.
+    public string[] Urls
+    {
+        get => _urls;
+        init
+        {
+            _urls = value!;
+            _platforms = value is { Length: <= 500 }
+                ? value.Select(CredentialPlatform).OfType<string>().ToHashSet(StringComparer.Ordinal) : [];
+        }
+    }
     public bool Anonymous { get; init; }
     public string? OutputDirectory { get; init; }
     public string? Format { get; init; }
@@ -57,12 +69,13 @@ internal sealed record AgentRequest(string Command)
             && (uri.Scheme is "http" or "https" || TelegramLinkParser.Parse(url) is not null);
 
     internal bool CanUseCredentials(string url)
-        => !Anonymous && IsMediaUrl(url)
-            && new Uri(url) is { Scheme: "https", IsDefaultPort: true }
-            && !DownloadRouteResolver.IsM3u8Url(url)
-            && MediaPlatformResolver.Resolve(url).Id is not "generic" and var platform
-            && Urls.Any(input => new Uri(input) is { Scheme: "https", IsDefaultPort: true }
-                               && MediaPlatformResolver.Resolve(input).Id == platform);
+        => !Anonymous && CredentialPlatform(url) is { } id && _platforms.Contains(id);
+
+    private static string? CredentialPlatform(string? url)
+        => url is { Length: <= 16384 } && !url.Contains('\\') && !url.Any(char.IsControl)
+            && Uri.TryCreate(url, UriKind.Absolute, out var uri) && uri.Scheme == "https"
+            && uri.IsDefaultPort && uri.UserInfo.Length == 0 && !DownloadRouteResolver.IsStreamPath(uri.AbsolutePath)
+            ? MediaPlatformResolver.FindByHost(uri.Host)?.Id : null;
 }
 
 internal sealed record AgentResponse(bool Ok, AgentError? Error = null,

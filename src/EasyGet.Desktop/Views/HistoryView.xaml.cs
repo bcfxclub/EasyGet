@@ -3,9 +3,9 @@ using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
-using System.Windows.Media.Animation;
 using System.Windows.Threading;
-using EasyGet.Models;
+using EasyGet.Behaviors;
+using EasyGet.Controls;
 using EasyGet.ViewModels;
 
 namespace EasyGet.Views;
@@ -57,9 +57,7 @@ public partial class HistoryView : System.Windows.Controls.UserControl
     private void HistoryView_Unloaded(object sender, RoutedEventArgs e)
     {
         _scrollResetTimer.Stop();
-        if (_observedViewModel is not null)
-            _observedViewModel.PropertyChanged -= HistoryViewModel_PropertyChanged;
-        _observedViewModel = null;
+        ObserveViewModel(null);
     }
 
     private void HistoryView_PreviewKeyDown(object sender, KeyEventArgs e)
@@ -67,34 +65,22 @@ public partial class HistoryView : System.Windows.Controls.UserControl
         if (DataContext is not HistoryViewModel vm || NewFolderPopup.IsOpen)
             return;
 
-        if (e.Key == Key.Escape && vm.ClearSelectionCommand.CanExecute(null))
-        {
-            vm.ClearSelectionCommand.Execute(null);
-            e.Handled = true;
-            return;
-        }
-
-        if (e.Key != Key.A
-            || Keyboard.Modifiers != ModifierKeys.Control
-            || IsTextEntryElement(e.OriginalSource as DependencyObject)
-            || !vm.HasDisplayedHistoryCards)
-        {
-            return;
-        }
-
-        vm.SelectAllVisibleCommand.Execute(null);
-        e.Handled = true;
+        if (e.Key == Key.Escape)
+            e.Handled = UiCommands.TryExecute(vm.ClearSelectionCommand);
+        else if (e.Key == Key.A && Keyboard.Modifiers == ModifierKeys.Control
+                 && vm.HasDisplayedHistoryCards && !IsTextEntryElement(e.OriginalSource as DependencyObject))
+            e.Handled = UiCommands.TryExecute(vm.SelectAllVisibleCommand);
     }
 
-    private void ObserveViewModel(HistoryViewModel viewModel)
+    private void ObserveViewModel(HistoryViewModel? viewModel)
     {
         if (ReferenceEquals(_observedViewModel, viewModel))
             return;
-
         if (_observedViewModel is not null)
             _observedViewModel.PropertyChanged -= HistoryViewModel_PropertyChanged;
         _observedViewModel = viewModel;
-        _observedViewModel.PropertyChanged += HistoryViewModel_PropertyChanged;
+        if (viewModel is not null)
+            viewModel.PropertyChanged += HistoryViewModel_PropertyChanged;
     }
 
     private void HistoryViewModel_PropertyChanged(
@@ -127,30 +113,11 @@ public partial class HistoryView : System.Windows.Controls.UserControl
         if (DataContext is HistoryViewModel { VisibleHistoryCount: > LargeFolderAnimationThreshold })
         {
             HistoryContentHost.BeginAnimation(OpacityProperty, null);
-            HistoryContentHost.Opacity = 1;
             HistoryContentTranslate.BeginAnimation(TranslateTransform.YProperty, null);
-            HistoryContentTranslate.Y = 0;
             return;
         }
 
-        Dispatcher.BeginInvoke(
-            DispatcherPriority.Render,
-            new Action(() =>
-            {
-                var easing = new CubicEase { EasingMode = EasingMode.EaseOut };
-                HistoryContentHost.BeginAnimation(
-                    OpacityProperty,
-                    new DoubleAnimation(0.58, 1, TimeSpan.FromMilliseconds(220))
-                    {
-                        EasingFunction = easing
-                    });
-                HistoryContentTranslate.BeginAnimation(
-                    TranslateTransform.YProperty,
-                    new DoubleAnimation(8, 0, TimeSpan.FromMilliseconds(220))
-                    {
-                        EasingFunction = easing
-                    });
-            }));
+        Dispatcher.InvokeAsync(() => Motion.Enter(HistoryContentHost, 0.58, 8, 220), DispatcherPriority.Render);
     }
 
     private void HistoryList_SizeChanged(object sender, SizeChangedEventArgs e)
@@ -164,83 +131,41 @@ public partial class HistoryView : System.Windows.Controls.UserControl
         vm.SetHistoryCardColumnCount(columnCount);
     }
 
+    private static void FocusAndSelect(TextBox textBox)
+        => textBox.Dispatcher.InvokeAsync(() =>
+        {
+            textBox.Focus();
+            textBox.SelectAll();
+        }, DispatcherPriority.Input);
+
     private void NewFolderPopup_Opened(object? sender, EventArgs e)
-    {
-        NewFolderTextBox.Dispatcher.BeginInvoke(
-            DispatcherPriority.Input,
-            new Action(() =>
-            {
-                NewFolderTextBox.Focus();
-                NewFolderTextBox.SelectAll();
-            }));
-    }
+        => FocusAndSelect(NewFolderTextBox);
 
-    private void NewFolderToggle_Checked(object sender, RoutedEventArgs e)
-    {
-        if (!IsInitialized)
-            return;
-        NewFolderPopup.IsOpen = true;
-    }
-
-    private void NewFolderToggle_Unchecked(object sender, RoutedEventArgs e)
-    {
-        if (!IsInitialized)
-            return;
-        NewFolderPopup.IsOpen = false;
-    }
-
-    private void NewFolderPopup_Closed(object? sender, EventArgs e)
-    {
-        if (!IsInitialized)
-            return;
-        NewFolderToggle.IsChecked = false;
-    }
-
-    private void CancelNewFolderButton_Click(object sender, RoutedEventArgs e)
-    {
-        NewFolderToggle.IsChecked = false;
-    }
-
-    private void CreateFolderButton_Click(object sender, RoutedEventArgs e)
-    {
-        NewFolderToggle.IsChecked = false;
-    }
+    private void CloseNewFolder_Click(object sender, RoutedEventArgs e)
+        => NewFolderToggle.IsChecked = false;
 
     private void NewFolderTextBox_PreviewKeyDown(object sender, KeyEventArgs e)
     {
-        if (DataContext is not HistoryViewModel vm)
-            return;
-
-        if (e.Key == Key.Escape)
+        if (e.Key == Key.Escape || (e.Key == Key.Enter && DataContext is HistoryViewModel vm
+            && UiCommands.TryExecute(vm.CreateFolderCommand)))
         {
             NewFolderToggle.IsChecked = false;
             e.Handled = true;
-            return;
-        }
-
-        if (e.Key != Key.Enter || !vm.CreateFolderCommand.CanExecute(null))
-            return;
-
-        vm.CreateFolderCommand.Execute(null);
-        NewFolderToggle.IsChecked = false;
-        e.Handled = true;
-    }
-
-    private void CompactFolderCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (DataContext is HistoryViewModel vm
-            && sender is ComboBox { SelectedItem: HistoryFolder folder })
-        {
-            vm.SelectFolderCommand.Execute(folder);
         }
     }
 
-    private void CompactBatchCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    private void CompactFolder_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (DataContext is HistoryViewModel vm
-            && sender is ComboBox { SelectedItem: DownloadHistoryGroup group })
+        if (DataContext is not HistoryViewModel vm || sender is not ComboBox combo)
+            return;
+        switch (combo.SelectedItem)
         {
-            vm.SelectBatchFolderCommand.Execute(group);
+            case HistoryFolder folder:
+                vm.SelectFolderCommand.Execute(folder);
+                break;
+            case DownloadHistoryGroup group:
+                vm.SelectBatchFolderCommand.Execute(group);
+                break;
         }
     }
 
@@ -347,33 +272,22 @@ public partial class HistoryView : System.Windows.Controls.UserControl
     }
 
     private static bool IsInteractiveCardElement(DependencyObject? source)
-    {
-        for (var current = source; current is not null; current = GetVisualOrLogicalParent(current))
-        {
-            if (current is ButtonBase)
-                return true;
-        }
-
-        return false;
-    }
+        => HasAncestor(source, static element => element is ButtonBase);
 
     private static bool IsTextEntryElement(DependencyObject? source)
+        => HasAncestor(source, static element => element is TextBoxBase or PasswordBox or ComboBox);
+
+    private static bool HasAncestor(DependencyObject? source, Predicate<DependencyObject> match)
     {
-        for (var current = source; current is not null; current = GetVisualOrLogicalParent(current))
+        while (source is not null)
         {
-            if (current is TextBoxBase or PasswordBox or ComboBox)
+            if (match(source))
                 return true;
+            source = source is Visual or System.Windows.Media.Media3D.Visual3D
+                ? VisualTreeHelper.GetParent(source)
+                : LogicalTreeHelper.GetParent(source);
         }
-
         return false;
-    }
-
-    private static DependencyObject? GetVisualOrLogicalParent(DependencyObject current)
-    {
-        if (current is Visual || current is System.Windows.Media.Media3D.Visual3D)
-            return VisualTreeHelper.GetParent(current);
-
-        return LogicalTreeHelper.GetParent(current);
     }
 
     private void HistoryFolder_DragOver(object sender, DragEventArgs e)
@@ -413,20 +327,10 @@ public partial class HistoryView : System.Windows.Controls.UserControl
         e.Handled = true;
     }
 
-    private void FolderRenameTextBox_IsVisibleChanged(
-        object sender,
-        DependencyPropertyChangedEventArgs e)
+    private void FolderRenameTextBox_IsVisibleChanged(object sender, DependencyPropertyChangedEventArgs e)
     {
-        if (sender is not TextBox textBox || e.NewValue is not true)
-            return;
-
-        textBox.Dispatcher.BeginInvoke(
-            DispatcherPriority.Input,
-            new Action(() =>
-            {
-                textBox.Focus();
-                textBox.SelectAll();
-            }));
+        if (sender is TextBox textBox && e.NewValue is true)
+            FocusAndSelect(textBox);
     }
 
     private void FolderRenameTextBox_PreviewKeyDown(object sender, KeyEventArgs e)
@@ -443,10 +347,6 @@ public partial class HistoryView : System.Windows.Controls.UserControl
             Key.Escape => vm.CancelRenameFolderCommand,
             _ => null
         };
-        if (command is null || !command.CanExecute(folder))
-            return;
-
-        command.Execute(folder);
-        e.Handled = true;
+        e.Handled = UiCommands.TryExecute(command, folder);
     }
 }

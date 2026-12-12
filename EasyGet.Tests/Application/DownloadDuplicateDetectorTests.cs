@@ -18,6 +18,27 @@ public sealed class DownloadDuplicateDetectorTests
     }
 
     [Fact]
+    public void BatchMatchPreservesCaseAndStopsOnceEveryRequestedIdentityIsFound()
+    {
+        IEnumerable<DownloadHistory> Records()
+        {
+            yield return new DownloadHistory { Url = "https://example.test/Clip?utm_source=news" };
+            throw new InvalidOperationException("No further scan should be necessary.");
+        }
+        var matches = DownloadDuplicateDetector.FindHistoryDuplicateUrls(
+            ["https://example.test/Clip", "https://example.test/Clip#section"], Records());
+        Assert.Equal(2, matches.Count);
+        Assert.DoesNotContain("https://example.test/clip", matches, matches.Comparer);
+    }
+
+    [Theory]
+    [InlineData("https://example.test/a%2Fb/?b=2&a=1#t", "https://example.test/a%2Fb?a=1&b=2")]
+    [InlineData("https://example.test:444/watch?a&a=&a=1", "https://example.test:444/watch?a&a=&a=1")]
+    [InlineData("https://youtu.be/abc?si=tracker&list=123", "https://www.youtube.com/watch?list=123&v=abc")]
+    public void NormalizationPreservesEscapesPortsAndRepeatedQueryKeys(string input, string expected)
+        => Assert.Equal(expected, DownloadDuplicateDetector.NormalizeUrl(input));
+
+    [Fact]
     public void FindHistoryDuplicateUrls_IndexesHistoryOnceForTheWholeBatch()
     {
         var enumerations = 0;

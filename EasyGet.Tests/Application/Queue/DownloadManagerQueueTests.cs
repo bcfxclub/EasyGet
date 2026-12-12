@@ -62,6 +62,43 @@ public sealed class DownloadManagerQueueTests
         Assert.Equal(reliable ? 2 : 0, storage.Posts);
     }
 
+    [Fact]
+    public async Task LateProgressDoesNotUndoCompletionWhileHistoryIsSaving()
+    {
+        using var root = new TestDirectory();
+        var saved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var history = new MemoryHistory { Save = saved.Task };
+        var dispatcher = new RecordingDispatcher { Defer = true };
+        using var queue = new DownloadQueue(new RecordingExecution(new MemoryQueue()), history, 1,
+            () => root.DirectoryPath, dispatcher: dispatcher);
+        var task = new DownloadTask { Url = "https://example.test/sample" };
+        await queue.EnqueueAsync(task, new VideoInfo { Title = "test" });
+        try
+        {
+            Assert.Single(history.Entries);
+            Assert.Equal(1, dispatcher.Posts);
+            Assert.Single(dispatcher.Pending).Invoke();
+            Assert.Equal(DownloadStatus.Completed, task.Status);
+            Assert.Equal(100, task.Progress);
+            Assert.Equal(0, task.Speed);
+            Assert.Equal(0, task.Eta);
+        }
+        finally { saved.SetResult(); }
+        await queue.WaitForIdleAsync(default).WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
+    [Fact]
+    public async Task RetrySnapshotCannotReinsertAnAlreadyRemovedTask()
+    {
+        using var queue = new DownloadQueue(new RecordingExecution(new MemoryQueue()), new MemoryHistory(), 1, () => "");
+        var task = new DownloadTask { Url = "https://example.test/test", Status = DownloadStatus.Failed };
+        queue.Tasks.Add(task);
+        Assert.Equal(1, queue.ClearFinishedTasks());
+        await queue.RestartAsync(task, retry: true);
+        Assert.Empty(queue.Tasks);
+        Assert.Equal(DownloadStatus.Failed, task.Status);
+    }
+
     private sealed class RecordingExecution(MemoryQueue storage) : IDownloadExecution
     {
         public DownloadStatus? StatusSavedBeforeStart { get; private set; }
@@ -75,6 +112,10 @@ public sealed class DownloadManagerQueueTests
         public Task DownloadAsync(DownloadTask task, IProgress<DownloadProgress> progress,
             Action<string> log, CancellationToken token)
         {
+            task.Status = DownloadStatus.Downloading;
+            for (var i = 0; i < 1000; i++)
+                progress.Report(new DownloadProgress { Percent = i / 10d, Speed = 1500, Eta = 2 });
+            task.Progress = 100;
             task.Status = DownloadStatus.Completed;
             return Task.CompletedTask;
         }
@@ -102,13 +143,14 @@ public sealed class DownloadManagerQueueTests
 
     private sealed class MemoryHistory : IQueueHistory
     {
+        public Task Save { get; init; } = Task.CompletedTask;
         public List<DownloadHistory> Entries { get; } = [];
         public int Queries { get; private set; }
 
         public Task AddAsync(DownloadHistory history)
         {
             Entries.Add(history);
-            return Task.CompletedTask;
+            return Save;
         }
 
         public Task<List<CollectionSubscription>> GetCollectionSubscriptionsAsync()
@@ -127,6 +169,8 @@ public sealed class DownloadManagerQueueTests
 
     private sealed class RecordingDispatcher : IQueueDispatcher
     {
+        public bool Defer { get; init; }
+        public List<Action> Pending { get; } = [];
         public int Activations { get; private set; }
         public int Updates { get; private set; }
         public int Posts { get; private set; }
@@ -146,7 +190,8 @@ public sealed class DownloadManagerQueueTests
         public void Post(Action action)
         {
             Posts++;
-            action();
+            if (Defer) Pending.Add(action);
+            else action();
         }
     }
 }

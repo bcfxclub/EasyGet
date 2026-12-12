@@ -1,4 +1,3 @@
-using EasyGet.Models;
 using static EasyGet.Services.DouyinTaskEventLog;
 
 namespace EasyGet.Services;

@@ -1,6 +1,7 @@
 <UserControl x:Class="EasyGet.Views.DownloadView"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:controls="clr-namespace:EasyGet.Controls"
              Background="Transparent"
              HorizontalContentAlignment="Stretch">
 
@@ -21,14 +22,47 @@
             <Setter Property="Height" Value="40"/>
             <Setter Property="Padding" Value="0"/>
         </Style>
-        <Style x:Key="DownloadStatusPill" TargetType="Border">
-            <Setter Property="Height" Value="28"/>
-            <Setter Property="Padding" Value="10,0"/>
-            <Setter Property="Background" Value="{StaticResource SuccessContainerBrush}"/>
-            <Setter Property="BorderBrush" Value="{StaticResource SuccessBrush}"/>
-            <Setter Property="BorderThickness" Value="1"/>
-            <Setter Property="CornerRadius" Value="14"/>
+        <ControlTemplate x:Key="ToolBadge" TargetType="HeaderedContentControl">
+            <Border x:Name="Pill" Height="28" Padding="10,0" CornerRadius="14"
+                    Background="{StaticResource SuccessContainerBrush}" BorderThickness="1"
+                    BorderBrush="{StaticResource SuccessBrush}">
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                    <Ellipse Width="8" Height="8" Margin="0,0,8,0" Fill="{TemplateBinding Foreground}"/>
+                    <TextBlock Text="{TemplateBinding Header}" Style="{StaticResource TextCaption}"
+                               Foreground="{TemplateBinding Foreground}"/>
+                    <TextBlock x:Name="State" Text="已就绪" Margin="4,0,0,0"
+                               Style="{StaticResource TextCaption}" Foreground="{TemplateBinding Foreground}"/>
+                </StackPanel>
+            </Border>
+            <ControlTemplate.Triggers>
+                <DataTrigger Binding="{Binding Content, RelativeSource={RelativeSource Self}}" Value="False">
+                    <Setter TargetName="Pill" Property="Background" Value="{StaticResource ErrorContainerBrush}"/>
+                    <Setter TargetName="Pill" Property="BorderBrush" Value="{StaticResource ErrorBrush}"/>
+                    <Setter TargetName="State" Property="Text" Value="未就绪"/>
+                    <Setter Property="Foreground" Value="{StaticResource ErrorBrush}"/>
+                </DataTrigger>
+            </ControlTemplate.Triggers>
+        </ControlTemplate>
+        <Style x:Key="ToolStatus" TargetType="HeaderedContentControl">
+            <Setter Property="Foreground" Value="{StaticResource SuccessBrush}"/>
+            <Setter Property="Template" Value="{StaticResource ToolBadge}"/>
         </Style>
+        <ControlTemplate x:Key="DownloadMetric" TargetType="HeaderedContentControl">
+            <Border Background="{StaticResource BgInputBrush}" Padding="12,9" CornerRadius="8">
+                <StackPanel>
+                    <TextBlock Text="{TemplateBinding Header}" Style="{StaticResource TextCaption}"/>
+                    <TextBlock Text="{TemplateBinding Content}" Margin="0,3,0,0"
+                               Style="{StaticResource TextMono}" Foreground="{StaticResource TextPrimaryBrush}"/>
+                </StackPanel>
+            </Border>
+        </ControlTemplate>
+        <ControlTemplate x:Key="StatusIcon" TargetType="ContentControl">
+            <Border Width="60" Height="60" CornerRadius="16" Background="{TemplateBinding Background}">
+                <TextBlock Text="{TemplateBinding Content}" Style="{StaticResource IconGlyph}"
+                           FontSize="{StaticResource IconSizePreview}" Foreground="{TemplateBinding Foreground}"
+                           HorizontalAlignment="Center"/>
+            </Border>
+        </ControlTemplate>
         <Style x:Key="DownloadChip" TargetType="Border">
             <Setter Property="Height" Value="28"/>
             <Setter Property="Padding" Value="10,0"/>
@@ -49,17 +83,11 @@
         <Grid Height="{Binding ViewportHeight, ElementName=DownloadViewportScroll}"
               MinHeight="940">
         <Grid Margin="24,22,24,28" MinWidth="0"
-              HorizontalAlignment="Stretch" VerticalAlignment="Stretch">
-            <Grid.RowDefinitions>
-                <RowDefinition Height="Auto"/>
-                <RowDefinition Height="*"/>
-            </Grid.RowDefinitions>
+              HorizontalAlignment="Stretch" VerticalAlignment="Stretch"
+              controls:Tracks.Rows="Auto, *">
 
-            <Grid Grid.Row="0" Margin="0,0,0,20">
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="Auto"/>
-                </Grid.ColumnDefinitions>
+            <Grid Grid.Row="0" Margin="0,0,0,20"
+                  controls:Tracks.Columns="*, Auto">
                 <StackPanel Grid.Column="0" Margin="0,0,24,0">
                     <TextBlock Text="下载工作台" Style="{StaticResource TextCaption}"
                                Foreground="{StaticResource TextSecondaryBrush}"/>
@@ -70,66 +98,10 @@
                 </StackPanel>
 
                 <WrapPanel Grid.Column="1" VerticalAlignment="Bottom" HorizontalAlignment="Right">
-                    <Border Style="{StaticResource DownloadStatusPill}" Margin="0,0,8,0">
-                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                            <Ellipse Width="8" Height="8" Margin="0,0,8,0">
-                                <Ellipse.Style>
-                                    <Style TargetType="Ellipse">
-                                        <Setter Property="Fill" Value="{StaticResource SuccessBrush}"/>
-                                        <Style.Triggers>
-                                            <DataTrigger Binding="{Binding DataContext.SettingsVM.YtDlpFound, RelativeSource={RelativeSource AncestorType=Window}}" Value="False">
-                                                <Setter Property="Fill" Value="{StaticResource ErrorBrush}"/>
-                                            </DataTrigger>
-                                        </Style.Triggers>
-                                    </Style>
-                                </Ellipse.Style>
-                            </Ellipse>
-                            <TextBlock>
-                                <TextBlock.Style>
-                                    <Style TargetType="TextBlock" BasedOn="{StaticResource TextCaption}">
-                                        <Setter Property="Text" Value="yt-dlp 已就绪"/>
-                                        <Setter Property="Foreground" Value="{StaticResource SuccessBrush}"/>
-                                        <Style.Triggers>
-                                            <DataTrigger Binding="{Binding DataContext.SettingsVM.YtDlpFound, RelativeSource={RelativeSource AncestorType=Window}}" Value="False">
-                                                <Setter Property="Text" Value="yt-dlp 未就绪"/>
-                                                <Setter Property="Foreground" Value="{StaticResource ErrorBrush}"/>
-                                            </DataTrigger>
-                                        </Style.Triggers>
-                                    </Style>
-                                </TextBlock.Style>
-                            </TextBlock>
-                        </StackPanel>
-                    </Border>
-                    <Border Style="{StaticResource DownloadStatusPill}">
-                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                            <Ellipse Width="8" Height="8" Margin="0,0,8,0">
-                                <Ellipse.Style>
-                                    <Style TargetType="Ellipse">
-                                        <Setter Property="Fill" Value="{StaticResource SuccessBrush}"/>
-                                        <Style.Triggers>
-                                            <DataTrigger Binding="{Binding DataContext.SettingsVM.FfmpegFound, RelativeSource={RelativeSource AncestorType=Window}}" Value="False">
-                                                <Setter Property="Fill" Value="{StaticResource ErrorBrush}"/>
-                                            </DataTrigger>
-                                        </Style.Triggers>
-                                    </Style>
-                                </Ellipse.Style>
-                            </Ellipse>
-                            <TextBlock>
-                                <TextBlock.Style>
-                                    <Style TargetType="TextBlock" BasedOn="{StaticResource TextCaption}">
-                                        <Setter Property="Text" Value="ffmpeg 已就绪"/>
-                                        <Setter Property="Foreground" Value="{StaticResource SuccessBrush}"/>
-                                        <Style.Triggers>
-                                            <DataTrigger Binding="{Binding DataContext.SettingsVM.FfmpegFound, RelativeSource={RelativeSource AncestorType=Window}}" Value="False">
-                                                <Setter Property="Text" Value="ffmpeg 未就绪"/>
-                                                <Setter Property="Foreground" Value="{StaticResource ErrorBrush}"/>
-                                            </DataTrigger>
-                                        </Style.Triggers>
-                                    </Style>
-                                </TextBlock.Style>
-                            </TextBlock>
-                        </StackPanel>
-                    </Border>
+                    <HeaderedContentControl Header="yt-dlp" Style="{StaticResource ToolStatus}" Margin="0,0,8,0"
+                                            Content="{Binding DataContext.SettingsVM.YtDlpFound, RelativeSource={RelativeSource AncestorType=Window}}"/>
+                    <HeaderedContentControl Header="ffmpeg" Style="{StaticResource ToolStatus}"
+                                            Content="{Binding DataContext.SettingsVM.FfmpegFound, RelativeSource={RelativeSource AncestorType=Window}}"/>
                 </WrapPanel>
             </Grid>
 
@@ -140,30 +112,14 @@
                     <ColumnDefinition Width="0.82*" MinWidth="316"/>
                 </Grid.ColumnDefinitions>
 
-                <Grid Grid.Column="0">
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="16"/>
-                        <RowDefinition Height="*"/>
-                    </Grid.RowDefinitions>
+                <Grid Grid.Column="0"
+                      controls:Tracks.Rows="Auto, 16, *">
                     <Border Grid.Row="0" x:Name="DownloadOptionsPanel" Style="{StaticResource DownloadPanel}" Padding="18">
-                        <Grid>
-                            <Grid.RowDefinitions>
-                                <RowDefinition Height="Auto"/>
-                                <RowDefinition Height="Auto"/>
-                                <RowDefinition Height="Auto"/>
-                                <RowDefinition Height="Auto"/>
-                            </Grid.RowDefinitions>
+                        <Grid controls:Tracks.Rows="Auto, Auto, Auto, Auto">
 
                             <TextBlock Grid.Row="0" Text="视频链接" Style="{StaticResource DownloadFieldLabel}"/>
-                            <Grid Grid.Row="1">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*"/>
-                                    <ColumnDefinition Width="8"/>
-                                    <ColumnDefinition Width="40"/>
-                                    <ColumnDefinition Width="8"/>
-                                    <ColumnDefinition Width="Auto"/>
-                                </Grid.ColumnDefinitions>
+                            <Grid Grid.Row="1"
+                                  controls:Tracks.Columns="*, 8, 40, 8, Auto">
                                 <Grid Grid.Column="0">
                                     <TextBox x:Name="UrlTextBox" Height="42"
                                              AutomationProperties.Name="视频链接或分享文本"
@@ -183,41 +139,19 @@
                                     <TextBlock Text="粘贴链接或分享文本，按 Enter 解析"
                                                Margin="40,0,12,0" VerticalAlignment="Center"
                                                IsHitTestVisible="False" TextTrimming="CharacterEllipsis"
-                                               Foreground="{StaticResource TextMutedBrush}">
-                                        <TextBlock.Style>
-                                            <Style TargetType="TextBlock" BasedOn="{StaticResource TextBody}">
-                                                <Setter Property="Visibility" Value="Collapsed"/>
-                                                <Style.Triggers>
-                                                    <DataTrigger Binding="{Binding Url}" Value="">
-                                                        <Setter Property="Visibility" Value="Visible"/>
-                                                    </DataTrigger>
-                                                    <DataTrigger Binding="{Binding Url}" Value="{x:Null}">
-                                                        <Setter Property="Visibility" Value="Visible"/>
-                                                    </DataTrigger>
-                                                </Style.Triggers>
-                                            </Style>
-                                        </TextBlock.Style>
-                                    </TextBlock>
+                                               Foreground="{StaticResource TextMutedBrush}" Style="{StaticResource TextBody}"
+                                               Visibility="{Binding Url, Converter={StaticResource StringToVisibility}, ConverterParameter=Empty}"/>
                                 </Grid>
-                                <Button Grid.Column="2" Style="{StaticResource DownloadSmallIconButton}"
+                                <Button Content="&#xE77F;"
+                                        Grid.Column="2" Style="{StaticResource DownloadSmallIconButton}"
                                         Command="{Binding PasteUrlCommand}"
                                         ToolTip="从剪贴板粘贴，多条链接自动转到批量列表"
-                                        AutomationProperties.Name="从剪贴板粘贴视频链接">
-                                    <TextBlock Text="&#xE77F;" Style="{StaticResource IconGlyph}"
-                                               FontSize="{StaticResource IconSizeSmall}"/>
-                                </Button>
+                                        AutomationProperties.Name="从剪贴板粘贴视频链接"/>
                                 <Button Grid.Column="4" Height="42" MinWidth="108" Padding="20,4"
                                         Command="{Binding ParseCommand}"
+                                        Style="{StaticResource AccentButton}"
+                                        Visibility="{Binding IsReady, Converter={StaticResource BoolToVisibility}, ConverterParameter=Invert}"
                                         ToolTip="{Binding ParseButtonText}" AutomationProperties.Name="{Binding ParseButtonText}">
-                                    <Button.Style>
-                                        <Style TargetType="Button" BasedOn="{StaticResource AccentButton}">
-                                            <Style.Triggers>
-                                                <DataTrigger Binding="{Binding IsReady}" Value="True">
-                                                    <Setter Property="Visibility" Value="Collapsed"/>
-                                                </DataTrigger>
-                                            </Style.Triggers>
-                                        </Style>
-                                    </Button.Style>
                                     <StackPanel Orientation="Horizontal">
                                         <TextBlock Text="&#xE721;" Style="{StaticResource IconGlyph}"
                                                    FontSize="{StaticResource IconSizeSmall}" Margin="0,0,8,0"/>
@@ -244,14 +178,8 @@
                                        TextWrapping="Wrap"
                                        Visibility="{Binding UrlError, Converter={StaticResource StringToVisibility}}"/>
 
-                            <Grid Grid.Row="3" Margin="0,14,0,0">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*"/>
-                                    <ColumnDefinition Width="12"/>
-                                    <ColumnDefinition Width="*"/>
-                                    <ColumnDefinition Width="12"/>
-                                    <ColumnDefinition Width="*"/>
-                                </Grid.ColumnDefinitions>
+                            <Grid Grid.Row="3" Margin="0,14,0,0"
+                                  controls:Tracks.Columns="*, 12, *, 12, *">
                                 <StackPanel Grid.Column="0">
                                     <TextBlock Text="封装格式" Style="{StaticResource DownloadFieldLabel}"/>
                                     <ComboBox Height="40" Style="{StaticResource DarkComboBox}"
@@ -278,347 +206,262 @@
                     <!-- One progressive workspace: state changes never shift the surrounding controls. -->
                     <Border Grid.Row="2" MinHeight="370"
                             Style="{StaticResource DownloadPanel}" ClipToBounds="True">
-                        <Grid>
-                            <Grid Visibility="{Binding IsIdle, Converter={StaticResource BoolToVisibility}}">
-                                <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center"
-                                            Margin="32" MaxWidth="620">
-                                    <Border Width="60" Height="60" CornerRadius="16"
-                                            Background="{StaticResource BgSurfaceHighBrush}">
-                                        <TextBlock Text="&#xE71B;" Style="{StaticResource IconGlyph}"
-                                                   FontSize="{StaticResource IconSizePreview}"
-                                                   Foreground="{StaticResource TextMutedBrush}"
-                                                   HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                    </Border>
-                                    <TextBlock Text="{Binding IdleHeading}" Margin="0,16,0,0"
-                                               Style="{StaticResource TextSection}"
-                                               HorizontalAlignment="Center"/>
-                                    <TextBlock Text="{Binding IdleHint}"
-                                               Margin="0,8,0,0" MaxWidth="560"
-                                               Style="{StaticResource TextBody}" TextWrapping="Wrap"
-                                               TextAlignment="Center" HorizontalAlignment="Center"/>
-                                    <WrapPanel HorizontalAlignment="Center" Margin="0,16,0,0">
-                                        <Border Style="{StaticResource DownloadChip}"><TextBlock Text="YouTube" Style="{StaticResource TextCaption}"/></Border>
-                                        <Border Style="{StaticResource DownloadChip}"><TextBlock Text="Bilibili" Style="{StaticResource TextCaption}"/></Border>
-                                        <Border Style="{StaticResource DownloadChip}"><TextBlock Text="抖音" Style="{StaticResource TextCaption}"/></Border>
-                                        <Border Style="{StaticResource DownloadChip}"><TextBlock Text="X / Twitter" Style="{StaticResource TextCaption}"/></Border>
-                                        <Border Style="{StaticResource DownloadChip}"><TextBlock Text="TikTok" Style="{StaticResource TextCaption}"/></Border>
-                                        <Border Style="{StaticResource DownloadChip}"><TextBlock Text="m3u8" Style="{StaticResource TextCaption}"/></Border>
-                                    </WrapPanel>
-                                </StackPanel>
-                            </Grid>
-
-                            <StackPanel Visibility="{Binding IsParsing, Converter={StaticResource BoolToVisibility}}"
-                                        HorizontalAlignment="Center" VerticalAlignment="Center">
-                                <Border Width="60" Height="60" CornerRadius="16"
-                                        Background="{DynamicResource AccentContainerBrush}">
-                                    <TextBlock Text="&#xE72C;" Style="{StaticResource IconGlyph}"
-                                               FontSize="{StaticResource IconSizePreview}"
-                                               Foreground="{DynamicResource AccentBrush}"
-                                               HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                </Border>
-                                <TextBlock Text="正在解析媒体信息" Margin="0,16,0,0"
-                                           Style="{StaticResource TextSection}"/>
-                                <TextBlock Text="正在读取标题、封面、时长与可用源流..."
-                                           Margin="0,6,0,0" Style="{StaticResource TextBody}"/>
-                                <ProgressBar Width="220" Height="5" Margin="0,18,0,0"
-                                             IsIndeterminate="True"/>
-                                <Button Content="取消解析" Margin="0,18,0,0" Height="40" Padding="16,4"
-                                        Style="{StaticResource SurfaceButton}" Command="{Binding CancelParseCommand}"/>
-                            </StackPanel>
-
-                            <Grid Margin="22" Visibility="{Binding IsReady, Converter={StaticResource BoolToVisibility}}">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="42*" MinWidth="210"/>
-                                    <ColumnDefinition Width="16"/>
-                                    <ColumnDefinition Width="58*" MinWidth="250"/>
-                                </Grid.ColumnDefinitions>
-                                <Border Grid.Column="0" CornerRadius="10" ClipToBounds="True"
-                                        VerticalAlignment="Top" Height="246"
-                                        Background="{StaticResource BgSurfaceHighestBrush}"
-                                        BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1">
-                                    <Grid>
-                                        <TextBlock Text="&#xE768;" Style="{StaticResource IconGlyph}"
-                                                   FontSize="{StaticResource IconSizeEmptyState}"
-                                                   Foreground="{StaticResource TextDisabledBrush}"
-                                                   HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                        <Image Source="{Binding PreviewThumbnailUrl, Converter={StaticResource OptionalThumbnail}}" Stretch="Uniform"
-                                               RenderOptions.BitmapScalingMode="HighQuality"/>
-                                        <Border HorizontalAlignment="Left" VerticalAlignment="Top"
-                                                Margin="12" Padding="9,4" CornerRadius="12"
-                                                Background="{Binding PreviewPlatform, Converter={StaticResource PlatformToColor}}">
-                                            <TextBlock Text="{Binding PreviewPlatform}"
-                                                       Style="{StaticResource TextCaption}"
-                                                       Foreground="{StaticResource TextPrimaryBrush}"/>
-                                        </Border>
-                                    </Grid>
-                                </Border>
-                                <Grid Grid.Column="2">
-                                    <Grid.RowDefinitions>
-                                        <RowDefinition Height="Auto"/>
-                                        <RowDefinition Height="Auto"/>
-                                        <RowDefinition Height="Auto"/>
-                                        <RowDefinition Height="Auto"/>
-                                    </Grid.RowDefinitions>
-                                    <StackPanel Grid.Row="0">
-                                        <TextBlock Text="保存文件名" Style="{StaticResource DownloadFieldLabel}"/>
-                                        <TextBox Text="{Binding CustomFileName, UpdateSourceTrigger=PropertyChanged}"
-                                                 MinHeight="42" MaxHeight="74"
-                                                 Style="{StaticResource DarkTextBox}"
-                                                 Background="{StaticResource BgInputBrush}"
-                                                 TextWrapping="Wrap"
-                                                 ToolTip="可自定义保存文件名"
-                                                 AutomationProperties.Name="自定义视频名称"/>
+                        <controls:SectionPresenter Section="{Binding PageState}"
+                                                   HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch">
+                            <controls:SectionPresenter.Resources>
+                                <DataTemplate x:Key="Idle">
+                                    <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center"
+                                                Margin="32" MaxWidth="620">
+                                        <ContentControl Template="{StaticResource StatusIcon}" Content="&#xE71B;"
+                                                        Background="{StaticResource BgSurfaceHighBrush}"
+                                                        Foreground="{StaticResource TextMutedBrush}"/>
+                                        <TextBlock Text="{Binding IdleHeading}" Margin="0,16,0,0"
+                                                   Style="{StaticResource TextSection}"
+                                                   HorizontalAlignment="Center"/>
+                                        <TextBlock Text="{Binding IdleHint}"
+                                                   Margin="0,8,0,0" MaxWidth="560"
+                                                   Style="{StaticResource TextBody}" TextWrapping="Wrap"
+                                                   TextAlignment="Center" HorizontalAlignment="Center"/>
+                                        <WrapPanel HorizontalAlignment="Center" Margin="0,16,0,0">
+                                            <Border Style="{StaticResource DownloadChip}"><TextBlock Text="YouTube" Style="{StaticResource TextCaption}"/></Border>
+                                            <Border Style="{StaticResource DownloadChip}"><TextBlock Text="Bilibili" Style="{StaticResource TextCaption}"/></Border>
+                                            <Border Style="{StaticResource DownloadChip}"><TextBlock Text="抖音" Style="{StaticResource TextCaption}"/></Border>
+                                            <Border Style="{StaticResource DownloadChip}"><TextBlock Text="X / Twitter" Style="{StaticResource TextCaption}"/></Border>
+                                            <Border Style="{StaticResource DownloadChip}"><TextBlock Text="TikTok" Style="{StaticResource TextCaption}"/></Border>
+                                            <Border Style="{StaticResource DownloadChip}"><TextBlock Text="m3u8" Style="{StaticResource TextCaption}"/></Border>
+                                        </WrapPanel>
                                     </StackPanel>
-                                    <Grid Grid.Row="1" Margin="0,14,0,0">
+                                </DataTemplate>
+
+                                <DataTemplate x:Key="Parsing">
+                                    <StackPanel
+                                                HorizontalAlignment="Center" VerticalAlignment="Center">
+                                        <ContentControl Template="{StaticResource StatusIcon}" Content="&#xE72C;"
+                                                        Background="{DynamicResource AccentContainerBrush}"
+                                                        Foreground="{DynamicResource AccentBrush}"/>
+                                        <TextBlock Text="正在解析媒体信息" Margin="0,16,0,0"
+                                                   Style="{StaticResource TextSection}"/>
+                                        <TextBlock Text="正在读取标题、封面、时长与可用源流..."
+                                                   Margin="0,6,0,0" Style="{StaticResource TextBody}"/>
+                                        <ProgressBar Width="220" Height="5" Margin="0,18,0,0"
+                                                     IsIndeterminate="True"/>
+                                        <Button Content="取消解析" Margin="0,18,0,0" Height="40" Padding="16,4"
+                                                Style="{StaticResource SurfaceButton}" Command="{Binding CancelParseCommand}"/>
+                                    </StackPanel>
+                                </DataTemplate>
+
+                                <DataTemplate x:Key="Ready">
+                                    <Grid Margin="22">
                                         <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*"/>
-                                            <ColumnDefinition Width="10"/>
-                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="42*" MinWidth="210"/>
+                                            <ColumnDefinition Width="16"/>
+                                            <ColumnDefinition Width="58*" MinWidth="250"/>
                                         </Grid.ColumnDefinitions>
-                                        <Border Grid.Column="0" Padding="12,9" CornerRadius="8"
-                                                Background="{StaticResource BgInputBrush}">
-                                            <StackPanel>
-                                                <TextBlock Text="时长" Style="{StaticResource TextCaption}"/>
-                                                <TextBlock Text="{Binding PreviewDurationText}" Margin="0,3,0,0"
-                                                           Style="{StaticResource TextMono}"
-                                                           Foreground="{StaticResource TextPrimaryBrush}"/>
-                                            </StackPanel>
+                                        <Border Grid.Column="0" CornerRadius="10" ClipToBounds="True"
+                                                VerticalAlignment="Top" Height="246"
+                                                Background="{StaticResource BgSurfaceHighestBrush}"
+                                                BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1">
+                                            <Grid>
+                                                <TextBlock Text="&#xE768;" Style="{StaticResource IconGlyph}"
+                                                           FontSize="{StaticResource IconSizeEmptyState}"
+                                                           Foreground="{StaticResource TextDisabledBrush}"
+                                                           HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                                <Image Source="{Binding PreviewThumbnailUrl, Converter={StaticResource OptionalThumbnail}}" Stretch="Uniform"
+                                                       RenderOptions.BitmapScalingMode="HighQuality"/>
+                                                <Border HorizontalAlignment="Left" VerticalAlignment="Top"
+                                                        Margin="12" Padding="9,4" CornerRadius="12"
+                                                        Background="{Binding PreviewPlatform, Converter={StaticResource PlatformToColor}}">
+                                                    <TextBlock Text="{Binding PreviewPlatform}"
+                                                               Style="{StaticResource TextCaption}"
+                                                               Foreground="{StaticResource TextPrimaryBrush}"/>
+                                                </Border>
+                                            </Grid>
                                         </Border>
-                                        <Border Grid.Column="2" Padding="12,9" CornerRadius="8"
-                                                Background="{StaticResource BgInputBrush}">
-                                            <StackPanel>
-                                                <TextBlock Text="预估大小" Style="{StaticResource TextCaption}"/>
-                                                <TextBlock Text="{Binding PreviewFileSizeText}" Margin="0,3,0,0"
-                                                           Style="{StaticResource TextMono}"
-                                                           Foreground="{StaticResource TextPrimaryBrush}"/>
+                                        <Grid Grid.Column="2"
+                                              controls:Tracks.Rows="Auto, Auto, Auto, Auto">
+                                            <StackPanel Grid.Row="0">
+                                                <TextBlock Text="保存文件名" Style="{StaticResource DownloadFieldLabel}"/>
+                                                <TextBox Text="{Binding CustomFileName, UpdateSourceTrigger=PropertyChanged}"
+                                                         MinHeight="42" MaxHeight="74"
+                                                         Style="{StaticResource DarkTextBox}"
+                                                         Background="{StaticResource BgInputBrush}"
+                                                         TextWrapping="Wrap"
+                                                         ToolTip="可自定义保存文件名"
+                                                         AutomationProperties.Name="自定义视频名称"/>
                                             </StackPanel>
-                                        </Border>
-                                    </Grid>
-                                    <TextBlock Grid.Row="2" Margin="0,14,0,0"
-                                               Text="解析完成，可在右侧调整保存位置和媒体源流。"
-                                               Style="{StaticResource TextCaption}" TextWrapping="Wrap"/>
-                                    <Button Grid.Row="3" HorizontalAlignment="Left" Margin="0,12,0,0"
-                                            Height="36" Padding="14,4" Style="{StaticResource SurfaceButton}"
-                                            Command="{Binding ParseCommand}" Content="重新解析"
-                                            IsEnabled="{Binding CanEditDownloadDestination}"
-                                            ToolTip="重新获取名称、画质和媒体信息"/>
-                                </Grid>
-                            </Grid>
-
-                            <Grid Margin="28" Visibility="{Binding IsScheduled, Converter={StaticResource BoolToVisibility}}">
-                                <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
-                                    <Border Width="60" Height="60" CornerRadius="16"
-                                            Background="{StaticResource BgSurfaceHighBrush}">
-                                        <TextBlock Text="&#xE823;" Style="{StaticResource IconGlyph}"
-                                                   FontSize="{StaticResource IconSizePreview}"
-                                                   Foreground="{StaticResource WarningBrush}"
-                                                   HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                    </Border>
-                                    <TextBlock Text="已加入下载计划" Margin="0,16,0,0"
-                                               Style="{StaticResource TextSection}"/>
-                                    <TextBlock Text="{Binding CurrentTask.DisplayTitle}" Margin="0,6,0,0"
-                                               Style="{StaticResource TextBody}" MaxWidth="620"
-                                               TextTrimming="CharacterEllipsis"/>
-                                    <Border Margin="0,12,0,0" Padding="10,4" CornerRadius="12"
-                                            Background="{StaticResource BgSurfaceHighBrush}">
-                                        <TextBlock Text="{Binding CurrentTask.StatusText}"
-                                                   Style="{StaticResource TextMono}"
-                                                   Foreground="{StaticResource WarningBrush}"/>
-                                    </Border>
-                                    <Button Height="40" Padding="16,4" Margin="0,18,0,0"
-                                            Style="{StaticResource SurfaceButton}"
-                                            Command="{Binding CancelDownloadCommand}"
-                                            Content="取消计划" ToolTip="取消计划下载"
-                                            AutomationProperties.Name="取消计划下载"/>
-                                </StackPanel>
-                            </Grid>
-
-                            <Grid Margin="24" Visibility="{Binding IsDownloadActive, Converter={StaticResource BoolToVisibility}}">
-                                <Grid.RowDefinitions>
-                                    <RowDefinition Height="Auto"/>
-                                    <RowDefinition Height="Auto"/>
-                                    <RowDefinition Height="Auto"/>
-                                </Grid.RowDefinitions>
-                                <Grid Grid.Row="0">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="146"/>
-                                        <ColumnDefinition Width="*"/>
-                                        <ColumnDefinition Width="Auto"/>
-                                    </Grid.ColumnDefinitions>
-                                    <Border Width="130" Height="74" CornerRadius="8" ClipToBounds="True"
-                                            Background="{StaticResource BgSurfaceHighestBrush}"
-                                            HorizontalAlignment="Left">
-                                        <Grid>
-                                            <TextBlock Text="&#xE768;" Style="{StaticResource IconGlyph}"
-                                                       Foreground="{StaticResource TextDisabledBrush}"
-                                                       HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                            <Image Source="{Binding CurrentTask.ThumbnailUrl, Converter={StaticResource OptionalThumbnail}}" Stretch="UniformToFill"
-                                                   RenderOptions.BitmapScalingMode="HighQuality"/>
+                                            <UniformGrid Columns="2" Grid.Row="1" Margin="0,14,0,0">
+                                                <HeaderedContentControl Header="时长" Content="{Binding PreviewDurationText}"
+                                                                        Template="{StaticResource DownloadMetric}" Margin="0,0,6,0"/>
+                                                <HeaderedContentControl Header="预估大小" Content="{Binding PreviewFileSizeText}"
+                                                                        Template="{StaticResource DownloadMetric}" Margin="6,0,0,0"/>
+                                            </UniformGrid>
+                                            <TextBlock Grid.Row="2" Margin="0,14,0,0"
+                                                       Text="解析完成，可在右侧调整保存位置和媒体源流。"
+                                                       Style="{StaticResource TextCaption}" TextWrapping="Wrap"/>
+                                            <Button Grid.Row="3" HorizontalAlignment="Left" Margin="0,12,0,0"
+                                                    Height="36" Padding="14,4" Style="{StaticResource SurfaceButton}"
+                                                    Command="{Binding ParseCommand}" Content="重新解析"
+                                                    IsEnabled="{Binding CanEditDownloadDestination}"
+                                                    ToolTip="重新获取名称、画质和媒体信息"/>
                                         </Grid>
-                                    </Border>
-                                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
-                                        <Border HorizontalAlignment="Left" Padding="9,3" CornerRadius="12"
-                                                Background="{DynamicResource AccentContainerBrush}">
-                                            <TextBlock Text="{Binding CurrentTask.StatusText}"
-                                                       Style="{StaticResource TextCaption}"
-                                                       Foreground="{DynamicResource AccentBrush}"/>
-                                        </Border>
-                                        <TextBlock Text="{Binding CurrentTask.DisplayTitle, FallbackValue='准备中...'}"
-                                                   Margin="0,8,0,0" Style="{StaticResource TextBodyStrong}"
+                                    </Grid>
+                                </DataTemplate>
+
+                                <DataTemplate x:Key="Scheduled">
+                                    <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Margin="28">
+                                        <ContentControl Template="{StaticResource StatusIcon}" Content="&#xE823;"
+                                                        Background="{StaticResource BgSurfaceHighBrush}"
+                                                        Foreground="{StaticResource WarningBrush}"/>
+                                        <TextBlock Text="已加入下载计划" Margin="0,16,0,0"
+                                                   Style="{StaticResource TextSection}"/>
+                                        <TextBlock Text="{Binding CurrentTask.DisplayTitle}" Margin="0,6,0,0"
+                                                   Style="{StaticResource TextBody}" MaxWidth="620"
                                                    TextTrimming="CharacterEllipsis"/>
-                                    </StackPanel>
-                                    <StackPanel Grid.Column="2" Orientation="Horizontal" Margin="10,0,0,0">
-                                        <Button Height="40" Padding="14,4" Margin="0,0,8,0"
-                                                Style="{StaticResource SurfaceButton}"
-                                                Visibility="{Binding CanTogglePause, Converter={StaticResource BoolToVisibility}}"
-                                                Command="{Binding TogglePauseCommand}" Content="{Binding PauseButtonText}"
-                                                ToolTip="{Binding PauseButtonText}" AutomationProperties.Name="{Binding PauseButtonText}"/>
-                                        <Button Height="40" Padding="14,4"
-                                                Style="{StaticResource SurfaceButton}"
-                                                Command="{Binding CancelDownloadCommand}" Content="取消"
-                                                ToolTip="取消当前下载"
-                                                AutomationProperties.Name="取消当前下载"/>
-                                    </StackPanel>
-                                </Grid>
-                                <Grid Grid.Row="1" Margin="0,24,0,0">
-                                    <Grid.RowDefinitions>
-                                        <RowDefinition Height="Auto"/>
-                                        <RowDefinition Height="Auto"/>
-                                    </Grid.RowDefinitions>
-                                    <TextBlock Text="{Binding CurrentTransferText}" Style="{StaticResource TextMono}"
-                                               TextTrimming="CharacterEllipsis" Margin="0,0,74,0"/>
-                                    <TextBlock Text="{Binding CurrentTask.Progress, StringFormat={}{0:F1}%}"
-                                               HorizontalAlignment="Right"
-                                               Style="{StaticResource TextMono}"
-                                               Foreground="{DynamicResource AccentBrush}"/>
-                                    <ProgressBar Grid.Row="1" Height="6" Margin="0,8,0,0" Maximum="100"
-                                                 Style="{StaticResource AccentProgressBar}"
-                                                 Value="{Binding CurrentTask.Progress}"/>
-                                </Grid>
-                                <Grid Grid.Row="2" Margin="0,18,0,0">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*"/>
-                                        <ColumnDefinition Width="12"/>
-                                        <ColumnDefinition Width="*"/>
-                                    </Grid.ColumnDefinitions>
-                                    <Border Grid.Column="0" Padding="14,10" CornerRadius="8"
-                                            Background="{StaticResource BgInputBrush}">
-                                        <StackPanel>
-                                            <TextBlock Text="实时速度" Style="{StaticResource TextCaption}"/>
-                                            <TextBlock Text="{Binding CurrentTask.SpeedText}" Margin="0,3,0,0"
+                                        <Border Margin="0,12,0,0" Padding="10,4" CornerRadius="12"
+                                                Background="{StaticResource BgSurfaceHighBrush}">
+                                            <TextBlock Text="{Binding CurrentTask.StatusText}"
                                                        Style="{StaticResource TextMono}"
-                                                       Foreground="{StaticResource TextPrimaryBrush}"/>
-                                        </StackPanel>
-                                    </Border>
-                                    <Border Grid.Column="2" Padding="14,10" CornerRadius="8"
-                                            Background="{StaticResource BgInputBrush}">
-                                        <StackPanel>
-                                            <TextBlock Text="预计剩余" Style="{StaticResource TextCaption}"/>
-                                            <TextBlock Text="{Binding CurrentTask.EtaText}" Margin="0,3,0,0"
-                                                       Style="{StaticResource TextMono}"
-                                                       Foreground="{StaticResource TextPrimaryBrush}"/>
-                                        </StackPanel>
-                                    </Border>
-                                </Grid>
-                            </Grid>
-
-                            <Grid Margin="28" Visibility="{Binding IsCompleted, Converter={StaticResource BoolToVisibility}}">
-                                <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
-                                    <Border Width="60" Height="60" CornerRadius="16"
-                                            Background="{StaticResource SuccessContainerBrush}">
-                                        <TextBlock Text="&#xE73E;" Style="{StaticResource IconGlyph}"
-                                                   FontSize="{StaticResource IconSizePreview}"
-                                                   Foreground="{StaticResource SuccessBrush}"
-                                                   HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                    </Border>
-                                    <TextBlock Text="下载完成" Margin="0,16,0,0"
-                                               Style="{StaticResource TextSection}"/>
-                                    <TextBlock Text="{Binding CurrentTask.DisplayTitle}" Margin="0,6,0,0"
-                                               Style="{StaticResource TextBody}" MaxWidth="620"
-                                               TextTrimming="CharacterEllipsis"/>
-                                    <TextBlock Text="{Binding CurrentOutputLocationText}" Margin="0,5,0,0"
-                                               Style="{StaticResource TextMono}" MaxWidth="680"
-                                               TextTrimming="CharacterEllipsis"/>
-                                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center"
-                                                Margin="0,18,0,0">
-                                        <Button Height="40" Padding="16,4"
+                                                       Foreground="{StaticResource WarningBrush}"/>
+                                        </Border>
+                                        <Button Height="40" Padding="16,4" Margin="0,18,0,0"
                                                 Style="{StaticResource SurfaceButton}"
-                                                Command="{Binding OpenCurrentFolderCommand}"
-                                                Content="打开文件夹"/>
-                                        <Button Height="40" Padding="16,4" Margin="8,0,0,0"
-                                                Style="{StaticResource AccentButton}"
-                                                Command="{Binding PlayCurrentFileCommand}" Content="播放"/>
+                                                Command="{Binding CancelDownloadCommand}"
+                                                Content="取消计划" ToolTip="取消计划下载"
+                                                AutomationProperties.Name="取消计划下载"/>
                                     </StackPanel>
-                                </StackPanel>
-                            </Grid>
+                                </DataTemplate>
 
-                            <Grid Margin="28" Visibility="{Binding IsFailed, Converter={StaticResource BoolToVisibility}}">
-                                <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center">
-                                    <Border Width="60" Height="60" CornerRadius="16"
-                                            Background="{StaticResource ErrorContainerBrush}">
-                                        <TextBlock Text="&#xEA39;" Style="{StaticResource IconGlyph}"
-                                                   FontSize="{StaticResource IconSizePreview}"
-                                                   Foreground="{StaticResource ErrorBrush}"
-                                                   HorizontalAlignment="Center" VerticalAlignment="Center"/>
-                                    </Border>
-                                    <TextBlock Text="处理失败" Margin="0,16,0,0" HorizontalAlignment="Center"
-                                               Style="{StaticResource TextSection}"/>
-                                    <ScrollViewer MaxHeight="120" Margin="0,8,0,0"
-                                                  VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-                                        <StackPanel MaxWidth="680">
-                                            <TextBlock Text="{Binding ParseErrorMessage}" Style="{StaticResource TextBody}"
-                                                       Visibility="{Binding ParseErrorMessage, Converter={StaticResource StringToVisibility}}"
-                                                       Foreground="{StaticResource ErrorBrush}" TextWrapping="Wrap" TextAlignment="Center"/>
-                                            <TextBlock Text="{Binding CurrentErrorMessage}" Style="{StaticResource TextBody}"
-                                                       Visibility="{Binding CurrentErrorMessage, Converter={StaticResource StringToVisibility}}"
-                                                       Foreground="{StaticResource ErrorBrush}" TextWrapping="Wrap" TextAlignment="Center"/>
+                                <DataTemplate x:Key="Downloading">
+                                    <Grid Margin="24"
+                                          controls:Tracks.Rows="Auto, Auto, Auto">
+                                        <Grid Grid.Row="0"
+                                              controls:Tracks.Columns="146, *, Auto">
+                                            <Border Width="130" Height="74" CornerRadius="8" ClipToBounds="True"
+                                                    Background="{StaticResource BgSurfaceHighestBrush}"
+                                                    HorizontalAlignment="Left">
+                                                <Grid>
+                                                    <TextBlock Text="&#xE768;" Style="{StaticResource IconGlyph}"
+                                                               Foreground="{StaticResource TextDisabledBrush}"
+                                                               HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                                                    <Image Source="{Binding CurrentTask.ThumbnailUrl, Converter={StaticResource OptionalThumbnail}}" Stretch="UniformToFill"
+                                                           RenderOptions.BitmapScalingMode="HighQuality"/>
+                                                </Grid>
+                                            </Border>
+                                            <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                                                <Border HorizontalAlignment="Left" Padding="9,3" CornerRadius="12"
+                                                        Background="{DynamicResource AccentContainerBrush}">
+                                                    <TextBlock Text="{Binding CurrentTask.StatusText}"
+                                                               Style="{StaticResource TextCaption}"
+                                                               Foreground="{DynamicResource AccentBrush}"/>
+                                                </Border>
+                                                <TextBlock Text="{Binding CurrentTask.DisplayTitle, FallbackValue='准备中...'}"
+                                                           Margin="0,8,0,0" Style="{StaticResource TextBodyStrong}"
+                                                           TextTrimming="CharacterEllipsis"/>
+                                            </StackPanel>
+                                            <StackPanel Grid.Column="2" Orientation="Horizontal" Margin="10,0,0,0">
+                                                <Button Height="40" Padding="14,4" Margin="0,0,8,0"
+                                                        Style="{StaticResource SurfaceButton}"
+                                                        Visibility="{Binding CanTogglePause, Converter={StaticResource BoolToVisibility}}"
+                                                        Command="{Binding TogglePauseCommand}" Content="{Binding PauseButtonText}"
+                                                        ToolTip="{Binding PauseButtonText}" AutomationProperties.Name="{Binding PauseButtonText}"/>
+                                                <Button Height="40" Padding="14,4"
+                                                        Style="{StaticResource SurfaceButton}"
+                                                        Command="{Binding CancelDownloadCommand}" Content="取消"
+                                                        ToolTip="取消当前下载"
+                                                        AutomationProperties.Name="取消当前下载"/>
+                                            </StackPanel>
+                                        </Grid>
+                                        <Grid Grid.Row="1" Margin="0,24,0,0"
+                                              controls:Tracks.Rows="Auto, Auto">
+                                            <TextBlock Text="{Binding CurrentTransferText}" Style="{StaticResource TextMono}"
+                                                       TextTrimming="CharacterEllipsis" Margin="0,0,74,0"/>
+                                            <TextBlock Text="{Binding CurrentTask.Progress, StringFormat={}{0:F1}%}"
+                                                       HorizontalAlignment="Right"
+                                                       Style="{StaticResource TextMono}"
+                                                       Foreground="{DynamicResource AccentBrush}"/>
+                                            <ProgressBar Grid.Row="1" Height="6" Margin="0,8,0,0" Maximum="100"
+                                                         Style="{StaticResource AccentProgressBar}"
+                                                         Value="{Binding CurrentTask.Progress}"/>
+                                        </Grid>
+                                        <UniformGrid Columns="2" Grid.Row="2" Margin="0,18,0,0">
+                                            <HeaderedContentControl Header="实时速度" Content="{Binding CurrentTask.SpeedText}"
+                                                                    Template="{StaticResource DownloadMetric}" Margin="0,0,6,0"/>
+                                            <HeaderedContentControl Header="预计剩余" Content="{Binding CurrentTask.EtaText}"
+                                                                    Template="{StaticResource DownloadMetric}" Margin="6,0,0,0"/>
+                                        </UniformGrid>
+                                    </Grid>
+                                </DataTemplate>
+
+                                <DataTemplate x:Key="Completed">
+                                    <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Margin="28">
+                                        <ContentControl Template="{StaticResource StatusIcon}" Content="&#xE73E;"
+                                                        Background="{StaticResource SuccessContainerBrush}"
+                                                        Foreground="{StaticResource SuccessBrush}"/>
+                                        <TextBlock Text="下载完成" Margin="0,16,0,0"
+                                                   Style="{StaticResource TextSection}"/>
+                                        <TextBlock Text="{Binding CurrentTask.DisplayTitle}" Margin="0,6,0,0"
+                                                   Style="{StaticResource TextBody}" MaxWidth="620"
+                                                   TextTrimming="CharacterEllipsis"/>
+                                        <TextBlock Text="{Binding CurrentOutputLocationText}" Margin="0,5,0,0"
+                                                   Style="{StaticResource TextMono}" MaxWidth="680"
+                                                   TextTrimming="CharacterEllipsis"/>
+                                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Center"
+                                                    Margin="0,18,0,0">
+                                            <Button Height="40" Padding="16,4"
+                                                    Style="{StaticResource SurfaceButton}"
+                                                    Command="{Binding OpenCurrentFolderCommand}"
+                                                    Content="打开文件夹"/>
+                                            <Button Height="40" Padding="16,4" Margin="8,0,0,0"
+                                                    Style="{StaticResource AccentButton}"
+                                                    Command="{Binding PlayCurrentFileCommand}" Content="播放"/>
                                         </StackPanel>
-                                    </ScrollViewer>
-                                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center"
-                                                Margin="0,18,0,0">
-                                        <Button Height="40" Padding="16,4"
-                                                Command="{Binding ParseCommand}" Content="重新解析">
-                                            <Button.Style>
-                                                <Style TargetType="Button" BasedOn="{StaticResource SurfaceButton}">
-                                                    <Style.Triggers>
-                                                        <DataTrigger Binding="{Binding IsTaskFailed}" Value="True">
-                                                            <Setter Property="Visibility" Value="Collapsed"/>
-                                                        </DataTrigger>
-                                                    </Style.Triggers>
-                                                </Style>
-                                            </Button.Style>
-                                        </Button>
-                                        <Button Height="40" Padding="16,4" Margin="8,0,0,0"
-                                                Style="{StaticResource AccentButton}"
-                                                Command="{Binding RetryCurrentDownloadCommand}"
-                                                Content="重试下载"
-                                                Visibility="{Binding IsTaskFailed, Converter={StaticResource BoolToVisibility}}"/>
                                     </StackPanel>
-                                </StackPanel>
-                            </Grid>
-                        </Grid>
+                                </DataTemplate>
+
+                                <DataTemplate x:Key="Failed">
+                                    <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Margin="28">
+                                        <ContentControl Template="{StaticResource StatusIcon}" Content="&#xEA39;"
+                                                        Background="{StaticResource ErrorContainerBrush}"
+                                                        Foreground="{StaticResource ErrorBrush}"/>
+                                        <TextBlock Text="处理失败" Margin="0,16,0,0" HorizontalAlignment="Center"
+                                                   Style="{StaticResource TextSection}"/>
+                                        <ScrollViewer MaxHeight="120" Margin="0,8,0,0"
+                                                      VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                                            <StackPanel MaxWidth="680">
+                                                <TextBlock Text="{Binding ParseErrorMessage}" Style="{StaticResource TextBody}"
+                                                           Visibility="{Binding ParseErrorMessage, Converter={StaticResource StringToVisibility}}"
+                                                           Foreground="{StaticResource ErrorBrush}" TextWrapping="Wrap" TextAlignment="Center"/>
+                                                <TextBlock Text="{Binding CurrentErrorMessage}" Style="{StaticResource TextBody}"
+                                                           Visibility="{Binding CurrentErrorMessage, Converter={StaticResource StringToVisibility}}"
+                                                           Foreground="{StaticResource ErrorBrush}" TextWrapping="Wrap" TextAlignment="Center"/>
+                                            </StackPanel>
+                                        </ScrollViewer>
+                                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Center"
+                                                    Margin="0,18,0,0">
+                                            <Button Height="40" Padding="16,4"
+                                                    Command="{Binding ParseCommand}" Content="重新解析"
+                                                    Style="{StaticResource SurfaceButton}"
+                                                    Visibility="{Binding IsTaskFailed, Converter={StaticResource BoolToVisibility}, ConverterParameter=Invert}"/>
+                                            <Button Height="40" Padding="16,4" Margin="8,0,0,0"
+                                                    Style="{StaticResource AccentButton}"
+                                                    Command="{Binding RetryCurrentDownloadCommand}"
+                                                    Content="重试下载"
+                                                    Visibility="{Binding IsTaskFailed, Converter={StaticResource BoolToVisibility}}"/>
+                                        </StackPanel>
+                                    </StackPanel>
+                                </DataTemplate>
+                            </controls:SectionPresenter.Resources>
+                        </controls:SectionPresenter>
                     </Border>
                 </Grid>
 
-                <Grid Grid.Column="2">
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="16"/>
-                        <RowDefinition Height="*"/>
-                    </Grid.RowDefinitions>
+                <Grid Grid.Column="2"
+                      controls:Tracks.Rows="Auto, 16, *">
                     <Border Grid.Row="0" Style="{StaticResource DownloadPanel}">
-                        <Grid>
-                            <Grid.RowDefinitions>
-                                <RowDefinition Height="58"/>
-                                <RowDefinition Height="Auto"/>
-                            </Grid.RowDefinitions>
+                        <Grid controls:Tracks.Rows="58, Auto">
                             <Border Grid.Row="0" BorderBrush="{StaticResource BorderSubtleBrush}"
                                     BorderThickness="0,0,0,1" Padding="18,0">
-                                <Grid>
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*"/>
-                                        <ColumnDefinition Width="Auto"/>
-                                    </Grid.ColumnDefinitions>
+                                <Grid controls:Tracks.Columns="*, Auto">
                                     <TextBlock Grid.Column="0" Text="保存与调度"
                                                Style="{StaticResource TextSection}"
                                                VerticalAlignment="Center"/>
@@ -632,12 +475,7 @@
                                 </Grid>
                             </Border>
                             <StackPanel Grid.Row="1" Margin="18">
-                                <Grid>
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*"/>
-                                        <ColumnDefinition Width="8"/>
-                                        <ColumnDefinition Width="40"/>
-                                    </Grid.ColumnDefinitions>
+                                <Grid controls:Tracks.Columns="*, 8, 40">
                                     <StackPanel Grid.Column="0">
                                         <TextBlock Text="保存位置" Style="{StaticResource DownloadFieldLabel}"/>
                                         <Grid>
@@ -651,29 +489,17 @@
                                             <TextBlock Margin="12,0,32,0" VerticalAlignment="Center"
                                                        Text="{Binding ExistingCollectionFolderPlaceholder}"
                                                        IsHitTestVisible="False" TextTrimming="CharacterEllipsis"
-                                                       ToolTip="{Binding DownloadDirectory}">
-                                                <TextBlock.Style>
-                                                    <Style TargetType="TextBlock" BasedOn="{StaticResource TextBody}">
-                                                        <Setter Property="Visibility" Value="Collapsed"/>
-                                                        <Style.Triggers>
-                                                            <DataTrigger Binding="{Binding SelectedCollectionFolder}" Value="{x:Null}">
-                                                                <Setter Property="Visibility" Value="Visible"/>
-                                                            </DataTrigger>
-                                                        </Style.Triggers>
-                                                    </Style>
-                                                </TextBlock.Style>
-                                            </TextBlock>
+                                                   ToolTip="{Binding DownloadDirectory}" Style="{StaticResource TextBody}"
+                                                   Visibility="{Binding SelectedCollectionFolder, Converter={StaticResource EqualsToVisibilityConverter}}"/>
                                         </Grid>
                                     </StackPanel>
-                                    <Button Grid.Column="2" Style="{StaticResource DownloadSmallIconButton}"
+                                    <Button Content="&#xE8B7;"
+                                            Grid.Column="2" Style="{StaticResource DownloadSmallIconButton}"
                                             VerticalAlignment="Bottom"
                                             Command="{Binding BrowseDirectoryCommand}"
                                             IsEnabled="{Binding CanEditDownloadDestination}"
                                             ToolTip="选择新文件夹作为合集"
-                                            AutomationProperties.Name="选择新文件夹作为合集">
-                                        <TextBlock Text="&#xE8B7;" Style="{StaticResource IconGlyph}"
-                                                   FontSize="{StaticResource IconSizeSmall}"/>
-                                    </Button>
+                                            AutomationProperties.Name="选择新文件夹作为合集"/>
                                 </Grid>
 
                                 <StackPanel Orientation="Horizontal" Margin="0,8,0,0"
@@ -683,15 +509,13 @@
                                             ToolTip="切换为临时下载"
                                             AutomationProperties.Name="切换为临时下载"
                                             Content="临时下载"/>
-                                    <Button Width="34" Height="34" Padding="0" Margin="6,0,0,0"
+                                    <Button Content="&#xE72C;"
+                                            Width="34" Height="34" Padding="0" Margin="6,0,0,0"
                                             Style="{StaticResource ToolbarIconButton}"
                                             Command="{Binding RefreshExistingCollectionFoldersCommand}"
                                             IsEnabled="{Binding CanEditDownloadDestination}"
                                             ToolTip="刷新已有合集"
-                                            AutomationProperties.Name="刷新已有合集">
-                                        <TextBlock Text="&#xE72C;" Style="{StaticResource IconGlyph}"
-                                                   FontSize="{StaticResource IconSizeSmall}"/>
-                                    </Button>
+                                            AutomationProperties.Name="刷新已有合集"/>
                                 </StackPanel>
 
                                 <StackPanel Margin="0,16,0,0">
@@ -714,11 +538,7 @@
                                 <Border Height="1" Margin="0,18,0,16"
                                         Background="{StaticResource BorderSubtleBrush}"/>
 
-                                <Grid>
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*"/>
-                                        <ColumnDefinition Width="Auto"/>
-                                    </Grid.ColumnDefinitions>
+                                <Grid controls:Tracks.Columns="*, Auto">
                                     <StackPanel Grid.Column="0">
                                         <TextBlock Text="定时下载" Style="{StaticResource TextBodyStrong}"/>
                                         <TextBlock Text="在指定时间自动开始" Margin="0,2,0,0"
@@ -743,11 +563,7 @@
 
                                 <Border Margin="0,16,0,0" Padding="12,9" CornerRadius="8"
                                         Background="{StaticResource BgInputBrush}">
-                                    <Grid>
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="*"/>
-                                            <ColumnDefinition Width="Auto"/>
-                                        </Grid.ColumnDefinitions>
+                                    <Grid controls:Tracks.Columns="*, Auto">
                                         <StackPanel Grid.Column="0">
                                             <TextBlock Text="下载连接" Style="{StaticResource TextCaption}"/>
                                             <TextBlock Text="{Binding ConcurrentFragmentsText}" Margin="0,2,0,0"
@@ -768,19 +584,10 @@
                     </Border>
 
                     <Border Grid.Row="2" Style="{StaticResource DownloadPanel}" ClipToBounds="True">
-                        <Grid>
-                            <Grid.RowDefinitions>
-                                <RowDefinition Height="58"/>
-                                <RowDefinition Height="*"/>
-                                <RowDefinition Height="Auto"/>
-                            </Grid.RowDefinitions>
+                        <Grid controls:Tracks.Rows="58, *, Auto">
                             <Border Grid.Row="0" BorderBrush="{StaticResource BorderSubtleBrush}"
                                     BorderThickness="0,0,0,1" Padding="18,0">
-                                <Grid>
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*"/>
-                                        <ColumnDefinition Width="Auto"/>
-                                    </Grid.ColumnDefinitions>
+                                <Grid controls:Tracks.Columns="*, Auto">
                                     <TextBlock Text="最近完成" Style="{StaticResource TextSection}"
                                                VerticalAlignment="Center"/>
                                     <Button Grid.Column="1" Height="34" Padding="8,2"
@@ -799,12 +606,8 @@
                                      ScrollViewer.HorizontalScrollBarVisibility="Disabled">
                                 <ListBox.ItemTemplate>
                                     <DataTemplate>
-                                        <Grid Height="56" Margin="4,0">
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="52"/>
-                                                <ColumnDefinition Width="*"/>
-                                                <ColumnDefinition Width="40"/>
-                                            </Grid.ColumnDefinitions>
+                                        <Grid Height="56" Margin="4,0"
+                                              controls:Tracks.Columns="52, *, 40">
                                             <Border Grid.Column="0" Width="42" Height="34" CornerRadius="6"
                                                     Background="{StaticResource BgSurfaceHighestBrush}"
                                                     ClipToBounds="True">
@@ -817,15 +620,9 @@
                                                            RenderOptions.BitmapScalingMode="HighQuality"/>
                                                 </Grid>
                                             </Border>
-                                            <Grid Grid.Column="1">
-                                                <Grid.ColumnDefinitions>
-                                                    <ColumnDefinition Width="*"/>
-                                                    <ColumnDefinition Width="Auto"/>
-                                                </Grid.ColumnDefinitions>
-                                                <Grid.RowDefinitions>
-                                                    <RowDefinition Height="*"/>
-                                                    <RowDefinition Height="*"/>
-                                                </Grid.RowDefinitions>
+                                            <Grid Grid.Column="1"
+                                                  controls:Tracks.Columns="*, Auto"
+                                                  controls:Tracks.Rows="*, *">
                                                 <TextBlock Grid.Row="0" Grid.ColumnSpan="2" Text="{Binding Title}"
                                                            Style="{StaticResource TextBody}"
                                                            Foreground="{StaticResource TextPrimaryBrush}"
@@ -839,16 +636,14 @@
                                                            Margin="8,0,0,0" Style="{StaticResource TextCaption}"
                                                            VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
                                             </Grid>
-                                            <Button Grid.Column="2" Width="34" Height="34" Padding="0"
+                                            <Button Content="&#xE8B7;"
+                                                    Grid.Column="2" Width="34" Height="34" Padding="0"
                                                     Background="Transparent" BorderThickness="0"
                                                     Style="{StaticResource ToolbarIconButton}"
                                                     Command="{Binding DataContext.HistoryVM.OpenFolderCommand, RelativeSource={RelativeSource AncestorType=Window}}"
                                                     CommandParameter="{Binding AvailableFilePath}"
                                                     ToolTip="打开所在文件夹"
-                                                    AutomationProperties.Name="打开最近下载所在文件夹">
-                                                <TextBlock Text="&#xE8B7;" Style="{StaticResource IconGlyph}"
-                                                           FontSize="{StaticResource IconSizeSmall}"/>
-                                            </Button>
+                                                    AutomationProperties.Name="打开最近下载所在文件夹"/>
                                         </Grid>
                                     </DataTemplate>
                                 </ListBox.ItemTemplate>
@@ -862,12 +657,8 @@
                                           IsExpanded="{Binding IsLogExpanded, Mode=TwoWay}"
                                           Background="Transparent" BorderThickness="0">
                                     <Expander.Header>
-                                        <Grid Height="44">
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="*"/>
-                                                <ColumnDefinition Width="Auto"/>
-                                                <ColumnDefinition Width="Auto"/>
-                                            </Grid.ColumnDefinitions>
+                                        <Grid Height="44"
+                                              controls:Tracks.Columns="*, Auto, Auto">
                                             <TextBlock Grid.Column="0" Style="{StaticResource TextBody}"
                                                        VerticalAlignment="Center">
                                                 <Run Text="运行日志"/>

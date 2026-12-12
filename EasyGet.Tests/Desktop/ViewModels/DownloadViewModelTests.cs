@@ -88,7 +88,13 @@ public class DownloadViewModelTests
             Path.Combine("src", "EasyGet.Desktop", "ViewModels", "Download", "DownloadViewModel.cs")));
 
         Assert.Contains("MaxLogLines", source, StringComparison.Ordinal);
-        Assert.Contains("while (LogLines.Count > MaxLogLines)", source, StringComparison.Ordinal);
+        Assert.Contains("while (_pendingLogLines.Count > MaxLogLines)", source, StringComparison.Ordinal);
+        using var context = CreateDownloadContext();
+        for (int i = 0; i < 250; i++)
+            context.ViewModel.AppendLogLine($"line {i}");
+        context.ViewModel.GetLogTextForCopy();
+        Assert.Equal(200, context.ViewModel.LogLines.Count);
+        Assert.Equal("line 50", context.ViewModel.LogLines[0]);
         Assert.DoesNotContain("LogLines.Count > 200", source, StringComparison.Ordinal);
     }
 
@@ -151,6 +157,46 @@ public class DownloadViewModelTests
         Assert.Equal(2, audioChoices.Count);
         Assert.Equal("140", audioChoices[1].Selector);
         Assert.Contains("AAC", audioChoices[1].DisplayName, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void SourceFormats_UpdateOnceAndKeepSelectionAcrossVideoContainers()
+    {
+        using var context = CreateDownloadContext();
+        var vm = context.ViewModel;
+        var changes = 0;
+        vm.SourceFormatOptions.CollectionChanged += (_, _) => changes++;
+        vm.PreviewInfo = new VideoInfo
+        {
+            AvailableFormats = Enumerable.Range(1, 36)
+                .Select(i => new VideoFormatInfo($"{i}", "mp4", "avc1", "aac", 1920, 1080, 30, 0, 0, 0, ""))
+                .ToArray()
+        };
+        var selected = vm.SourceFormatOptions[5];
+        vm.SelectedSourceFormat = selected;
+        vm.SelectedFormat = "mkv";
+        vm.SelectedFormat = "webm";
+        Assert.Equal(37, vm.SourceFormatOptions.Count);
+        Assert.Equal(selected, vm.SelectedSourceFormat);
+        Assert.Equal(1, changes);
+        vm.SelectedFormat = "m4a (仅音频)";
+        Assert.Equal(2, changes);
+        Assert.Contains("音频", vm.SourceFormatOptions[0].DisplayName);
+    }
+
+    [Fact]
+    public async Task ProviderCancellationWithoutUserActionDoesNotLeaveParsingStuck()
+    {
+        using var context = CreateDownloadContext();
+        var vm = context.ViewModel;
+        vm.Url = "https://example.test/timeout";
+        var request = context.VideoInfoProvider.EnqueuePending();
+        var parsing = vm.ParseCommand.ExecuteAsync(null);
+        request.SetCanceled();
+        await parsing;
+        Assert.True(vm.CanParse);
+        Assert.True(vm.IsFailed);
+        Assert.NotEmpty(vm.ParseErrorMessage);
     }
 
     [Fact]
@@ -712,6 +758,85 @@ public class DownloadViewModelTests
     }
 
     [Fact]
+    public async Task ChangingUrlDuringDirectoryProbeCannotEnqueueOldPreview()
+    {
+        using var root = new TestDirectory();
+        using var history = new HistoryService(root.Path("history.db"));
+        var config = new ConfigService(root.Path("config"));
+        config.Config.DefaultDownloadPath = root.DirectoryPath;
+        using var manager = new DownloadManager(new CompletingDownloadService(), history, config);
+        var provider = new FakeVideoInfoProvider();
+        provider.Enqueue(new VideoInfo { Title = "old" });
+        var probeStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var resume = new ManualResetEventSlim();
+        var preflight = new DownloadPreflightService(_ => true, _ => { }, _ =>
+        {
+            probeStarted.SetResult();
+            return resume.Wait(TimeSpan.FromSeconds(5));
+        }, _ => long.MaxValue);
+        using var vm = new DownloadViewModel(manager, config, provider, preflightService: preflight);
+        vm.Url = "https://example.test/old";
+        await vm.ParseCommand.ExecuteAsync(null);
+        var starting = vm.StartDownloadCommand.ExecuteAsync(null);
+        await probeStarted.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        try
+        {
+            Assert.True(vm.IsPreparingDownload);
+            vm.Url = "https://example.test/new";
+        }
+        finally
+        {
+            resume.Set();
+        }
+        await starting.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Empty(manager.Tasks);
+        Assert.True(vm.IsIdle);
+        Assert.False(vm.IsPreparingDownload);
+        Assert.Null(vm.UrlError);
+    }
+
+    [Fact]
+    public async Task RetryCurrentDownload_IgnoresRemovedTaskInsteadOfClaimingItIsRunning()
+    {
+        using var context = CreateDownloadContext();
+        var vm = context.ViewModel;
+        vm.CurrentTask = new DownloadTask { Status = DownloadStatus.Failed };
+        vm.PageState = DownloadPageState.Failed;
+        await vm.RetryCurrentDownloadCommand.ExecuteAsync(null);
+        Assert.True(vm.IsTaskFailed);
+        Assert.False(vm.IsDownloading);
+    }
+
+    [Fact]
+    public void DisposedPageStopsListeningToPreviouslySelectedTask()
+    {
+        using var context = CreateDownloadContext();
+        var task = new DownloadTask();
+        var vm = context.ViewModel;
+        vm.CurrentTask = task;
+        vm.Dispose();
+        var changes = 0;
+        vm.PropertyChanged += (_, _) => changes++;
+        task.Status = DownloadStatus.Downloading;
+        task.DownloadedSize = 100;
+        Assert.Equal(0, changes);
+    }
+
+    [Fact]
+    public void DisplayedMediaChoicesRoundTripToConfigurationValues()
+    {
+        foreach (var format in MediaOptions.SupportedFormats)
+            Assert.Equal(format, DownloadOptionValues.ParseFormat(DownloadOptionValues.DisplayFormat(format)));
+        foreach (var quality in MediaOptions.SupportedQualities)
+        {
+            Assert.Equal(quality, DownloadOptionValues.ParseQuality(DownloadOptionValues.DisplayQuality(quality)));
+            Assert.Equal(quality, DownloadOptionValues.ParseQuality(DownloadOptionValues.DisplayQuality(quality, true)));
+        }
+        foreach (var subtitle in MediaOptions.SupportedSubtitles)
+            Assert.Equal(subtitle, DownloadOptionValues.ParseSubtitle(DownloadOptionValues.DisplaySubtitle(subtitle)));
+    }
+
+    [Fact]
     public async Task SharedRootChangeDuringPreparation_DoesNotRestoreStalePageDirectory()
     {
         using var root = new TestDirectory();
@@ -862,6 +987,7 @@ public class DownloadViewModelTests
     {
         public void Dispose()
         {
+            ViewModel.Dispose();
             Manager.Dispose();
             HistoryService.Dispose();
             Root.Dispose();

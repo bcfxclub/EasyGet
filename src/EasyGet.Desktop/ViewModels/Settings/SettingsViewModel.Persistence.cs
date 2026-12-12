@@ -1,8 +1,3 @@
-using System.IO;
-using CommunityToolkit.Mvvm.ComponentModel;
-using CommunityToolkit.Mvvm.Input;
-using EasyGet.Models;
-using EasyGet.Services;
 using EasyGet.Services.Cookies;
 
 namespace EasyGet.ViewModels;
@@ -33,42 +28,6 @@ public partial class SettingsViewModel
             c.UseAria2c = UseAria2c;
             c.SmartCookieEnabled = SmartCookieEnabled;
             c.AgentUseLocalSessions = AgentUseLocalSessions;
-
-            var manualCookieContent = CookieContent;
-            var manualCookiePlatform = LegacyCookiePlatform;
-            var selectedCookiePlatform = "";
-            var canPersistManualCookie = false;
-            if (saveIntent == SettingsSaveIntent.Explicit)
-            {
-                selectedCookiePlatform = MediaPlatformResolver.KnownPlatforms
-                    .FirstOrDefault(platform => string.Equals(
-                        platform.StorageKey,
-                        manualCookiePlatform?.Trim(),
-                        StringComparison.Ordinal))
-                    ?.StorageKey ?? "";
-                var cookieContentRequiresPlatform = !string.IsNullOrWhiteSpace(manualCookieContent)
-                                                    && !CookieFileSerializer.HasExplicitDomainRows(manualCookieContent);
-                canPersistManualCookie = !cookieContentRequiresPlatform
-                                         || selectedCookiePlatform.Length > 0;
-                if (!canPersistManualCookie)
-                {
-                    ManualCookieValidationMessage = "请先选择所属平台，再保存 Header 格式 Cookie。";
-                    IsManualCookieMessageSuccess = false;
-                }
-                else if (!string.IsNullOrWhiteSpace(manualCookieContent))
-                {
-                    ManualCookieValidationMessage = "";
-                    IsManualCookieMessageSuccess = false;
-                }
-
-                if (canPersistManualCookie)
-                {
-                    c.CookieContent = manualCookieContent;
-                    c.LegacyCookiePlatform = string.IsNullOrWhiteSpace(c.CookieContent)
-                        ? ""
-                        : selectedCookiePlatform;
-                }
-            }
 
             c.EnableDouyinSpecialEngine = EnableDouyinSpecialEngine;
             c.DouyinMode = DouyinMode;
@@ -108,55 +67,8 @@ public partial class SettingsViewModel
             SyncNormalizedSettings(c);
 
             _downloadManager.UpdateConcurrencyLimit(c.MaxConcurrentDownloads);
-            if (saveIntent == SettingsSaveIntent.Explicit
-                && canPersistManualCookie
-                && !string.IsNullOrWhiteSpace(c.CookieContent))
-            {
-                var savedPlatform = MediaPlatformResolver.KnownPlatforms.FirstOrDefault(platform =>
-                    string.Equals(
-                        platform.StorageKey,
-                        selectedCookiePlatform,
-                        StringComparison.Ordinal));
-                await _configService.CompleteLegacyCookieMigrationAsync(
-                    selectedCookiePlatform,
-                    _cookieVault,
-                    CancellationToken.None);
-                var cookieDraftUnchanged = string.Equals(
-                                               CookieContent,
-                                               manualCookieContent,
-                                               StringComparison.Ordinal)
-                                           && string.Equals(
-                                               LegacyCookiePlatform,
-                                               manualCookiePlatform,
-                                               StringComparison.Ordinal);
-                if (cookieDraftUnchanged)
-                {
-                    _isInitializing = true;
-                    try
-                    {
-                        CookieContent = "";
-                        LegacyCookiePlatform = "";
-                    }
-                    finally
-                    {
-                        _isInitializing = false;
-                    }
-
-                    ManualCookieValidationMessage = "手动 Cookie 已加密保存并按平台隔离。";
-                    ManualCookieStatusText = savedPlatform is null
-                        ? "已加密保存 · 已按域名拆分"
-                        : $"已加密保存 · {savedPlatform.DisplayName}";
-                    IsManualCookieMessageSuccess = true;
-                }
-                else
-                {
-                    ManualCookieValidationMessage = "先前的手动 Cookie 已加密保存，当前修改仍待保存。";
-                    ManualCookieStatusText = string.IsNullOrWhiteSpace(CookieContent)
-                        ? "未配置 Cookie"
-                        : "待加密保存";
-                    IsManualCookieMessageSuccess = false;
-                }
-            }
+            if (saveIntent == SettingsSaveIntent.Explicit)
+                await SaveCookieDraftAsync(c);
 
             if (!await _configService.SaveAsync())
             {
@@ -179,25 +91,20 @@ public partial class SettingsViewModel
 
     private void OnSharedDefaultDownloadPathChanged(string path)
     {
-        void Apply()
-        {
-            var wasInitializing = _isInitializing;
-            _isInitializing = true;
-            try
-            {
-                DefaultDownloadPath = path;
-            }
-            finally
-            {
-                _isInitializing = wasInitializing;
-            }
-        }
-
+        void Apply() => WithoutAutoSave(() => DefaultDownloadPath = path);
         var dispatcher = System.Windows.Application.Current?.Dispatcher;
-        if (dispatcher is null || dispatcher.CheckAccess())
+        if (dispatcher == null || dispatcher.CheckAccess())
             Apply();
         else
             dispatcher.Invoke(Apply);
+    }
+
+    private void WithoutAutoSave(Action update)
+    {
+        var prior = _isInitializing;
+        _isInitializing = true;
+        try { update(); }
+        finally { _isInitializing = prior; }
     }
 
     partial void OnDefaultFormatChanged(string value) => AutoSave();
@@ -269,35 +176,54 @@ public partial class SettingsViewModel
 
     public Task<bool> FlushPendingSaveAsync() => _settingsSaveCoordinator.FlushAsync();
 
-    private void SyncNormalizedSettings(AppConfig config)
-    {
-        var wasInitializing = _isInitializing;
-        _isInitializing = true;
-        try
+    private void SyncNormalizedSettings(AppConfig c)
+        => WithoutAutoSave(() =>
         {
-            // Observable setters already ignore unchanged values. Suppress automatic
-            // persistence once while applying all normalized settings.
-            MaxConcurrentDownloads = config.MaxConcurrentDownloads;
-            ConcurrentFragments = config.ConcurrentFragments;
-            GlobalDownloadRateLimitKilobytesPerSecond = config.GlobalDownloadRateLimitKilobytesPerSecond;
-            CollectionRefreshIntervalHours = config.CollectionRefreshIntervalHours;
-            DouyinMode = config.DouyinMode;
-            DouyinLimit = config.DouyinLimit;
-            DouyinFilenameTemplate = config.DouyinFilenameTemplate;
-            DouyinFolderTemplate = config.DouyinFolderTemplate;
-            DouyinAuthorDirectoryMode = config.DouyinAuthorDirectoryMode;
-            DouyinGroupByMode = config.DouyinGroupByMode;
-            DouyinMaxComments = config.DouyinMaxComments;
-            DouyinCommentPageSize = config.DouyinCommentPageSize;
-            DouyinLiveMaxDurationSeconds = config.DouyinLiveMaxDurationSeconds;
-            DouyinLiveChunkSize = config.DouyinLiveChunkSize;
-            DouyinLiveIdleTimeoutSeconds = config.DouyinLiveIdleTimeoutSeconds;
-            DouyinStartTime = config.DouyinStartTime;
-            DouyinEndTime = config.DouyinEndTime;
-        }
-        finally
-        {
-            _isInitializing = wasInitializing;
-        }
-    }
+            DefaultDownloadPath = c.DefaultDownloadPath;
+            DefaultFormat = c.DefaultFormat;
+            DefaultQuality = DownloadOptionValues.DisplayQuality(c.DefaultQuality);
+            MaxConcurrentDownloads = c.MaxConcurrentDownloads;
+            ConcurrentFragments = c.ConcurrentFragments;
+            GlobalDownloadRateLimitKilobytesPerSecond = c.GlobalDownloadRateLimitKilobytesPerSecond;
+            AutomaticCollectionRefreshEnabled = c.AutomaticCollectionRefreshEnabled;
+            CollectionRefreshIntervalHours = c.CollectionRefreshIntervalHours;
+            UseProxy = c.UseProxy;
+            ProxyAddress = c.ProxyAddress;
+            UseAria2c = c.UseAria2c;
+            SmartCookieEnabled = c.SmartCookieEnabled;
+            AgentUseLocalSessions = c.AgentUseLocalSessions;
+            EnableDouyinSpecialEngine = c.EnableDouyinSpecialEngine;
+            DouyinMode = c.DouyinMode;
+            DouyinLimit = c.DouyinLimit;
+            DouyinFilenameTemplate = c.DouyinFilenameTemplate;
+            DouyinFolderTemplate = c.DouyinFolderTemplate;
+            DouyinAuthorDirectoryMode = c.DouyinAuthorDirectoryMode;
+            DouyinGroupByMode = c.DouyinGroupByMode;
+            DouyinStartTime = c.DouyinStartTime;
+            DouyinEndTime = c.DouyinEndTime;
+            DouyinDownloadPinned = c.DouyinDownloadPinned;
+            DouyinDownloadCover = c.DouyinDownloadCover;
+            DouyinDownloadAvatar = c.DouyinDownloadAvatar;
+            DouyinDownloadMusic = c.DouyinDownloadMusic;
+            DouyinDownloadComments = c.DouyinDownloadComments;
+            DouyinCommentIncludeReplies = c.DouyinCommentIncludeReplies;
+            DouyinMaxComments = c.DouyinMaxComments;
+            DouyinCommentPageSize = c.DouyinCommentPageSize;
+            DouyinDownloadJson = c.DouyinDownloadJson;
+            DouyinEnableDatabase = c.DouyinEnableDatabase;
+            DouyinIncrementalDownload = c.DouyinIncrementalDownload;
+            DouyinEnableBrowserFallback = c.DouyinEnableBrowserFallback;
+            DouyinLiveMaxDurationSeconds = c.DouyinLiveMaxDurationSeconds;
+            DouyinLiveChunkSize = c.DouyinLiveChunkSize;
+            DouyinLiveIdleTimeoutSeconds = c.DouyinLiveIdleTimeoutSeconds;
+            ClipboardMonitoringEnabled = c.ClipboardMonitoringEnabled;
+            PreventSleepDuringDownloads = c.PreventSleepDuringDownloads;
+            MinimizeToTray = c.MinimizeToTray;
+            SystemNotificationsEnabled = c.SystemNotificationsEnabled;
+            AutomaticUpdateChecksEnabled = c.AutomaticUpdateChecksEnabled;
+            SelectedThemeColor = c.ThemeColor;
+            TgApiId = c.TgApiId;
+            TgApiHash = c.TgApiHash;
+            TgPhoneNumber = c.TgPhoneNumber;
+        });
 }

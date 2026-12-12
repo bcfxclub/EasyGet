@@ -12,6 +12,33 @@ namespace EasyGet.Tests;
 public class HttpTransferTests
 {
     [Fact]
+    public async Task SharedStream_HashesOnlyCommittedBytesAndStopsAtRangeBoundary()
+    {
+        using var source = new MemoryStream("beforepayloadtail"u8.ToArray());
+        using var output = new MemoryStream();
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var reported = 0;
+        var written = await HttpTransferStream.CopyAsync(source, output, 3, default,
+            count => reported += count, skip: 6, remaining: 7, contentHash: hash);
+
+        Assert.Equal(7, written);
+        Assert.Equal(written, reported);
+        Assert.Equal(13, source.Position);
+        Assert.Equal("payload"u8.ToArray(), output.ToArray());
+        Assert.Equal(SHA256.HashData("payload"u8), hash.GetHashAndReset());
+    }
+
+    [Fact]
+    public async Task SharedStream_DoesNotCommitBytesBeyondDeclaredLength()
+    {
+        using var source = new MemoryStream("oversize"u8.ToArray());
+        using var output = new MemoryStream();
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            HttpTransferStream.CopyAsync(source, output, 4, default, maxBytes: 5));
+        Assert.Equal("over"u8.ToArray(), output.ToArray());
+    }
+
+    [Fact]
     public async Task Resource_ResumesInterruptedDownloadWithStrongValidator()
     {
         using var root = new TestDirectory();

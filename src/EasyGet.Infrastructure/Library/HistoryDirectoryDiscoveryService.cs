@@ -1,201 +1,98 @@
-using System.IO;
-
 namespace EasyGet.Services;
 
-/// <summary>
-/// Discovers immediate download-root folders plus directories referenced by history.
-/// </summary>
+/// <summary>Discover local folders on a worker. Presentation of the resulting paths requires no I/O.</summary>
 public sealed class HistoryDirectoryDiscoveryService
 {
-    private static readonly StringComparer PathComparer = OperatingSystem.IsWindows()
-        ? StringComparer.OrdinalIgnoreCase
-        : StringComparer.Ordinal;
-
-    public Task<IReadOnlyList<string>> DiscoverAsync(
-        string? rootDirectory,
-        IReadOnlyCollection<string> knownDirectories,
-        CancellationToken cancellationToken = default)
+    private static readonly EnumerationOptions Options = new()
     {
-        var root = rootDirectory ?? "";
+        IgnoreInaccessible = true,
+        AttributesToSkip = FileAttributes.ReparsePoint
+    };
+
+    public Task<IReadOnlyList<string>> DiscoverAsync(string? rootDirectory,
+        IReadOnlyCollection<string> knownDirectories, CancellationToken cancellationToken = default)
+    {
         var known = knownDirectories.ToArray();
-        return Task.Run(
-            () => Discover(root, known, cancellationToken),
-            cancellationToken);
+        return Task.Run(() => Discover(rootDirectory ?? "", known, cancellationToken), cancellationToken);
     }
 
-    internal static IReadOnlyList<string> Discover(
-        string rootDirectory,
-        IEnumerable<string> knownDirectories,
-        CancellationToken cancellationToken = default)
+    internal static IReadOnlyList<string> Discover(string rootDirectory,
+        IEnumerable<string> knownDirectories, CancellationToken cancellationToken = default)
     {
-        var results = new HashSet<string>(PathComparer);
-        var normalizedRoot = NormalizeExistingDirectory(rootDirectory);
-        if (!string.IsNullOrWhiteSpace(normalizedRoot))
+        var results = new HashSet<string>(DownloadDirectories.Comparer);
+        var root = DownloadDirectories.NormalizeOptional(rootDirectory);
+        if (Directory.Exists(root))
         {
             try
             {
-                var options = new EnumerationOptions
-                {
-                    RecurseSubdirectories = false,
-                    IgnoreInaccessible = true,
-                    ReturnSpecialDirectories = false,
-                    AttributesToSkip = FileAttributes.ReparsePoint
-                };
-                foreach (var directory in Directory.EnumerateDirectories(
-                             normalizedRoot,
-                             "*",
-                             options))
+                foreach (var path in Directory.EnumerateDirectories(root, "*", Options))
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    if (IsLikelyDownloadTarget(directory))
-                        AddDirectory(results, directory, normalizedRoot);
+                    if (IsLikelyDownloadTarget(path))
+                        Add(path);
                 }
             }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            catch (Exception ex) when (IsInaccessible(ex))
             {
-                throw;
-            }
-            catch (Exception ex) when (ex is ArgumentException
-                                       or DirectoryNotFoundException
-                                       or IOException
-                                       or NotSupportedException
-                                       or PathTooLongException
-                                       or UnauthorizedAccessException)
-            {
-                // Known history directories below still remain available as a fallback.
+                // A missing directory must not hide known history targets.
             }
         }
 
         foreach (var directory in knownDirectories)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            AddDirectory(results, directory, normalizedRoot);
+            var path = DownloadDirectories.NormalizeOptional(directory);
+            if (!results.Contains(path) && Directory.Exists(path))
+                Add(path);
         }
 
-        return results
-            .OrderBy(path => DescribeDirectory(path, normalizedRoot), StringComparer.CurrentCultureIgnoreCase)
-            .ThenBy(path => path, PathComparer)
-            .ToList();
+        return results.OrderBy(path => DescribeDirectory(path, root), StringComparer.CurrentCultureIgnoreCase)
+            .ThenBy(path => path, DownloadDirectories.Comparer).ToArray();
+
+        void Add(string path)
+        {
+            var name = Path.GetFileName(path);
+            if (PlatformDirectoryPolicy.TryCanonicalizeDirectoryName(name, out var canonical)
+                && !name.Equals(canonical, StringComparison.OrdinalIgnoreCase)
+                && Path.GetDirectoryName(path) is { } parent)
+            {
+                var target = Path.Combine(parent, canonical);
+                if (Directory.Exists(target))
+                    path = target;
+            }
+            if (!DownloadDirectories.Comparer.Equals(root, path))
+                results.Add(path);
+        }
     }
+
+    private static bool IsInaccessible(Exception ex) => ex is ArgumentException or IOException
+        or NotSupportedException or UnauthorizedAccessException;
 
     private static bool IsLikelyDownloadTarget(string directory)
     {
         try
         {
-            var options = new EnumerationOptions
-            {
-                RecurseSubdirectories = false,
-                IgnoreInaccessible = true,
-                ReturnSpecialDirectories = false,
-                AttributesToSkip = FileAttributes.ReparsePoint
-            };
-            if (!Directory.EnumerateDirectories(directory, "*", options).Any())
-                return true;
-
-            return Directory.EnumerateFiles(directory, "*", options)
-                .Any(filePath =>
+            return !Directory.EnumerateDirectories(directory, "*", Options).Any()
+                || Directory.EnumerateFiles(directory, "*", Options).Any(file =>
                 {
-                    var extension = Path.GetExtension(filePath);
+                    var extension = Path.GetExtension(file);
                     return MediaFileClassifier.IsPreviewExtension(extension)
-                           || MediaFileClassifier.IsFfmpegThumbnailExtension(extension);
+                        || MediaFileClassifier.IsFfmpegThumbnailExtension(extension);
                 });
         }
-        catch (Exception ex) when (ex is ArgumentException
-                                   or DirectoryNotFoundException
-                                   or IOException
-                                   or NotSupportedException
-                                   or PathTooLongException
-                                   or UnauthorizedAccessException)
-        {
-            return false;
-        }
+        catch (Exception ex) when (IsInaccessible(ex)) { return false; }
     }
 
-    internal static string DescribeDirectory(string directory, string? rootDirectory)
-    {
-        var normalizedDirectory = NormalizeExistingDirectory(directory);
-        var normalizedRoot = NormalizeExistingDirectory(rootDirectory);
-        if (string.IsNullOrWhiteSpace(normalizedDirectory))
-            return "本地文件夹";
-        if (string.IsNullOrWhiteSpace(normalizedRoot)
-            || !IsWithinRoot(normalizedDirectory, normalizedRoot))
-        {
-            return normalizedDirectory;
-        }
-
-        var relative = Path.GetRelativePath(normalizedRoot, normalizedDirectory);
-        return string.IsNullOrWhiteSpace(relative) || relative == "."
-            ? Path.GetFileName(normalizedDirectory) is { Length: > 0 } rootName
-                ? rootName
-                : normalizedDirectory
-            : relative;
-    }
-
-    private static void AddDirectory(
-        ISet<string> results,
-        string? directory,
-        string normalizedRoot)
-    {
-        var normalized = NormalizeExistingDirectory(directory);
-        normalized = ResolveExistingCanonicalPlatformDirectory(normalized);
-        if (string.IsNullOrWhiteSpace(normalized)
-            || (!string.IsNullOrWhiteSpace(normalizedRoot)
-                && PathComparer.Equals(normalized, normalizedRoot)))
-        {
-            return;
-        }
-
-        results.Add(normalized);
-    }
-
-    private static string ResolveExistingCanonicalPlatformDirectory(string directory)
-    {
-        if (string.IsNullOrWhiteSpace(directory)
-            || !PlatformDirectoryPolicy.TryCanonicalizeDirectoryName(
-                Path.GetFileName(directory),
-                out var canonicalFolder)
-            || string.Equals(
-                Path.GetFileName(directory),
-                canonicalFolder,
-                StringComparison.OrdinalIgnoreCase))
-        {
-            return directory;
-        }
-
-        var parent = Path.GetDirectoryName(directory);
-        if (string.IsNullOrWhiteSpace(parent))
-            return directory;
-
-        var canonical = NormalizeExistingDirectory(Path.Combine(parent, canonicalFolder));
-        return canonical.Length > 0 ? canonical : directory;
-    }
-
-    private static string NormalizeExistingDirectory(string? directory)
+    internal static string DescribeDirectory(string directory, string? root)
     {
         if (string.IsNullOrWhiteSpace(directory))
-            return "";
-
-        try
-        {
-            var fullPath = Path.TrimEndingDirectorySeparator(
-                Path.GetFullPath(directory.Trim()));
-            return Directory.Exists(fullPath) ? fullPath : "";
-        }
-        catch (Exception ex) when (ex is ArgumentException
-                                   or IOException
-                                   or NotSupportedException
-                                   or PathTooLongException
-                                   or UnauthorizedAccessException)
-        {
-            return "";
-        }
-    }
-
-    private static bool IsWithinRoot(string path, string root)
-    {
-        var relative = Path.GetRelativePath(root, path);
-        return relative != ".."
-               && !relative.StartsWith($"..{Path.DirectorySeparatorChar}", StringComparison.Ordinal)
-               && !Path.IsPathRooted(relative);
+            return "本地文件夹";
+        if (string.IsNullOrWhiteSpace(root))
+            return directory;
+        var relative = Path.GetRelativePath(root, directory);
+        if (relative == ".." || relative.StartsWith($"..{Path.DirectorySeparatorChar}", StringComparison.Ordinal)
+            || Path.IsPathRooted(relative))
+            return directory;
+        return relative == "." && Path.GetFileName(directory) is { Length: > 0 } leaf ? leaf : relative;
     }
 }

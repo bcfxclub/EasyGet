@@ -1,9 +1,3 @@
-using System.Collections.Generic;
-using System.IO;
-using CommunityToolkit.Mvvm.ComponentModel;
-using CommunityToolkit.Mvvm.Input;
-using EasyGet.Models;
-using EasyGet.Services;
 using EasyGet.Services.Cookies;
 
 namespace EasyGet.ViewModels;
@@ -237,76 +231,18 @@ public partial class SettingsViewModel : ObservableObject
     {
         var c = _configService.Config;
 
-        _isInitializing = true;
-        try
+        SyncNormalizedSettings(c);
+        WithoutAutoSave(() =>
         {
-            DefaultDownloadPath = c.DefaultDownloadPath;
-            DefaultFormat = c.DefaultFormat;
-            DefaultQuality = c.DefaultQuality switch
-            {
-                "best" => "最高画质",
-                "2160" => "2160p",
-                "1080" => "1080p",
-                "720" => "720p",
-                "480" => "480p",
-                _ => "最高画质"
-            };
-            MaxConcurrentDownloads = c.MaxConcurrentDownloads;
-            ConcurrentFragments = c.ConcurrentFragments;
-            GlobalDownloadRateLimitKilobytesPerSecond = c.GlobalDownloadRateLimitKilobytesPerSecond;
-            AutomaticCollectionRefreshEnabled = c.AutomaticCollectionRefreshEnabled;
-            CollectionRefreshIntervalHours = c.CollectionRefreshIntervalHours;
-            UseProxy = c.UseProxy;
-            ProxyAddress = c.ProxyAddress;
-            UseAria2c = c.UseAria2c;
             CookieContent = c.CookieContent;
-            SmartCookieEnabled = c.SmartCookieEnabled;
-            AgentUseLocalSessions = c.AgentUseLocalSessions;
             LegacyCookiePlatform = c.LegacyCookiePlatform;
             ManualCookieStatusText = string.IsNullOrWhiteSpace(c.CookieContent)
                 ? "未配置 Cookie"
                 : "待选择平台并加密保存";
             IsManualCookieMessageSuccess = false;
-            EnableDouyinSpecialEngine = c.EnableDouyinSpecialEngine;
-            DouyinMode = c.DouyinMode;
-            DouyinLimit = c.DouyinLimit;
-            DouyinFilenameTemplate = c.DouyinFilenameTemplate;
-            DouyinFolderTemplate = c.DouyinFolderTemplate;
-            DouyinAuthorDirectoryMode = c.DouyinAuthorDirectoryMode;
-            DouyinGroupByMode = c.DouyinGroupByMode;
-            DouyinStartTime = c.DouyinStartTime;
-            DouyinEndTime = c.DouyinEndTime;
-            DouyinDownloadPinned = c.DouyinDownloadPinned;
-            DouyinDownloadCover = c.DouyinDownloadCover;
-            DouyinDownloadAvatar = c.DouyinDownloadAvatar;
-            DouyinDownloadMusic = c.DouyinDownloadMusic;
-            DouyinDownloadComments = c.DouyinDownloadComments;
-            DouyinCommentIncludeReplies = c.DouyinCommentIncludeReplies;
-            DouyinMaxComments = c.DouyinMaxComments;
-            DouyinCommentPageSize = c.DouyinCommentPageSize;
-            DouyinDownloadJson = c.DouyinDownloadJson;
-            DouyinEnableDatabase = c.DouyinEnableDatabase;
-            DouyinIncrementalDownload = c.DouyinIncrementalDownload;
-            DouyinEnableBrowserFallback = c.DouyinEnableBrowserFallback;
-            DouyinLiveMaxDurationSeconds = c.DouyinLiveMaxDurationSeconds;
-            DouyinLiveChunkSize = c.DouyinLiveChunkSize;
-            DouyinLiveIdleTimeoutSeconds = c.DouyinLiveIdleTimeoutSeconds;
-            ClipboardMonitoringEnabled = c.ClipboardMonitoringEnabled;
-            PreventSleepDuringDownloads = c.PreventSleepDuringDownloads;
-            MinimizeToTray = c.MinimizeToTray;
-            SystemNotificationsEnabled = c.SystemNotificationsEnabled;
-            AutomaticUpdateChecksEnabled = c.AutomaticUpdateChecksEnabled;
-            SelectedThemeColor = c.ThemeColor;
-            TgApiId = c.TgApiId;
-            TgApiHash = c.TgApiHash;
-            TgPhoneNumber = c.TgPhoneNumber;
             AppVersionText = $"v{_appUpdateService.CurrentVersion}";
             AppRuntimeText = _appUpdateService.RuntimeDescription;
-        }
-        finally
-        {
-            _isInitializing = false;
-        }
+        });
 
         RefreshEnvironmentStatus();
         _ = RefreshTgStatusAsync();

@@ -3,30 +3,24 @@ using System.Threading.Channels;
 namespace EasyGet.Services;
 
 /// <summary>Bounds pending metadata requests independently from the download concurrency limit.</summary>
-internal sealed class MetadataQueue : IDisposable
+internal sealed class MetadataQueue(Func<DownloadAttempt, Task> resolve, Action<DownloadAttempt, string> onError) : IDisposable
 {
     private const int WorkerCount = 4;
     private readonly Channel<DownloadAttempt> _channel = Channel.CreateBounded<DownloadAttempt>(128);
-    private readonly Func<DownloadAttempt, Task> _resolve;
-    private readonly Action<DownloadAttempt, string> _onError;
-    private readonly Task[] _workers;
-
-    public MetadataQueue(Func<DownloadAttempt, Task> resolve, Action<DownloadAttempt, string> onError)
-    {
-        _resolve = resolve;
-        _onError = onError;
-        _workers = Enumerable.Range(0, WorkerCount).Select(_ => Task.Run(ProcessAsync)).ToArray();
-    }
+    private int _started;
 
     public async Task SubmitAsync(DownloadAttempt attempt)
     {
         try
         {
+            if (Interlocked.Exchange(ref _started, 1) == 0)
+                for (int i = 0; i < WorkerCount; i++)
+                    _ = Task.Run(ProcessAsync);
             await _channel.Writer.WriteAsync(attempt, attempt.Token);
         }
         catch (Exception)
         {
-            _onError(attempt, "加入解析队列失败，请重试");
+            onError(attempt, "加入解析队列失败，请重试");
         }
     }
 
@@ -36,11 +30,11 @@ internal sealed class MetadataQueue : IDisposable
         {
             try
             {
-                await _resolve(attempt);
+                await resolve(attempt);
             }
             catch (Exception)
             {
-                _onError(attempt, "解析失败，请检查链接、网络或登录状态后重试");
+                onError(attempt, "解析失败，请检查链接、网络或登录状态后重试");
             }
         }
     }

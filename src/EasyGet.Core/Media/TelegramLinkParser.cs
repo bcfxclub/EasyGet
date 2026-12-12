@@ -1,5 +1,3 @@
-using System;
-using System.Collections.Generic;
 using System.Globalization;
 
 namespace EasyGet.Services;
@@ -11,152 +9,72 @@ namespace EasyGet.Services;
 internal static class TelegramLinkParser
 {
     public static (string chatTarget, int startId, int? endId)? Parse(string? link)
-    {
-        if (string.IsNullOrWhiteSpace(link)
-            || link.Contains('\\')
-            || !Uri.TryCreate(link.Trim(), UriKind.Absolute, out var uri)
-            || !TryParseQuery(uri, out var query)
-            // Comments belong to a different discussion group. Treating the channel's
-            // post ID as the download target would silently fetch the wrong message.
-            || query.ContainsKey("comment"))
-        {
-            return null;
-        }
-
-        return ParseMessageLink(uri, query);
-    }
+        => Uri.TryCreate(link, UriKind.Absolute, out var uri) ? ParseMessage(uri, out _) : null;
 
     public static bool IsTelegramMessageLinkWithComment(string? link)
     {
-        if (string.IsNullOrWhiteSpace(link)
-            || link.Contains('\\')
-            || !Uri.TryCreate(link.Trim(), UriKind.Absolute, out var uri)
+        if (!Uri.TryCreate(link, UriKind.Absolute, out var uri))
+            return false;
+        ParseMessage(uri, out var comment);
+        return comment;
+    }
+
+    internal static (string chatTarget, int startId, int? endId)? ParseMessage(Uri uri, out bool comment)
+    {
+        comment = false;
+        // Do not split arbitrary websites' signed query strings as Telegram parameters.
+        var deepLink = uri.Scheme == "tg";
+        if (!deepLink && (uri.Scheme is not ("http" or "https")
+            || uri.Host is not ("t.me" or "www.t.me" or "telegram.me" or "www.telegram.me")))
+            return null;
+        if (uri.OriginalString.Contains('\\') || uri.UserInfo.Length != 0 || !uri.IsDefaultPort
             || !TryParseQuery(uri, out var query)
-            || !query.Remove("comment"))
-        {
-            return false;
-        }
-
-        // Apply the same host/path/message validation with only comment removed.
-        // An unrelated website's comment parameter must not change its download route.
-        return ParseMessageLink(uri, query) is not null;
-    }
-
-    private static (string chatTarget, int startId, int? endId)? ParseMessageLink(
-        Uri uri,
-        Dictionary<string, string> query)
-    {
-        if (!string.IsNullOrEmpty(uri.UserInfo)
-            || !uri.IsDefaultPort
             || (query.TryGetValue("thread", out var thread) && !TryParsePositiveInt(thread, out _)))
-        {
-            return null;
-        }
-
-        if (uri.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
-            || uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
-        {
-            return ParseHttpLink(uri);
-        }
-
-        return uri.Scheme.Equals("tg", StringComparison.OrdinalIgnoreCase)
-            ? ParseTgLink(uri, query)
-            : null;
-    }
-
-    private static (string chatTarget, int startId, int? endId)? ParseHttpLink(Uri uri)
-    {
-        if (!IsTelegramHost(uri.Host))
             return null;
 
-        var path = uri.AbsolutePath;
-        // Remove one conventional trailing slash without accepting empty path segments.
-        if (path.EndsWith('/'))
-            path = path[..^1];
-        var segments = path.Split('/');
-        if (segments.Length < 3 || segments[0].Length != 0)
-            return null;
-
-        if (segments[1].Equals("c", StringComparison.OrdinalIgnoreCase))
+        string? target;
+        string? post;
+        if (deepLink)
         {
-            if (segments.Length is not (4 or 5)
-                || !TryBuildPrivateChatTarget(segments[2], out var target)
-                || (segments.Length == 5 && !TryParsePositiveInt(segments[3], out _))
-                || !TryParseMessageRange(segments[^1], out var startId, out var endId))
-            {
+            if (uri.AbsolutePath is not ("" or "/") || !query.TryGetValue("post", out post))
                 return null;
-            }
-
-            return (target, startId, endId);
-        }
-
-        // Public web previews add /s/ before the username.
-        var usernameIndex = segments[1].Equals("s", StringComparison.OrdinalIgnoreCase) ? 2 : 1;
-        var messageIndex = usernameIndex + 1;
-        var hasTopic = segments.Length == usernameIndex + 3;
-        if ((segments.Length != usernameIndex + 2 && !hasTopic)
-            || !IsTelegramUsername(segments[usernameIndex])
-            || (hasTopic && !TryParsePositiveInt(segments[messageIndex], out _))
-            || !TryParseMessageRange(segments[^1], out var publicStartId, out var publicEndId))
-        {
-            return null;
-        }
-
-        return (segments[usernameIndex], publicStartId, publicEndId);
-    }
-
-    private static (string chatTarget, int startId, int? endId)? ParseTgLink(
-        Uri uri,
-        Dictionary<string, string> query)
-    {
-        if (uri.AbsolutePath is not ("" or "/")
-            || !query.TryGetValue("post", out var post)
-            || !TryParseMessageRange(post, out var startId, out var endId))
-        {
-            return null;
-        }
-
-        if (uri.Host.Equals("resolve", StringComparison.OrdinalIgnoreCase)
-            && query.TryGetValue("domain", out var username)
-            && IsTelegramUsername(username))
-        {
-            return (username, startId, endId);
-        }
-
-        // privatepost is Telegram's official scheme; retain EasyGet's legacy private alias.
-        if ((uri.Host.Equals("privatepost", StringComparison.OrdinalIgnoreCase)
-                || uri.Host.Equals("private", StringComparison.OrdinalIgnoreCase))
-            && query.TryGetValue("channel", out var channel)
-            && TryBuildPrivateChatTarget(channel, out var target))
-        {
-            return (target, startId, endId);
-        }
-
-        return null;
-    }
-
-    private static bool IsTelegramHost(string host) =>
-        host.Equals("t.me", StringComparison.OrdinalIgnoreCase)
-        || host.Equals("www.t.me", StringComparison.OrdinalIgnoreCase)
-        || host.Equals("telegram.me", StringComparison.OrdinalIgnoreCase)
-        || host.Equals("www.telegram.me", StringComparison.OrdinalIgnoreCase);
-
-    private static bool IsTelegramUsername(string value)
-    {
-        if (value.Length == 0 || ReservedPaths.Contains(value))
-            return false;
-
-        foreach (var character in value)
-        {
-            if (character is not (>= 'a' and <= 'z' or >= 'A' and <= 'Z'
-                or >= '0' and <= '9' or '_'))
+            target = uri.Host switch
             {
-                return false;
-            }
+                "resolve" => User(query.GetValueOrDefault("domain")),
+                "privatepost" or "private" => Channel(query.GetValueOrDefault("channel")),
+                _ => null
+            };
+        }
+        else
+        {
+            // Preserve empty internal segments. Only a single trailing slash is optional.
+            var path = uri.AbsolutePath;
+            var segments = (path.EndsWith('/') ? path[..^1] : path).Split('/');
+            if (segments.Length < 3)
+                return null;
+            var prefix = segments[1].ToLowerInvariant();
+            var nameIndex = prefix is "s" or "c" ? 2 : 1;
+            var count = segments.Length - nameIndex;
+            if (count is not (2 or 3) || (count == 3 && !TryParsePositiveInt(segments[^2], out _)))
+                return null;
+            target = prefix == "c" ? Channel(segments[2]) : User(segments[nameIndex]);
+            post = segments[^1];
         }
 
-        return true;
+        if (target is null || !TryParseMessageRange(post, out var first, out var last))
+            return null;
+
+        // Comments are separate messages in a discussion group. Never download their parent.
+        comment = query.ContainsKey("comment");
+        return comment ? null : (target, first, last);
     }
+
+    private static string? Channel(string? id)
+        => id != null && TryBuildPrivateChatTarget(id, out var target) ? target : null;
+
+    private static string? User(string? name)
+        => !string.IsNullOrEmpty(name) && !ReservedPaths.Contains(name)
+            && name.All(c => char.IsAsciiLetterOrDigit(c) || c == '_') ? name : null;
 
     // These paths invoke Telegram actions, even when their argument happens to be numeric.
     private static readonly HashSet<string> ReservedPaths = new(StringComparer.OrdinalIgnoreCase)
@@ -211,16 +129,7 @@ internal static class TelegramLinkParser
     }
 
     private static bool ContainsOnlyAsciiDigits(string value)
-    {
-        if (value.Length == 0)
-            return false;
-        foreach (var character in value)
-        {
-            if (character is < '0' or > '9')
-                return false;
-        }
-        return true;
-    }
+        => value.Length != 0 && !value.AsSpan().ContainsAnyExceptInRange('0', '9');
 
     private static bool TryParseQuery(Uri uri, out Dictionary<string, string> query)
     {

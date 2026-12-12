@@ -4,60 +4,36 @@ namespace EasyGet.Services;
 
 internal static partial class ShareUrlExtractor
 {
-    public static string? Extract(string input)
-    {
-        if (string.IsNullOrWhiteSpace(input))
-            return null;
-
-        var urlMatch = UrlRegex().Match(input);
-        return urlMatch.Success ? TrimTrailingSharePunctuation(urlMatch.Value) : null;
-    }
+    public static string? Extract(string input) => EnumerateValidUrls(input).FirstOrDefault();
 
     // Keep the original URL (including signed query strings) instead of serializing Uri.
     public static IEnumerable<string> EnumerateValidUrls(string? input)
     {
         if (string.IsNullOrWhiteSpace(input))
             yield break;
-
-        foreach (Match match in UrlRegex().Matches(input))
-        {
-            var url = TrimTrailingSharePunctuation(match.Value);
-            if (Uri.TryCreate(url, UriKind.Absolute, out var uri)
-                && (uri.Scheme is "https" or "http" || TelegramLinkParser.Parse(url) is not null))
-            {
-                yield return url;
-            }
-        }
+        var offset = 0;
+        while (Next(input, ref offset) is { } url)
+            yield return url;
     }
 
-    private static string TrimTrailingSharePunctuation(string url)
+    // ValueMatch is stack-only. The common one-link case needs neither a Match nor a result array.
+    internal static string? Next(string input, ref int offset)
     {
-        return url.TrimEnd(
-            ',',
-            '.',
-            ';',
-            ':',
-            ')',
-            ']',
-            '}',
-            '>',
-            '!',
-            '?',
-            '"',
-            '\'',
-            '，',
-            '。',
-            '、',
-            '；',
-            '：',
-            '）',
-            '】',
-            '》',
-            '！',
-            '？',
-            '”',
-            '’');
+        if (offset >= input.Length)
+            return null;
+        foreach (var match in UrlRegex().EnumerateMatches(input, offset))
+        {
+            offset = match.Index + match.Length;
+            var url = input.Substring(match.Index, match.Length).TrimEnd(TrailingPunctuation);
+            if (Uri.TryCreate(url, UriKind.Absolute, out var uri) &&
+                (uri.Scheme is "https" or "http" || TelegramLinkParser.ParseMessage(uri, out _) != null))
+                return url;
+        }
+        offset = input.Length;
+        return null;
     }
+
+    private static readonly char[] TrailingPunctuation = ",.;:)]}>!?\"'，。、；：）】》！？”’".ToCharArray();
 
     [GeneratedRegex(
         @"(?:https?://|tg://(?:resolve|privatepost|private)(?=[/?#]))(?:(?![,;](?:https?|tg)://)[^\s\u4e00-\u9fff，。；、｜|<>“”])+",

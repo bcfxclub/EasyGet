@@ -1,9 +1,3 @@
-using System.IO;
-using CommunityToolkit.Mvvm.ComponentModel;
-using CommunityToolkit.Mvvm.Input;
-using EasyGet.Models;
-using EasyGet.Services;
-
 namespace EasyGet.ViewModels;
 
 public partial class SettingsViewModel
@@ -139,37 +133,22 @@ public partial class SettingsViewModel
     }
 
     [RelayCommand]
-    private async Task UpdateYtDlp()
-    {
-        IsUpdatingYtDlp = true;
-        UpdateStatusMessage = "";
-        try
-        {
-            await _envService.UpdateYtDlpAsync(new Progress<string>(s => UpdateStatusMessage = s));
-            RefreshEnvironmentStatus();
-            RefreshToolUpdateAvailability();
-        }
-        finally
-        {
-            IsUpdatingYtDlp = false;
-        }
-    }
+    private Task UpdateYtDlp() => UpdateTool(value => IsUpdatingYtDlp = value, _envService.UpdateYtDlpAsync);
 
     [RelayCommand]
-    private async Task UpdateFfmpeg()
+    private Task UpdateFfmpeg() => UpdateTool(value => IsUpdatingFfmpeg = value, _envService.UpdateFfmpegAsync);
+
+    private async Task UpdateTool(Action<bool> setBusy, Func<IProgress<string>, CancellationToken, Task<bool>> update)
     {
-        IsUpdatingFfmpeg = true;
+        setBusy(true);
         UpdateStatusMessage = "";
         try
         {
-            await _envService.UpdateFfmpegAsync(new Progress<string>(s => UpdateStatusMessage = s));
+            await update(new Progress<string>(s => UpdateStatusMessage = s), CancellationToken.None);
             RefreshEnvironmentStatus();
             RefreshToolUpdateAvailability();
         }
-        finally
-        {
-            IsUpdatingFfmpeg = false;
-        }
+        finally { setBusy(false); }
     }
 
     partial void OnYtDlpFoundChanged(bool value) => NotifyEnvironmentActionStateChanged();
@@ -194,14 +173,11 @@ public partial class SettingsViewModel
         OnPropertyChanged(nameof(CanUpdateFfmpeg));
     }
 
-    private void RefreshInstallStatusStage()
-    {
-        InstallStatusStage = DescribeInstallStatusStage(InstallStatusMessage, IsInstallingTools);
-    }
+    private void RefreshInstallStatusStage() => InstallStatusStage = DescribeInstallStatusStage(InstallStatusMessage, IsInstallingTools);
 
     private async Task CheckToolUpdatesCoreAsync(bool force)
     {
-        if (IsCheckingToolUpdates || IsInstallingTools || IsUpdatingYtDlp || IsUpdatingFfmpeg || IsCheckingEnv)
+        if (IsCheckingToolUpdates || !CanCheckEnvironment)
             return;
         if (!force
             && _lastToolUpdateCheckUtc is { } last

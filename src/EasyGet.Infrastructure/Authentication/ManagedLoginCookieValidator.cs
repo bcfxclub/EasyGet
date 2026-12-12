@@ -36,26 +36,9 @@ internal static class ManagedLoginCookieValidator
     {
         ArgumentNullException.ThrowIfNull(platform);
         ArgumentNullException.ThrowIfNull(cookies);
-        if (cookies.Count == 0)
-            return false;
-
         var nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-        foreach (var cookie in cookies)
-        {
-            if (string.IsNullOrEmpty(cookie.Value)
-                || !IsAuthenticatedCookieMetadata(
-                    platform,
-                    cookie.Domain,
-                    cookie.Name,
-                    cookie.ExpiresUnix,
-                    nowUnix))
-            {
-                continue;
-            }
-            return true;
-        }
-
-        return false;
+        return cookies.Any(cookie => !string.IsNullOrEmpty(cookie.Value) &&
+            IsAuthenticatedCookieMetadata(platform, cookie.Domain, cookie.Name, cookie.ExpiresUnix, nowUnix));
     }
 
     public static bool IsAuthenticatedCookieMetadata(

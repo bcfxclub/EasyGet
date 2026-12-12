@@ -1,24 +1,12 @@
 using System.Diagnostics;
-using EasyGet.Models;
 
 namespace EasyGet.Services;
 
-public sealed class CollectionUpdatesFoundEventArgs : EventArgs
+public sealed class CollectionUpdatesFoundEventArgs(
+    CollectionSubscription subscription, IReadOnlyList<CollectionSubscriptionItem> newItems) : EventArgs
 {
-    public CollectionUpdatesFoundEventArgs(
-        CollectionSubscription subscription,
-        IReadOnlyList<CollectionSubscriptionItem> newItems)
-    {
-        ArgumentNullException.ThrowIfNull(subscription);
-        ArgumentNullException.ThrowIfNull(newItems);
-
-        Subscription = subscription;
-        NewItems = newItems;
-    }
-
-    public CollectionSubscription Subscription { get; }
-
-    public IReadOnlyList<CollectionSubscriptionItem> NewItems { get; }
+    public CollectionSubscription Subscription { get; } = subscription ?? throw new ArgumentNullException(nameof(subscription));
+    public IReadOnlyList<CollectionSubscriptionItem> NewItems { get; } = newItems ?? throw new ArgumentNullException(nameof(newItems));
 }
 
 /// <summary>
@@ -49,20 +37,9 @@ public sealed class CollectionRefreshCoordinator : IDisposable
         IAppSettings configService,
         ISubscriptionScheduleReader historyService,
         CollectionRefreshService refreshService)
-        : this(
-            configService,
-            async cancellationToken =>
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                var subscriptions = await historyService.GetCollectionSubscriptionSchedulesAsync()
-                    .ConfigureAwait(false);
-                cancellationToken.ThrowIfCancellationRequested();
-                return subscriptions;
-            },
-            refreshService.RefreshAsync,
-            () => DateTimeOffset.UtcNow,
-            Task.Delay,
-            DefaultMaxConcurrency)
+        : this(configService,
+            async token => await historyService.GetCollectionSubscriptionSchedulesAsync().WaitAsync(token).ConfigureAwait(false),
+            refreshService.RefreshAsync, () => DateTimeOffset.UtcNow, Task.Delay)
     {
     }
 
@@ -126,22 +103,12 @@ public sealed class CollectionRefreshCoordinator : IDisposable
         if (!subscription.AutoCheckEnabled)
             return false;
 
-        nowUtc = nowUtc.ToUniversalTime();
-        if (subscription.NextCheckUtc is { } nextCheckUtc
-            && subscription.CheckInterval == configuredInterval)
-        {
-            return nextCheckUtc.ToUniversalTime() <= nowUtc;
-        }
+        if (subscription.NextCheckUtc is { } next && subscription.CheckInterval == configuredInterval)
+            return next <= nowUtc;
 
-        var lastAttemptUtc = subscription.LastAttemptUtc ?? subscription.LastSuccessUtc;
-        if (lastAttemptUtc is null
-            && subscription.CreatedAtUtc != default)
-        {
-            lastAttemptUtc = subscription.CreatedAtUtc;
-        }
-
-        return lastAttemptUtc is null
-            || lastAttemptUtc.Value.ToUniversalTime() + configuredInterval <= nowUtc;
+        var previous = subscription.LastAttemptUtc ?? subscription.LastSuccessUtc
+            ?? (subscription.CreatedAtUtc == default ? (DateTimeOffset?)null : subscription.CreatedAtUtc);
+        return previous is null || nowUtc - previous.Value >= configuredInterval;
     }
 
     public void Dispose()
@@ -166,12 +133,10 @@ public sealed class CollectionRefreshCoordinator : IDisposable
             {
                 await CheckDueSubscriptionsCoreAsync(cancellationToken).ConfigureAwait(false);
             }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                break;
-            }
             catch (Exception ex)
             {
+                if (cancellationToken.IsCancellationRequested)
+                    return;
                 Debug.WriteLine($"[CollectionRefreshCoordinator] Scan failed: {ex.Message}");
             }
 
@@ -179,12 +144,10 @@ public sealed class CollectionRefreshCoordinator : IDisposable
             {
                 await _delayAsync(ScanInterval, cancellationToken).ConfigureAwait(false);
             }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                break;
-            }
             catch (Exception ex)
             {
+                if (cancellationToken.IsCancellationRequested)
+                    return;
                 Debug.WriteLine($"[CollectionRefreshCoordinator] Scan delay failed: {ex.Message}");
             }
         }
@@ -209,21 +172,16 @@ public sealed class CollectionRefreshCoordinator : IDisposable
             var nowUtc = _utcNow().ToUniversalTime();
             var subscriptions = await _getSubscriptionsAsync(cancellationToken)
                 .ConfigureAwait(false);
-            var dueSubscriptions = subscriptions
-                .Where(subscription => IsDue(subscription, nowUtc, configuredInterval))
-                .Select(subscription => subscription.Id)
-                .Distinct()
-                .ToArray();
+            cancellationToken.ThrowIfCancellationRequested();
+            var due = new HashSet<long>();
+            foreach (var subscription in subscriptions)
+                if (IsDue(subscription, nowUtc, configuredInterval))
+                    due.Add(subscription.Id);
 
-            await Parallel.ForEachAsync(
-                    dueSubscriptions,
-                    new ParallelOptions
-                    {
-                        CancellationToken = cancellationToken,
-                        MaxDegreeOfParallelism = _maxConcurrency
-                    },
-                    RefreshOneAsync)
-                .ConfigureAwait(false);
+            if (due.Count > 0)
+                await Parallel.ForEachAsync(due,
+                    new ParallelOptions { CancellationToken = cancellationToken, MaxDegreeOfParallelism = _maxConcurrency },
+                    RefreshOneAsync).ConfigureAwait(false);
         }
         finally
         {
@@ -233,32 +191,16 @@ public sealed class CollectionRefreshCoordinator : IDisposable
 
     private async ValueTask RefreshOneAsync(long subscriptionId, CancellationToken cancellationToken)
     {
-        CollectionRefreshOutcome outcome;
         try
         {
-            outcome = await _refreshAsync(subscriptionId, cancellationToken).ConfigureAwait(false);
+            var outcome = await _refreshAsync(subscriptionId, cancellationToken).ConfigureAwait(false);
+            if (outcome is { IsSuccess: true, Subscription: { } subscription, NewItems.Count: > 0 })
+                RaiseUpdatesFound(new CollectionUpdatesFoundEventArgs(subscription, outcome.NewItems));
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
         {
-            throw;
+            Debug.WriteLine($"[CollectionRefreshCoordinator] Subscription {subscriptionId} failed: {ex.Message}");
         }
-        catch (Exception ex)
-        {
-            Debug.WriteLine(
-                $"[CollectionRefreshCoordinator] Subscription {subscriptionId} failed: {ex.Message}");
-            return;
-        }
-
-        if (!outcome.IsSuccess
-            || outcome.Subscription is null
-            || outcome.NewItems.Count == 0)
-        {
-            return;
-        }
-
-        RaiseUpdatesFound(new CollectionUpdatesFoundEventArgs(
-            outcome.Subscription,
-            outcome.NewItems.ToArray()));
     }
 
     private void RaiseUpdatesFound(CollectionUpdatesFoundEventArgs eventArgs)

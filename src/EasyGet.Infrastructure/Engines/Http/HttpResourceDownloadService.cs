@@ -1,27 +1,17 @@
-using System.Buffers;
-using System.Diagnostics;
-using System.IO;
 using System.Net;
-using System.Net.Http;
 using System.Net.Http.Headers;
-using EasyGet.Models;
 
 namespace EasyGet.Services;
 
 /// <summary>
 /// 下载课程附件和普通 HTTP 资源，不经过 yt-dlp 的视频格式选择逻辑。
 /// </summary>
-public sealed class HttpResourceDownloadService
+public sealed class HttpResourceDownloadService(ConfigService configService)
 {
     private const int MaxRetries = 5;
     private const int BufferSize = 81920;
 
-    private readonly ConfigService _configService;
-
-    public HttpResourceDownloadService(ConfigService configService)
-    {
-        _configService = configService;
-    }
+    private readonly ConfigService _configService = configService;
 
     public static bool IsResourceUrl(string? url) => HttpResourceType.IsResourceUrl(url);
 
@@ -175,17 +165,7 @@ public sealed class HttpResourceDownloadService
         }
         finally
         {
-            try
-            {
-                if (File.Exists(temporaryPath))
-                    File.Delete(temporaryPath);
-            }
-            catch (IOException)
-            {
-            }
-            catch (UnauthorizedAccessException)
-            {
-            }
+            StorageFiles.TryDeleteFile(temporaryPath);
         }
     }
 
@@ -222,47 +202,11 @@ public sealed class HttpResourceDownloadService
         if (output.Length != offset)
             throw new InvalidDataException("资源临时文件长度已改变。");
         await using var input = await response.Content.ReadAsStreamAsync(ct);
-        using var reader = new HttpIdleRead.Session(input, ct);
-        var buffer = ArrayPool<byte>.Shared.Rent(BufferSize);
-        var downloaded = offset;
-        var timer = Stopwatch.StartNew();
-        var lastReport = TimeSpan.Zero;
-        try
-        {
-            int read;
-            while ((read = await reader.ReadAsync(buffer.AsMemory(0, BufferSize)).ConfigureAwait(false)) > 0)
-            {
-                if (total > 0 && read > total - downloaded)
-                    throw new InvalidDataException("服务器返回的资源长度超过预期。");
-                await output.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
-                downloaded += read;
-                var elapsed = timer.Elapsed;
-                if (progress is null || (downloaded != total && elapsed - lastReport < TimeSpan.FromMilliseconds(150)))
-                    continue;
-                ReportProgress(elapsed);
-            }
-            if (progress is not null && total == 0)
-                ReportProgress(timer.Elapsed);
-            return downloaded;
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(buffer);
-        }
-
-        void ReportProgress(TimeSpan elapsed)
-        {
-            lastReport = elapsed;
-            var speed = (downloaded - offset) / Math.Max(0.001, elapsed.TotalSeconds);
-            progress!.Report(new DownloadProgress
-            {
-                Percent = total > 0 ? Math.Min(99.9, (double)downloaded / total * 100) : 0,
-                Downloaded = downloaded,
-                Total = total,
-                Speed = speed,
-                Eta = speed > 0 && total > downloaded ? (total - downloaded) / speed : 0
-            });
-        }
+        var meter = new TransferProgress(offset, progress) { Total = total };
+        await HttpTransferStream.CopyAsync(input, output, BufferSize, ct, meter.Add, maxBytes: total > 0 ? total - offset : null);
+        if (total == 0)
+            meter.Report();
+        return meter.Downloaded;
     }
 
     private static bool LooksLikeHtml(string contentType, string extension)

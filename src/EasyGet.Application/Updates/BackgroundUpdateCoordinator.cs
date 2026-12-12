@@ -1,6 +1,3 @@
-using EasyGet.Models;
-using System.IO;
-
 namespace EasyGet.Services;
 
 public sealed class BackgroundUpdateCoordinator

@@ -1,4 +1,3 @@
-using CommunityToolkit.Mvvm.ComponentModel;
 using System.Windows.Media;
 
 namespace EasyGet.Models;

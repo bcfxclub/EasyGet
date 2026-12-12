@@ -1,5 +1,3 @@
-using EasyGet.Models;
-
 namespace EasyGet.Services;
 
 /// <summary>Reconciles queued collection entries without overwriting a more recent task's claim.</summary>
@@ -12,15 +10,10 @@ internal sealed class QueueSubscriptions(IQueueHistory history)
         cancellationToken.ThrowIfCancellationRequested();
         try
         {
-            var restoredCorrelations = tasks
-                .Where(task => task.CollectionSubscriptionId > 0
-                               && !string.IsNullOrWhiteSpace(task.CollectionEntryKey)
-                               && !string.IsNullOrWhiteSpace(task.Id))
-                .GroupBy(task => new CollectionTaskCorrelation(
-                    task.CollectionSubscriptionId,
-                    task.CollectionEntryKey,
-                    task.Id))
-                .ToDictionary(group => group.Key, group => group.First().Status);
+            var restoredCorrelations = new Dictionary<CollectionTaskCorrelation, DownloadStatus>();
+            foreach (var task in tasks)
+                if (IsTracked(task) && !string.IsNullOrWhiteSpace(task.Id))
+                    restoredCorrelations.TryAdd(new(task.CollectionSubscriptionId, task.CollectionEntryKey, task.Id), task.Status);
             var subscriptions = await history.GetCollectionSubscriptionsAsync()
                 .ConfigureAwait(false);
             cancellationToken.ThrowIfCancellationRequested();
@@ -41,13 +34,8 @@ internal sealed class QueueSubscriptions(IQueueHistory history)
 
                     if (reconciledState is null)
                         continue;
-                    reconciledItems.Add(new CollectionSubscriptionItemStateUpdate
-                    {
-                        EntryKey = item.EntryKey,
-                        State = reconciledState.Value,
-                        TaskId = "",
-                        ExpectedTaskId = item.TaskId
-                    });
+                    reconciledItems.Add(CollectionSubscriptionItemStateUpdate.Transition(
+                        item.EntryKey, reconciledState.Value, item.TaskId));
                 }
 
                 if (reconciledItems.Count == 0)
@@ -73,8 +61,7 @@ internal sealed class QueueSubscriptions(IQueueHistory history)
 
     public async Task RecordOutcomeAsync(DownloadTask task)
     {
-        if (task.CollectionSubscriptionId <= 0
-            || string.IsNullOrWhiteSpace(task.CollectionEntryKey))
+        if (!IsTracked(task))
         {
             return;
         }
@@ -87,13 +74,7 @@ internal sealed class QueueSubscriptions(IQueueHistory history)
         {
             await history.UpdateCollectionSubscriptionItemStatesAsync(
                 task.CollectionSubscriptionId,
-                [new CollectionSubscriptionItemStateUpdate
-                {
-                    EntryKey = task.CollectionEntryKey,
-                    State = state.Value,
-                    TaskId = "",
-                    ExpectedTaskId = task.Id
-                }]);
+                [CollectionSubscriptionItemStateUpdate.Transition(task.CollectionEntryKey, state.Value, task.Id)]);
         }
         catch (Exception ex)
         {
@@ -104,8 +85,7 @@ internal sealed class QueueSubscriptions(IQueueHistory history)
 
     public async Task<bool> TryQueueRetryAsync(DownloadTask task)
     {
-        if (task.CollectionSubscriptionId <= 0
-            || string.IsNullOrWhiteSpace(task.CollectionEntryKey))
+        if (!IsTracked(task))
         {
             return true;
         }
@@ -125,20 +105,15 @@ internal sealed class QueueSubscriptions(IQueueHistory history)
             return false;
         }
 
-        var affected = await history.UpdateCollectionSubscriptionItemStatesAsync(
-                task.CollectionSubscriptionId,
-                [new CollectionSubscriptionItemStateUpdate
-                {
-                    EntryKey = task.CollectionEntryKey,
-                    State = CollectionSubscriptionItemState.Queued,
-                    TaskId = task.Id,
-                    ExpectedTaskId = item.TaskId
-                }])
-            .ConfigureAwait(false);
-        return affected > 0;
+        return await history.UpdateCollectionSubscriptionItemStatesAsync(task.CollectionSubscriptionId,
+            [CollectionSubscriptionItemStateUpdate.Transition(task.CollectionEntryKey,
+                CollectionSubscriptionItemState.Queued, item.TaskId, task.Id)]).ConfigureAwait(false) > 0;
     }
 
-    private static CollectionSubscriptionItemState? Outcome(DownloadStatus status) => status switch
+    private static bool IsTracked(DownloadTask task)
+        => task.CollectionSubscriptionId > 0 && !string.IsNullOrWhiteSpace(task.CollectionEntryKey);
+
+    internal static CollectionSubscriptionItemState? Outcome(DownloadStatus status) => status switch
     {
         DownloadStatus.Completed => CollectionSubscriptionItemState.Downloaded,
         DownloadStatus.Failed => CollectionSubscriptionItemState.Failed,

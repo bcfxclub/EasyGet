@@ -1,7 +1,5 @@
-using System.IO;
 using System.Text;
 using System.Text.Json;
-using EasyGet.Models;
 
 namespace EasyGet.Services;
 
@@ -24,15 +22,12 @@ public static class DouyinManifestReader
                 return null;
 
             var itemCount = 0;
-            var videoCount = 0;
-            var galleryCount = 0;
-            var musicCount = 0;
-            var unknownCount = 0;
+            var counts = new Dictionary<string, int>(StringComparer.Ordinal);
             var fileCount = 0;
             var workIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var items = new List<DouyinManifestItem>();
             var searchText = new StringBuilder();
-            var authors = new Dictionary<string, (string AuthorName, int WorkCount)>(StringComparer.OrdinalIgnoreCase);
+            var authors = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 
             using var reader = new StreamReader(manifestPath);
             for (var lineIndex = 0; lineIndex < maxLines; lineIndex++)
@@ -49,22 +44,7 @@ public static class DouyinManifestReader
                 if (!string.IsNullOrWhiteSpace(item.AwemeId))
                     workIds.Add(item.AwemeId);
 
-                switch (item.MediaType)
-                {
-                    case "video":
-                        videoCount++;
-                        break;
-                    case "gallery":
-                        galleryCount++;
-                        break;
-                    case "music":
-                        musicCount++;
-                        break;
-                    default:
-                        unknownCount++;
-                        break;
-                }
-
+                counts[item.MediaType] = counts.GetValueOrDefault(item.MediaType) + 1;
                 fileCount += item.FileCount;
                 AddAuthor(authors, item.AuthorName);
                 AppendSearchText(
@@ -87,10 +67,10 @@ public static class DouyinManifestReader
                 ? new DouyinManifestSummary(
                     itemCount,
                     workIds.Count,
-                    videoCount,
-                    galleryCount,
-                    musicCount,
-                    unknownCount,
+                    counts.GetValueOrDefault("video"),
+                    counts.GetValueOrDefault("gallery"),
+                    counts.GetValueOrDefault("music"),
+                    counts.GetValueOrDefault("unknown"),
                     fileCount,
                     isTruncated,
                     items,
@@ -136,25 +116,19 @@ public static class DouyinManifestReader
         }
     }
 
-    private static void AddAuthor(Dictionary<string, (string AuthorName, int WorkCount)> authors, string authorName)
+    private static void AddAuthor(Dictionary<string, int> authors, string authorName)
     {
         if (string.IsNullOrWhiteSpace(authorName))
             return;
 
         var normalized = authorName.Trim();
-        if (authors.TryGetValue(normalized, out var current))
-        {
-            authors[normalized] = (current.AuthorName, current.WorkCount + 1);
-            return;
-        }
-
-        authors[normalized] = (normalized, 1);
+        authors[normalized] = authors.GetValueOrDefault(normalized) + 1;
     }
 
     private static IReadOnlyList<DouyinManifestAuthorSummary> BuildAuthorSummaries(
-        Dictionary<string, (string AuthorName, int WorkCount)> authors)
-        => authors.Values
-            .Select(author => new DouyinManifestAuthorSummary(author.AuthorName, author.WorkCount))
+        Dictionary<string, int> authors)
+        => authors
+            .Select(author => new DouyinManifestAuthorSummary(author.Key, author.Value))
             .OrderByDescending(author => author.WorkCount)
             .ThenBy(author => author.AuthorName, StringComparer.Ordinal)
             .ToList();
@@ -200,43 +174,10 @@ public static class DouyinManifestReader
     }
 
     private static IReadOnlyList<string> GetStringArray(JsonElement root, string propertyName)
-    {
-        if (!root.TryGetProperty(propertyName, out var value))
-            return [];
-
-        if (value.ValueKind == JsonValueKind.String)
-        {
-            var single = value.GetString();
-            return string.IsNullOrWhiteSpace(single) ? [] : [single.Trim()];
-        }
-
-        if (value.ValueKind != JsonValueKind.Array)
-            return [];
-
-        var results = new List<string>();
-        foreach (var item in value.EnumerateArray())
-        {
-            if (item.ValueKind != JsonValueKind.String)
-                continue;
-
-            var text = item.GetString();
-            if (!string.IsNullOrWhiteSpace(text))
-                results.Add(text.Trim());
-        }
-
-        return results;
-    }
+        => MediaJson.ReadStrings(root, propertyName, trim: true);
 
     private static string GetString(JsonElement root, string propertyName)
-    {
-        if (!root.TryGetProperty(propertyName, out var value)
-            || value.ValueKind != JsonValueKind.String)
-        {
-            return "";
-        }
-
-        return value.GetString()?.Trim() ?? "";
-    }
+        => MediaJson.GetOptionalString(root, propertyName).Trim();
 
     private static string FirstNonEmpty(params string[] values)
         => values.FirstOrDefault(value => !string.IsNullOrWhiteSpace(value)) ?? "";

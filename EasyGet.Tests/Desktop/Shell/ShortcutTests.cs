@@ -86,7 +86,7 @@ public class ShortcutTests
             "private void MainWindow_Activated",
             StringComparison.Ordinal);
         var activatedEnd = mainWindow.IndexOf(
-            "private static T? FindVisualChild",
+            "private void TryEnableDarkSystemTitleBar",
             activatedStart,
             StringComparison.Ordinal);
         var activatedBody = mainWindow[activatedStart..activatedEnd];

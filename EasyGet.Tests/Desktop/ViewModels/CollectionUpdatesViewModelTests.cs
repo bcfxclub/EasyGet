@@ -192,6 +192,26 @@ public sealed class CollectionUpdatesViewModelTests
     }
 
     [Fact]
+    public async Task IgnoreSelected_DoesNotOverwriteNewerTaskId()
+    {
+        await using var fixture = new Fixture();
+        var subscription = await fixture.SeedSubscriptionAsync("collection:ignore-conflict", "Ignore conflict",
+            fixture.CreateDirectory("conflict"), new SeedItem("item", "Video", 1, CollectionSubscriptionItemState.New));
+        using var viewModel = fixture.CreateViewModel();
+        await viewModel.InitializeAsync();
+        await fixture.History.UpdateCollectionSubscriptionItemStateAsync(subscription.Id,
+            "item", CollectionSubscriptionItemState.Queued, "newer-task");
+
+        await viewModel.IgnoreSelectedCommand.ExecuteAsync(null);
+
+        var stored = await fixture.History.GetCollectionSubscriptionAsync(subscription.Id);
+        var item = Assert.Single(stored!.Items);
+        Assert.Equal(CollectionSubscriptionItemState.Queued, item.State);
+        Assert.Equal("newer-task", item.TaskId);
+        Assert.Equal(0, viewModel.PendingCount);
+    }
+
+    [Fact]
     public async Task DownloadCommands_ShareOneOperationGate()
     {
         await using var fixture = new Fixture();
@@ -235,6 +255,67 @@ public sealed class CollectionUpdatesViewModelTests
         Assert.Equal("selected", task.CollectionEntryKey);
         Assert.False(viewModel.IsOperating);
         Assert.Equal(1, updateCalls);
+    }
+
+    [Fact]
+    public async Task DownloadAll_ClaimsNewEntriesInBatchesAndSkipsOnlyConflictingKeys()
+    {
+        await using var fixture = new Fixture();
+        var items = Enumerable.Range(1, 130)
+            .Select(i => new SeedItem($"key-{i}", $"Video {i}", i, CollectionSubscriptionItemState.New))
+            .ToArray();
+        var subscription = await fixture.SeedSubscriptionAsync("collection:many", "Many", fixture.CreateDirectory("many"), items);
+        var sizes = new List<int>();
+        using var viewModel = fixture.CreateViewModel(updateItemStates: (id, changes) =>
+        {
+            sizes.Add(changes.Count);
+            return fixture.History.UpdateCollectionSubscriptionItemStatesAsync(id, changes);
+        });
+        await viewModel.InitializeAsync();
+        await fixture.History.UpdateCollectionSubscriptionItemStateAsync(subscription.Id,
+            "key-3", CollectionSubscriptionItemState.Queued, "newer-task");
+
+        await viewModel.DownloadAllCommand.ExecuteAsync(null);
+
+        Assert.Equal([128, 2], sizes);
+        Assert.Equal(129, fixture.DownloadManager.Tasks.Count);
+        Assert.DoesNotContain(fixture.DownloadManager.Tasks, task => task.CollectionEntryKey == "key-3");
+        var stored = await fixture.History.GetCollectionSubscriptionAsync(subscription.Id);
+        var ids = stored!.Items.ToDictionary(item => item.EntryKey, item => item.TaskId);
+        Assert.Equal("newer-task", ids["key-3"]);
+        Assert.All(fixture.DownloadManager.Tasks, task => Assert.Equal(task.Id, ids[task.CollectionEntryKey]));
+        Assert.Empty(viewModel.PendingItems);
+    }
+
+    [Fact]
+    public async Task DownloadAll_RollsBackOnlyUnstartedClaimsStillOwnedByThisBatch()
+    {
+        await using var fixture = new Fixture();
+        var subscription = await fixture.SeedSubscriptionAsync("collection:rollback", "Rollback",
+            fixture.CreateDirectory("rollback"),
+            new SeedItem("first", "First", 1, CollectionSubscriptionItemState.New),
+            new SeedItem("second", "Second", 2, CollectionSubscriptionItemState.New),
+            new SeedItem("third", "Third", 3, CollectionSubscriptionItemState.Failed));
+        using var viewModel = fixture.CreateViewModel(updateItemStates: async (id, changes) =>
+        {
+            var affected = await fixture.History.UpdateCollectionSubscriptionItemStatesAsync(id, changes);
+            if (changes.First().State == CollectionSubscriptionItemState.Queued)
+            {
+                await fixture.History.UpdateCollectionSubscriptionItemStateAsync(id,
+                    "second", CollectionSubscriptionItemState.Queued, "another-task");
+                fixture.DownloadManager.Dispose();
+            }
+            return affected;
+        });
+        await viewModel.InitializeAsync();
+
+        await viewModel.DownloadAllCommand.ExecuteAsync(null);
+
+        var stored = await fixture.History.GetCollectionSubscriptionAsync(subscription.Id);
+        Assert.Equal([CollectionSubscriptionItemState.Failed, CollectionSubscriptionItemState.Queued,
+            CollectionSubscriptionItemState.Failed], stored!.Items.Select(item => item.State));
+        Assert.Equal(["", "another-task", ""], stored.Items.Select(item => item.TaskId));
+        Assert.Empty(fixture.DownloadManager.Tasks);
     }
 
     [Fact]

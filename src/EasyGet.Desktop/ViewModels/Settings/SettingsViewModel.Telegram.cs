@@ -1,8 +1,3 @@
-using CommunityToolkit.Mvvm.ComponentModel;
-using CommunityToolkit.Mvvm.Input;
-using EasyGet.Models;
-using EasyGet.Services;
-
 namespace EasyGet.ViewModels;
 
 public partial class SettingsViewModel
@@ -35,199 +30,99 @@ public partial class SettingsViewModel
     public bool ShowTgSubmitCodeButton => ShowTgCodeInput && !ShowTgPasswordInput;
     public bool CanOperateTg => !IsTgOperating;
 
+    private bool HasTgCredentials => !string.IsNullOrWhiteSpace(TgApiId)
+        && !string.IsNullOrWhiteSpace(TgApiHash) && !string.IsNullOrWhiteSpace(TgPhoneNumber);
+
     [RelayCommand]
-    private async Task SendTgCode()
+    private Task SendTgCode()
     {
-        if (string.IsNullOrWhiteSpace(TgApiId) || string.IsNullOrWhiteSpace(TgApiHash) || string.IsNullOrWhiteSpace(TgPhoneNumber))
-        {
-            TgStatusMessage = "请填写完整的 API ID、API Hash 和手机号";
+        if (!HasTgCredentials)
+            return ShowTgError("请填写完整的 API ID、API Hash 和手机号");
+
+        ShowTgCodeInput = ShowTgPasswordInput = false;
+        return RunTelegramOperation("发送验证码", "登录成功！",
+            () => _telegramDownloadService.SendCodeAsync(TgPhoneNumber.Trim(), TgApiId.Trim(), TgApiHash.Trim()));
+    }
+
+    [RelayCommand]
+    private Task SubmitTgCode() => string.IsNullOrWhiteSpace(TgVerificationCode)
+        ? ShowTgError("请输入验证码")
+        : RunTelegramOperation("提交验证码", "登录绑定成功！",
+            () => _telegramDownloadService.SubmitCodeAsync(TgVerificationCode.Trim()));
+
+    [RelayCommand]
+    private Task SubmitTgPassword() => string.IsNullOrWhiteSpace(TgTwoFactorPassword)
+        ? ShowTgError("请输入两步验证密码")
+        : RunTelegramOperation("提交密码", "两步验证成功，已完成登录绑定！",
+            () => _telegramDownloadService.SubmitPasswordAsync(TgTwoFactorPassword.Trim()));
+
+    [RelayCommand]
+    private Task ConfirmTgLogOut()
+        => ConfirmFunc?.Invoke("确定要移除本机保存的 Telegram 登录会话吗？", "移除 Telegram 会话") == true
+            ? TgLogOut() : Task.CompletedTask;
+
+    [RelayCommand]
+    private Task TgLogOut() => RunTelegramOperation("退出登录", "已成功注销绑定。", async () =>
+    {
+        await _telegramDownloadService.LogOutAsync();
+        return null;
+    });
+
+    private Task ShowTgError(string message)
+    {
+        TgStatusMessage = message;
+        return Task.CompletedTask;
+    }
+
+    private async Task RunTelegramOperation(string action, string success, Func<Task<string?>> execute)
+    {
+        if (IsTgOperating)
             return;
-        }
-
         IsTgOperating = true;
-        TgStatusMessage = "正在发送验证码...";
-        ShowTgCodeInput = false;
-        ShowTgPasswordInput = false;
-
+        TgStatusMessage = $"正在{action}...";
         try
         {
-            var result = await _telegramDownloadService.SendCodeAsync(TgPhoneNumber.Trim(), TgApiId.Trim(), TgApiHash.Trim());
-            if (result == "verification_code")
+            switch (await execute())
             {
-                ShowTgCodeInput = true;
-                TgStatusMessage = "验证码发送成功，请输入收到的验证码";
-            }
-            else if (result == "password")
-            {
-                ShowTgCodeInput = true;
-                ShowTgPasswordInput = true;
-                TgStatusMessage = "请输入验证码及两步验证密码";
-            }
-            else if (result == null)
-            {
-                TgStatusMessage = "登录成功！";
-                await RefreshTgStatusAsync();
-            }
-            else
-            {
-                TgStatusMessage = $"未知的登录状态响应: {result}";
+                case null:
+                    ShowTgCodeInput = ShowTgPasswordInput = false;
+                    TgVerificationCode = TgTwoFactorPassword = "";
+                    TgStatusMessage = success;
+                    await RefreshTgStatusAsync();
+                    break;
+                case "verification_code":
+                    ShowTgCodeInput = true;
+                    ShowTgPasswordInput = false;
+                    TgStatusMessage = "验证码发送成功，请输入收到的验证码";
+                    break;
+                case "password":
+                    ShowTgCodeInput = ShowTgPasswordInput = true;
+                    TgStatusMessage = "该账号开启了两步验证，请输入两步验证密码";
+                    break;
+                default:
+                    TgStatusMessage = "登录遇到未识别的后续要求，请重新登录。";
+                    break;
             }
         }
         catch (Exception ex)
         {
-            TgStatusMessage = $"发送验证码失败: {ex.Message}";
+            TgStatusMessage = $"{action}失败: {SensitiveText.Redact(ex.Message)}";
         }
-        finally
-        {
-            IsTgOperating = false;
-        }
-    }
-
-    [RelayCommand]
-    private async Task SubmitTgCode()
-    {
-        if (string.IsNullOrWhiteSpace(TgVerificationCode))
-        {
-            TgStatusMessage = "请输入验证码";
-            return;
-        }
-
-        IsTgOperating = true;
-        TgStatusMessage = "正在提交验证码...";
-
-        try
-        {
-            var result = await _telegramDownloadService.SubmitCodeAsync(TgVerificationCode.Trim());
-            if (result == "password")
-            {
-                ShowTgPasswordInput = true;
-                TgStatusMessage = "该账号开启了两步验证，请输入两步验证密码";
-            }
-            else if (result == null)
-            {
-                TgStatusMessage = "登录绑定成功！";
-                ShowTgCodeInput = false;
-                ShowTgPasswordInput = false;
-                TgVerificationCode = "";
-                TgTwoFactorPassword = "";
-                await RefreshTgStatusAsync();
-            }
-            else
-            {
-                TgStatusMessage = $"登录遇到后续要求: {result}";
-            }
-        }
-        catch (Exception ex)
-        {
-            TgStatusMessage = $"提交验证码失败: {ex.Message}";
-        }
-        finally
-        {
-            IsTgOperating = false;
-        }
-    }
-
-    [RelayCommand]
-    private async Task SubmitTgPassword()
-    {
-        if (string.IsNullOrWhiteSpace(TgTwoFactorPassword))
-        {
-            TgStatusMessage = "请输入两步验证密码";
-            return;
-        }
-
-        IsTgOperating = true;
-        TgStatusMessage = "正在提交密码...";
-
-        try
-        {
-            var result = await _telegramDownloadService.SubmitPasswordAsync(TgTwoFactorPassword.Trim());
-            if (result == null)
-            {
-                TgStatusMessage = "两步验证成功，已完成登录绑定！";
-                ShowTgCodeInput = false;
-                ShowTgPasswordInput = false;
-                TgVerificationCode = "";
-                TgTwoFactorPassword = "";
-                await RefreshTgStatusAsync();
-            }
-            else
-            {
-                TgStatusMessage = $"登录失败，继续提示: {result}";
-            }
-        }
-        catch (Exception ex)
-        {
-            TgStatusMessage = $"提交密码失败: {ex.Message}";
-        }
-        finally
-        {
-            IsTgOperating = false;
-        }
-    }
-
-    [RelayCommand]
-    private async Task ConfirmTgLogOut()
-    {
-        if (ConfirmFunc?.Invoke(
-                "确定要移除本机保存的 Telegram 登录会话吗？",
-                "移除 Telegram 会话") != true)
-        {
-            return;
-        }
-
-        await TgLogOut();
-    }
-
-    [RelayCommand]
-    private async Task TgLogOut()
-    {
-        IsTgOperating = true;
-        TgStatusMessage = "正在退出登录...";
-        try
-        {
-            await _telegramDownloadService.LogOutAsync();
-            TgStatusMessage = "已成功注销绑定。";
-            ShowTgCodeInput = false;
-            ShowTgPasswordInput = false;
-            TgVerificationCode = "";
-            TgTwoFactorPassword = "";
-            await RefreshTgStatusAsync();
-        }
-        catch (Exception ex)
-        {
-            TgStatusMessage = $"退出登录失败: {ex.Message}";
-        }
-        finally
-        {
-            IsTgOperating = false;
-        }
+        finally { IsTgOperating = false; }
     }
 
     public async Task RefreshTgStatusAsync()
     {
         try
         {
-            if (string.IsNullOrWhiteSpace(TgApiId) || string.IsNullOrWhiteSpace(TgApiHash) || string.IsNullOrWhiteSpace(TgPhoneNumber))
-            {
-                TgLoginStatusText = "未配置凭证";
-                return;
-            }
-
-            var result = await _telegramDownloadService.CheckLoginStatusAsync();
-            if (result == null)
-            {
-                TgLoginStatusText = "已登录已绑定";
-            }
-            else
-            {
-                TgLoginStatusText = $"未登录 (待输入: {result})";
-            }
+            TgLoginStatusText = !HasTgCredentials ? "未配置凭证"
+                : await _telegramDownloadService.CheckLoginStatusAsync() is { } next
+                    ? $"未登录 (待输入: {next})" : "已登录已绑定";
         }
         catch (Exception ex)
         {
             TgLoginStatusText = "未登录";
-            System.Diagnostics.Debug.WriteLine($"[SettingsViewModel] RefreshTgStatusAsync failed: {ex.Message}");
+            System.Diagnostics.Debug.WriteLine($"[Telegram] Status check failed: {ex.GetType().Name}");
         }
     }
 }

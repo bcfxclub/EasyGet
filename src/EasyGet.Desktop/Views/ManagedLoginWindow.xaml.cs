@@ -1,5 +1,4 @@
 using System.ComponentModel;
-using System.IO;
 using System.Windows;
 using EasyGet.Services.Cookies;
 using Microsoft.Web.WebView2.Core;

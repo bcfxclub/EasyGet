@@ -26,10 +26,7 @@ public sealed class CachedPageHost : ContentControl
 
     private static void OnPageChanged(
         DependencyObject dependencyObject,
-        DependencyPropertyChangedEventArgs e)
-    {
-        ((CachedPageHost)dependencyObject).ShowPage(e.NewValue);
-    }
+        DependencyPropertyChangedEventArgs e) => ((CachedPageHost)dependencyObject).ShowPage(e.NewValue);
 
     private void ShowPage(object? page)
     {

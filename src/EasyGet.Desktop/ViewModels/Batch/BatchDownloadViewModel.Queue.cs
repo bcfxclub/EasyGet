@@ -1,12 +1,7 @@
-using System.Diagnostics;
-using System.IO;
 using System.Collections.ObjectModel;
 using System.Collections.Specialized;
 using System.ComponentModel;
-using CommunityToolkit.Mvvm.ComponentModel;
-using CommunityToolkit.Mvvm.Input;
-using EasyGet.Models;
-using EasyGet.Services;
+using System.Diagnostics;
 
 namespace EasyGet.ViewModels;
 
@@ -14,40 +9,40 @@ public partial class BatchDownloadViewModel
 {
     private readonly Action<ProcessStartInfo> _startProcess;
 
-    private readonly HashSet<DownloadTask> _trackedQueueTasks = [];
+    internal event Action<DownloadQueueSummary>? SummaryChanged;
 
     private readonly object _queueStateLock = new();
     private readonly CoalescedUiRefresh _queueRefresh;
     private int _refreshQueueMembership;
-    private DownloadQueueSummary _queueSummary = new();
-    private volatile bool _suppressQueueRefresh;
+    internal DownloadQueueSummary QueueSummary { get; private set; } = new();
+    private int _bulkDepth;
 
     [ObservableProperty] private string _selectedQueueFilter = "全部";
 
     public ObservableCollection<DownloadTask> QueueTasks => _downloadManager.Tasks;
-    public ObservableCollection<DownloadTask> VisibleQueueTasks { get; } = [];
+    public SnapshotCollection<DownloadTask> VisibleQueueTasks { get; } = [];
 
-    public int ActiveDownloadCount => _queueSummary.Downloading;
-    public int WaitingTaskCount => _queueSummary.Waiting;
-    public int TotalTaskCount => _queueSummary.Total;
-    public int CompletedTaskCount => _queueSummary.Completed;
-    public int FailedTaskCount => _queueSummary.Failed;
-    public int CancelledTaskCount => _queueSummary.Cancelled;
-    public int PausedTaskCount => _queueSummary.Paused;
-    public int ScheduledTaskCount => _queueSummary.Scheduled;
-    public int RunningTaskCount => _queueSummary.Running;
-    public int RemainingTaskCount => _queueSummary.Remaining;
-    public int FinishedTaskCount => _queueSummary.Finished;
+    public int ActiveDownloadCount => QueueSummary.Downloading;
+    public int WaitingTaskCount => QueueSummary.Waiting;
+    public int TotalTaskCount => QueueSummary.Total;
+    public int CompletedTaskCount => QueueSummary.Completed;
+    public int FailedTaskCount => QueueSummary.Failed;
+    public int CancelledTaskCount => QueueSummary.Cancelled;
+    public int PausedTaskCount => QueueSummary.Paused;
+    public int ScheduledTaskCount => QueueSummary.Scheduled;
+    public int RunningTaskCount => QueueSummary.Running;
+    public int RemainingTaskCount => QueueSummary.Remaining;
+    public int FinishedTaskCount => QueueSummary.Finished;
     public bool HasQueueTasks => TotalTaskCount > 0;
     public bool HasVisibleQueueTasks => VisibleQueueTasks.Count > 0;
     public bool CanPauseAll => ActiveDownloadCount > 0;
     public bool CanResumeAll => PausedTaskCount > 0;
-    public bool CanStopAll => _queueSummary.CanStop;
+    public bool CanStopAll => QueueSummary.CanStop;
     public bool CanClearFinished => FinishedTaskCount > 0;
     public bool CanRetryFailed => FailedTaskCount > 0;
 
-    public double OverallProgress => _queueSummary.OverallProgress;
-    public double AggregateSpeed => _queueSummary.AggregateSpeed;
+    public double OverallProgress => QueueSummary.OverallProgress;
+    public double AggregateSpeed => QueueSummary.AggregateSpeed;
     public string AggregateSpeedText => $"{ByteSizeFormatter.FormatClampZero((long)AggregateSpeed)}/s";
     public string OverallProgressText => $"{OverallProgress:F0}%";
     public string QueueSummaryText => TotalTaskCount == 0
@@ -67,12 +62,9 @@ public partial class BatchDownloadViewModel
 
     public string[] QueueFilterOptions { get; } = ["全部", "进行中", "等待", "计划", "已暂停", "失败", "已完成"];
 
-    private void OnQueueTasksChanged(object? sender, NotifyCollectionChangedEventArgs e)
-        => RequestQueueRefresh(refreshMembership: true);
-
     private void RequestQueueRefresh(bool refreshMembership)
     {
-        if (_suppressQueueRefresh)
+        if (Volatile.Read(ref _bulkDepth) != 0)
             return;
 
         if (refreshMembership)
@@ -86,7 +78,6 @@ public partial class BatchDownloadViewModel
     {
         if (Interlocked.Exchange(ref _refreshQueueMembership, 0) != 0)
         {
-            SynchronizeQueueSubscriptions();
             RefreshQueueState();
         }
         else
@@ -99,19 +90,6 @@ public partial class BatchDownloadViewModel
             RequestQueueRefresh(refreshMembership: true);
         else if (e.PropertyName is nameof(DownloadTask.Progress) or nameof(DownloadTask.Speed))
             RequestQueueRefresh(refreshMembership: false);
-    }
-
-    private void SynchronizeQueueSubscriptions()
-    {
-        var current = QueueTasks.ToHashSet();
-        foreach (var tracked in _trackedQueueTasks.Where(task => !current.Contains(task)).ToList())
-        {
-            tracked.PropertyChanged -= OnQueueTaskPropertyChanged;
-            _trackedQueueTasks.Remove(tracked);
-        }
-
-        foreach (var task in QueueTasks.Where(task => _trackedQueueTasks.Add(task)))
-            task.PropertyChanged += OnQueueTaskPropertyChanged;
     }
 
     private void RefreshQueueState()
@@ -144,7 +122,8 @@ public partial class BatchDownloadViewModel
     {
         lock (_queueStateLock)
         {
-            _queueSummary = DownloadQueueSummary.Capture(QueueTasks);
+            QueueSummary = DownloadQueueSummary.Capture(QueueTasks);
+            SummaryChanged?.Invoke(QueueSummary);
             OnPropertyChanged(nameof(OverallProgress));
             OnPropertyChanged(nameof(OverallProgressText));
             OnPropertyChanged(nameof(AggregateSpeed));
@@ -154,30 +133,19 @@ public partial class BatchDownloadViewModel
 
     private void RebuildVisibleQueue()
     {
-        var visible = QueueTasks.Where(task => SelectedQueueFilter switch
-        {
-            "进行中" => task.Status is DownloadStatus.Resolving or DownloadStatus.Downloading or DownloadStatus.Merging,
-            "等待" => task.Status == DownloadStatus.Waiting,
-            "计划" => task.Status == DownloadStatus.Scheduled,
-            "已暂停" => task.Status == DownloadStatus.Paused,
-            "失败" => task.Status == DownloadStatus.Failed,
-            "已完成" => task.Status == DownloadStatus.Completed,
-            "全部" => true,
-            _ => true
-        }).ToList();
-
-        if (VisibleQueueTasks.SequenceEqual(visible))
-            return;
-        VisibleQueueTasks.Clear();
-        foreach (var task in visible)
-            VisibleQueueTasks.Add(task);
-    }
-
-    private void CompleteBulkQueueUpdate()
-    {
-        _suppressQueueRefresh = false;
-        SynchronizeQueueSubscriptions();
-        RefreshQueueState();
+        IReadOnlyList<DownloadTask> visible = SelectedQueueFilter == "全部" ? QueueTasks
+            : QueueTasks.Where(task => SelectedQueueFilter switch
+            {
+                "进行中" => task.Status is DownloadStatus.Resolving or DownloadStatus.Downloading or DownloadStatus.Merging,
+                "等待" => task.Status == DownloadStatus.Waiting,
+                "计划" => task.Status == DownloadStatus.Scheduled,
+                "已暂停" => task.Status == DownloadStatus.Paused,
+                "失败" => task.Status == DownloadStatus.Failed,
+                "已完成" => task.Status == DownloadStatus.Completed,
+                _ => true
+            }).ToList();
+        if (!VisibleQueueTasks.SequenceEqual(visible))
+            VisibleQueueTasks.ReplaceWith(visible);
     }
 
     partial void OnSelectedQueueFilterChanged(string value)
@@ -191,45 +159,24 @@ public partial class BatchDownloadViewModel
     }
 
     [RelayCommand]
-    private void PauseTask(string taskId)
+    private void PauseTask(string taskId) => _downloadManager.Pause(taskId);
+
+    [RelayCommand]
+    private Task ResumeTask(string taskId) => _downloadManager.ResumeAsync(taskId);
+
+    [RelayCommand]
+    private Task CancelTask(string taskId)
     {
-        _downloadManager.Pause(taskId);
+        var task = QueueTasks.FirstOrDefault(t => t.Id == taskId);
+        if (task?.Status is DownloadStatus.Completed or DownloadStatus.Failed or DownloadStatus.Cancelled)
+            QueueTasks.Remove(task);
+        else if (task != null)
+            return _downloadManager.CancelAsync(taskId);
+        return Task.CompletedTask;
     }
 
     [RelayCommand]
-    private async Task ResumeTask(string taskId)
-    {
-        await _downloadManager.ResumeAsync(taskId);
-    }
-
-    [RelayCommand]
-    private async Task CancelTask(string taskId)
-    {
-        var task = _downloadManager.Tasks.FirstOrDefault(t => t.Id == taskId);
-        if (task != null)
-        {
-            if (task.Status is DownloadStatus.Downloading
-                or DownloadStatus.Waiting
-                or DownloadStatus.Resolving
-                or DownloadStatus.Merging
-                or DownloadStatus.Paused
-                or DownloadStatus.Scheduled)
-            {
-                await _downloadManager.CancelAsync(taskId);
-            }
-            else
-            {
-                // 如果任务已经结束（完成、失败或取消），点击 X 时将其从列表中移除
-                _downloadManager.Tasks.Remove(task);
-            }
-        }
-    }
-
-    [RelayCommand]
-    private async Task RetryTask(string taskId)
-    {
-        await _downloadManager.RetryAsync(taskId);
-    }
+    private Task RetryTask(string taskId) => _downloadManager.RetryAsync(taskId);
 
     [RelayCommand]
     private async Task OpenTaskFolder(string? taskId)
@@ -257,38 +204,19 @@ public partial class BatchDownloadViewModel
 
     internal static ProcessStartInfo? CreateOpenTaskFolderStartInfo(DownloadTask task)
     {
-        if (!string.IsNullOrWhiteSpace(task.OutputFilePath))
-        {
-            if (File.Exists(task.OutputFilePath))
-            {
-                return new ProcessStartInfo
-                {
-                    FileName = "explorer.exe",
-                    Arguments = $"/select,\"{task.OutputFilePath}\"",
-                    UseShellExecute = true
-                };
-            }
+        var path = task.OutputFilePath;
+        if (File.Exists(path))
+            return new ProcessStartInfo("explorer.exe", $"/select,\"{path}\"") { UseShellExecute = true };
+        var directory = Directory.Exists(path) ? path : task.OutputDirectory;
+        return Directory.Exists(directory) ? new ProcessStartInfo(directory) { UseShellExecute = true } : null;
+    }
 
-            if (Directory.Exists(task.OutputFilePath))
-            {
-                return new ProcessStartInfo
-                {
-                    FileName = task.OutputFilePath,
-                    UseShellExecute = true
-                };
-            }
-        }
-
-        if (!string.IsNullOrWhiteSpace(task.OutputDirectory) && Directory.Exists(task.OutputDirectory))
-        {
-            return new ProcessStartInfo
-            {
-                FileName = task.OutputDirectory,
-                UseShellExecute = true
-            };
-        }
-
-        return null;
+    // Queue commands can overlap while a previous attempt is unwinding.
+    private async Task RunBulkAsync(Func<Task> operation)
+    {
+        Interlocked.Increment(ref _bulkDepth);
+        try { await operation(); }
+        finally { EndBulk(); }
     }
 
     [RelayCommand(CanExecute = nameof(CanStopAll))]
@@ -304,15 +232,7 @@ public partial class BatchDownloadViewModel
             return;
         }
 
-        _suppressQueueRefresh = true;
-        try
-        {
-            await _downloadManager.CancelAllAsync();
-        }
-        finally
-        {
-            CompleteBulkQueueUpdate();
-        }
+        await RunBulkAsync(() => _downloadManager.CancelAllAsync());
         IsDownloading = false;
         RequestShowNotification?.Invoke("已发送停止请求，已完成任务仍保留在队列中", true);
     }
@@ -320,83 +240,47 @@ public partial class BatchDownloadViewModel
     [RelayCommand(CanExecute = nameof(CanPauseAll))]
     private void PauseAll()
     {
-        _suppressQueueRefresh = true;
+        Interlocked.Increment(ref _bulkDepth);
         try
         {
-            foreach (var task in _downloadManager.Tasks.ToList())
-            {
-                if (task.Status == DownloadStatus.Downloading)
-                    _downloadManager.Pause(task.Id);
-            }
+            foreach (var task in MatchingTasks(DownloadStatus.Downloading))
+                _downloadManager.PauseTask(task);
         }
-        finally
-        {
-            CompleteBulkQueueUpdate();
-        }
+        finally { EndBulk(); }
     }
 
     [RelayCommand(CanExecute = nameof(CanResumeAll))]
-    private async Task ResumeAll()
+    private Task ResumeAll() => RunBulkAsync(async () =>
     {
-        _suppressQueueRefresh = true;
-        try
-        {
-            foreach (var task in _downloadManager.Tasks
-                         .Where(task => task.Status == DownloadStatus.Paused)
-                         .ToList())
-            {
-                await _downloadManager.ResumeAsync(task.Id);
-            }
-        }
-        finally
-        {
-            CompleteBulkQueueUpdate();
-        }
+        foreach (var task in MatchingTasks(DownloadStatus.Paused))
+            await _downloadManager.RestartAsync(task, retry: false);
+    });
+
+    private DownloadTask[] MatchingTasks(DownloadStatus status)
+        => [.. QueueTasks.Where(task => task.Status == status)];
+
+    private void EndBulk()
+    {
+        if (Interlocked.Decrement(ref _bulkDepth) == 0)
+            RefreshQueueState();
     }
 
     [RelayCommand(CanExecute = nameof(CanClearFinished))]
     private void ClearFinished()
     {
-        var finished = _downloadManager.Tasks
-            .Where(task => task.Status is DownloadStatus.Completed or DownloadStatus.Failed or DownloadStatus.Cancelled)
-            .ToList();
-        _suppressQueueRefresh = true;
-        try
-        {
-            foreach (var task in finished)
-                _downloadManager.Tasks.Remove(task);
-        }
-        finally
-        {
-            CompleteBulkQueueUpdate();
-        }
-
-        RequestShowNotification?.Invoke($"已从队列清理 {finished.Count} 个已结束任务，下载历史和本地文件不受影响", true);
+        var removed = _downloadManager.ClearFinishedTasks();
+        RequestShowNotification?.Invoke($"已从队列清理 {removed} 个已结束任务，下载历史和本地文件不受影响", true);
     }
 
     [RelayCommand(CanExecute = nameof(CanRetryFailed))]
-    private async Task RetryFailed()
+    private Task RetryFailed() => RunBulkAsync(async () =>
     {
-        var failed = _downloadManager.Tasks
-            .Where(task => task.Status == DownloadStatus.Failed)
-            .ToList();
-        _suppressQueueRefresh = true;
-        try
-        {
-            foreach (var task in failed)
-                await _downloadManager.RetryAsync(task.Id);
-        }
-        finally
-        {
-            CompleteBulkQueueUpdate();
-        }
-
+        var failed = MatchingTasks(DownloadStatus.Failed);
+        foreach (var task in failed)
+            await _downloadManager.RestartAsync(task, retry: true);
         SelectedQueueFilter = "进行中";
-        RequestShowNotification?.Invoke($"已重新加入 {failed.Count} 个失败任务", true);
-    }
+        RequestShowNotification?.Invoke($"已重新加入 {failed.Length} 个失败任务", true);
+    });
 
-    private static void StartProcess(ProcessStartInfo startInfo)
-    {
-        Process.Start(startInfo);
-    }
+    private static void StartProcess(ProcessStartInfo startInfo) => Process.Start(startInfo);
 }

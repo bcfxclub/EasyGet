@@ -1,14 +1,15 @@
-using System.Diagnostics;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Interop;
-using System.Windows.Media;
-using Microsoft.Extensions.DependencyInjection;
-using EasyGet.Services;
+using EasyGet.Controls;
 using EasyGet.ViewModels;
 using EasyGet.Views;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace EasyGet;
 
@@ -152,110 +153,55 @@ public partial class MainWindow : Window
 
     private void MainWindow_PreviewKeyDown(object sender, System.Windows.Input.KeyEventArgs e)
     {
-        // 1. Ctrl + 1~4
-        var navigationPage = Keyboard.Modifiers == ModifierKeys.Control
-            ? ResolveNavigationShortcut(e.Key)
-            : null;
-        if (navigationPage is not null)
+        var ctrl = Keyboard.Modifiers == ModifierKeys.Control;
+        var editing = Keyboard.FocusedElement is TextBoxBase or PasswordBox;
+        var page = PageHost.Content;
+
+        // Ctrl + 1~4
+        if (ctrl && ResolveNavigationShortcut(e.Key) is { } destination)
+            e.Handled = UiCommands.TryExecute(_viewModel.NavigateCommand, destination);
+        else if (ctrl && e.Key == Key.F && page is HistoryView history)
         {
-            if (_viewModel.NavigateCommand.CanExecute(navigationPage))
+            history.FocusSearch();
+            e.Handled = true;
+        }
+        else if (e.Key == Key.Escape)
+            e.Handled = HandleEscape(page);
+        // Ctrl + V outside native text controls.
+        else if (ctrl && e.Key == Key.V && !editing)
+        {
+            try
             {
-                _viewModel.NavigateCommand.Execute(navigationPage);
+                _viewModel.AcceptMediaText(Clipboard.GetText());
+            }
+            catch (COMException)
+            {
+                _viewModel.ShowInfoToast("剪贴板正被占用，请稍后再试。");
             }
             e.Handled = true;
-            return;
         }
-
-        if (Keyboard.Modifiers == ModifierKeys.Control
-            && e.Key == Key.F
-            && _viewModel.SelectedNavIndex == 2)
+        else if (Keyboard.Modifiers == ModifierKeys.None && !editing)
         {
-            FindVisualChild<HistoryView>(this)?.FocusSearch();
-            e.Handled = true;
-            return;
-        }
-
-        // 2. Escape
-        if (e.Key == Key.Escape)
-        {
-            if (_viewModel.SelectedNavIndex == 1 && _viewModel.BatchDownloadVM.IsBatchDownloadMode
-                && _viewModel.BatchDownloadVM.IsResolvingNames
-                && _viewModel.BatchDownloadVM.EditBatchInputCommand.CanExecute(null))
+            e.Handled = page switch
             {
-                _viewModel.BatchDownloadVM.EditBatchInputCommand.Execute(null);
-                e.Handled = true;
-                return;
-            }
-
-            if (_viewModel.DownloadVM.IsParsing)
-            {
-                if (_viewModel.DownloadVM.CancelParseCommand.CanExecute(null))
-                {
-                    _viewModel.DownloadVM.CancelParseCommand.Execute(null);
-                }
-                e.Handled = true;
-                return;
-            }
-
-            if (_viewModel.SelectedNavIndex == 2
-                && _viewModel.HistoryVM.ClearSelectionCommand.CanExecute(null))
-            {
-                _viewModel.HistoryVM.ClearSelectionCommand.Execute(null);
-                e.Handled = true;
-                return;
-            }
-
-            if (_viewModel.Notifications.Count > 0)
-            {
-                if (_viewModel.DismissNotificationCommand.CanExecute(null))
-                {
-                    _viewModel.DismissNotificationCommand.Execute(null);
-                }
-                e.Handled = true;
-                return;
-            }
+                BatchDownloadView batch when e.Key is Key.Space or Key.Delete => batch.TryHandleQueueShortcut(e.Key),
+                HistoryView when e.Key == Key.Delete => UiCommands.TryExecute(_viewModel.HistoryVM.DeleteSelectedCommand),
+                _ => false
+            };
         }
+    }
 
-        if (Keyboard.Modifiers == ModifierKeys.None
-            && _viewModel.SelectedNavIndex == 1
-            && e.Key is Key.Space or Key.Delete
-            && Keyboard.FocusedElement is not System.Windows.Controls.TextBox
-            && FindVisualChild<BatchDownloadView>(this)?.TryHandleQueueShortcut(e.Key) == true)
-        {
-            e.Handled = true;
-            return;
-        }
-
-        if (Keyboard.Modifiers == ModifierKeys.None
-            && _viewModel.SelectedNavIndex == 2
-            && e.Key == Key.Delete
-            && Keyboard.FocusedElement is not System.Windows.Controls.TextBox
-            && _viewModel.HistoryVM.DeleteSelectedCommand.CanExecute(null))
-        {
-            _viewModel.HistoryVM.DeleteSelectedCommand.Execute(null);
-            e.Handled = true;
-            return;
-        }
-
-        // 3. Ctrl + V (when focus is NOT in a TextBox)
-        if (Keyboard.Modifiers == ModifierKeys.Control && e.Key == Key.V)
-        {
-            var focused = Keyboard.FocusedElement;
-            if (focused is not System.Windows.Controls.TextBox)
-            {
-                try
-                {
-                    _viewModel.AcceptMediaText(Clipboard.GetText());
-                }
-                catch (COMException)
-                {
-                    _viewModel.ShowInfoToast("剪贴板正被占用，请稍后再试。");
-                }
-
-                e.Handled = true;
-                return;
-            }
-        }
+    private bool HandleEscape(object page)
+    {
+        var batch = _viewModel.BatchDownloadVM;
+        if (page is BatchDownloadView && batch.IsBatchDownloadMode && batch.IsResolvingNames
+            && UiCommands.TryExecute(batch.EditBatchInputCommand))
+            return true;
+        if (_viewModel.DownloadVM.IsParsing)
+            return UiCommands.TryExecute(_viewModel.DownloadVM.CancelParseCommand);
+        if (page is HistoryView && UiCommands.TryExecute(_viewModel.HistoryVM.ClearSelectionCommand))
+            return true;
+        return _viewModel.Notifications.Count > 0 && UiCommands.TryExecute(_viewModel.DismissNotificationCommand);
     }
 
     internal static string? ResolveNavigationShortcut(Key key)
@@ -287,23 +233,6 @@ public partial class MainWindow : Window
         {
             // General safety net
         }
-    }
-
-    private static T? FindVisualChild<T>(DependencyObject root)
-        where T : DependencyObject
-    {
-        for (var index = 0; index < VisualTreeHelper.GetChildrenCount(root); index++)
-        {
-            var child = VisualTreeHelper.GetChild(root, index);
-            if (child is T match)
-                return match;
-
-            var descendant = FindVisualChild<T>(child);
-            if (descendant is not null)
-                return descendant;
-        }
-
-        return null;
     }
 
     private void TryEnableDarkSystemTitleBar()
@@ -405,31 +334,19 @@ public partial class MainWindow : Window
     private void RestoreFromTray()
         => RestoreAndActivate();
 
-    private void ExitFromTray()
-    {
-        Dispatcher.Invoke(() =>
-        {
-            _exitRequested = true;
-            Close();
-        });
-    }
+    private void ExitFromTray() => Dispatcher.Invoke(() =>
+                                        {
+                                            _exitRequested = true;
+                                            Close();
+                                        });
 
-    private void MaximizeButton_Click(object sender, RoutedEventArgs e)
-    {
-        ToggleMaximize();
-    }
+    private void MaximizeButton_Click(object sender, RoutedEventArgs e) => ToggleMaximize();
 
-    private void CloseButton_Click(object sender, RoutedEventArgs e)
-    {
-        Close();
-    }
+    private void CloseButton_Click(object sender, RoutedEventArgs e) => Close();
 
-    private void ToggleMaximize()
-    {
-        WindowState = WindowState == System.Windows.WindowState.Maximized
+    private void ToggleMaximize() => WindowState = WindowState == System.Windows.WindowState.Maximized
             ? System.Windows.WindowState.Normal
             : System.Windows.WindowState.Maximized;
-    }
 
     private void ToastCard_MouseEnter(object sender, System.Windows.Input.MouseEventArgs e)
     {

@@ -1,7 +1,4 @@
 using System.Collections.ObjectModel;
-using System.IO;
-using CommunityToolkit.Mvvm.ComponentModel;
-using EasyGet.Models;
 
 namespace EasyGet.Services;
 
@@ -16,7 +13,9 @@ public sealed partial class ExistingCollectionFolderStore : ObservableObject, ID
     private readonly ConfigService? _configService;
     private readonly SemaphoreSlim _loadGate = new(1, 1);
     private readonly object _lifecycleGate = new();
-    private readonly ObservableCollection<ExistingCollectionFolder> _folders = [];
+    private static readonly StringComparer DirectoryComparer = StringComparer.OrdinalIgnoreCase;
+    private readonly SnapshotCollection<ExistingCollectionFolder> _folders = [];
+    private Dictionary<string, ExistingCollectionFolder> _byPath = new(DirectoryComparer);
     private int _refreshRequestVersion;
     private int _refreshAfterLoad;
     private int _loadInProgress;
@@ -41,7 +40,7 @@ public sealed partial class ExistingCollectionFolderStore : ObservableObject, ID
         }
 
         if (_configService is not null)
-            _configService.CollectionDirectoriesChanged += OnCollectionDirectoriesChanged;
+            _configService.CollectionDirectoriesChanged += OnHistoryInvalidated;
     }
 
     public ReadOnlyObservableCollection<ExistingCollectionFolder> Folders { get; }
@@ -81,7 +80,7 @@ public sealed partial class ExistingCollectionFolderStore : ObservableObject, ID
                 cancellationToken);
         }
 
-        await LoadAsync(forceRefresh: true);
+        await RefreshAsync();
         return FindByDirectory(fullPath)
                ?? throw new InvalidOperationException(
                    "The selected collection directory could not be loaded.");
@@ -89,59 +88,22 @@ public sealed partial class ExistingCollectionFolderStore : ObservableObject, ID
 
     public ExistingCollectionFolder? FindByDirectory(string? directory)
     {
-        if (string.IsNullOrWhiteSpace(directory))
+        var path = DownloadDirectories.NormalizeOptional(directory);
+        if (path.Length == 0)
             return null;
+        lock (_lifecycleGate)
+            if (_byPath.TryGetValue(path, out var folder))
+                return folder;
 
-        var existing = _folders.FirstOrDefault(folder =>
-            PathsEqual(folder.Directory, directory));
-        if (existing is not null)
-            return existing;
-
-        try
-        {
-            var fullPath = Path.TrimEndingDirectorySeparator(
-                Path.GetFullPath(directory.Trim()));
-            if (!Directory.Exists(fullPath))
-                return null;
-
-            var name = Path.GetFileName(fullPath);
-            return new ExistingCollectionFolder
-            {
-                BatchId = BatchDownloadOrganizer.CreateDirectoryGroupId(fullPath),
-                Name = string.IsNullOrWhiteSpace(name) ? "合集" : name,
-                Directory = fullPath
-            };
-        }
-        catch (Exception ex) when (ex is ArgumentException
-                                   or NotSupportedException
-                                   or PathTooLongException
-                                   or IOException
-                                   or UnauthorizedAccessException)
-        {
-            return null;
-        }
+        return Directory.Exists(path) ? ConfiguredFolder(path) : null;
     }
 
     internal static bool PathsEqual(string? left, string? right)
     {
-        if (string.IsNullOrWhiteSpace(left) && string.IsNullOrWhiteSpace(right))
-            return true;
         if (string.IsNullOrWhiteSpace(left) || string.IsNullOrWhiteSpace(right))
-            return false;
-
-        try
-        {
-            return string.Equals(
-                Path.TrimEndingDirectorySeparator(Path.GetFullPath(left)),
-                Path.TrimEndingDirectorySeparator(Path.GetFullPath(right)),
-                StringComparison.OrdinalIgnoreCase);
-        }
-        catch (Exception ex) when (ex is ArgumentException
-                                   or NotSupportedException
-                                   or PathTooLongException)
-        {
-            return false;
-        }
+            return string.IsNullOrWhiteSpace(left) && string.IsNullOrWhiteSpace(right);
+        var path = DownloadDirectories.NormalizeOptional(left);
+        return path.Length != 0 && DirectoryComparer.Equals(path, DownloadDirectories.NormalizeOptional(right));
     }
 
     private async Task LoadAsync(bool forceRefresh)
@@ -158,12 +120,14 @@ public sealed partial class ExistingCollectionFolderStore : ObservableObject, ID
 
             Volatile.Write(ref _loadInProgress, 1);
             IsLoading = true;
-            List<ExistingCollectionFolder> historyFolders = _historyService is null
-                ? []
-                : await _historyService.GetExistingCollectionFoldersAsync();
-            var configuredFolders = CreateConfiguredFolders();
-            var availableFolders = await Task.Run(() =>
-                Normalize(historyFolders.Concat(configuredFolders)));
+            var configured = _configService?.Config.CollectionDirectories.ToArray() ?? [];
+            // Snapshot UI state first. Both SQLite grouping and filesystem checks can block.
+            var available = await Task.Run(async () =>
+            {
+                var history = _historyService is null
+                    ? [] : await _historyService.GetExistingCollectionFoldersAsync();
+                return Normalize(history, configured);
+            });
             lock (_lifecycleGate)
             {
                 if (Volatile.Read(ref _disposed) != 0)
@@ -171,9 +135,8 @@ public sealed partial class ExistingCollectionFolderStore : ObservableObject, ID
 
                 var hadFolders = HasFolders;
                 FoldersRefreshing?.Invoke(this, EventArgs.Empty);
-                _folders.Clear();
-                foreach (var folder in availableFolders)
-                    _folders.Add(folder);
+                _byPath = available.ToDictionary(folder => folder.Directory, DirectoryComparer);
+                _folders.ReplaceWith(available);
 
                 NotifyFolderAvailabilityChanged(hadFolders);
 
@@ -196,70 +159,64 @@ public sealed partial class ExistingCollectionFolderStore : ObservableObject, ID
 
     private void OnHistoryAdded(DownloadHistory history)
     {
-        if (!CanProcessHistoryChange())
+        if (!CanProcessHistoryChange() || string.IsNullOrWhiteSpace(history.BatchId))
+            return;
+        var version = Volatile.Read(ref _refreshRequestVersion);
+        var directory = DownloadDirectories.NormalizeOptional(history.BatchDirectory);
+        if (directory.Length == 0)
             return;
 
-        var refreshVersion = Volatile.Read(ref _refreshRequestVersion);
-        _ = AddHistoryFolderAsync(history, refreshVersion);
-    }
-
-    private async Task AddHistoryFolderAsync(DownloadHistory history, int refreshVersion)
-    {
-        try
-        {
-            var candidate = new ExistingCollectionFolder
-            {
-                BatchId = history.BatchId,
-                Name = history.BatchName,
-                Directory = history.BatchDirectory,
-                ExistingItemCount = 1,
-                LastDownloadTime = history.DownloadTime
-            };
-            var normalized = await Task.Run(() => Normalize([candidate]).FirstOrDefault());
-            if (normalized is null
-                || refreshVersion != Volatile.Read(ref _refreshRequestVersion)
-                || !_isLoaded
-                || Volatile.Read(ref _disposed) != 0)
-            {
+        lock (_lifecycleGate)
+            if (_byPath.ContainsKey(directory))
                 return;
-            }
 
-            await InvokeOnApplicationDispatcherAsync(() =>
-            {
-                lock (_lifecycleGate)
-                {
-                    if (!_isLoaded
-                        || refreshVersion != Volatile.Read(ref _refreshRequestVersion)
-                        || Volatile.Read(ref _disposed) != 0
-                        || _folders.Any(folder => PathsEqual(folder.Directory, normalized.Directory)))
-                    {
-                        return;
-                    }
-
-                    var hadFolders = HasFolders;
-                    _folders.Insert(0, normalized);
-                    NotifyFolderAvailabilityChanged(hadFolders);
-                }
-            });
-        }
-        catch (Exception ex)
-        {
-            System.Diagnostics.Debug.WriteLine(
-                $"[ExistingCollectionFolderStore] Incremental update failed: {ex.Message}");
-        }
+        var folder = MakeFolder(history.BatchId, history.BatchName, directory, 1, history.DownloadTime);
+        _ = ApplyHistoryChangeAsync(version, folder);
     }
 
     private void OnHistoryInvalidated()
     {
-        if (!CanProcessHistoryChange())
-            return;
-
-        var version = Interlocked.Increment(ref _refreshRequestVersion);
-        _ = RefreshAfterInvalidationAsync(version);
+        if (CanProcessHistoryChange())
+            _ = ApplyHistoryChangeAsync(Interlocked.Increment(ref _refreshRequestVersion), null);
     }
 
-    private void OnCollectionDirectoriesChanged()
-        => OnHistoryInvalidated();
+    private bool IsCurrent(int version)
+        => _isLoaded && Volatile.Read(ref _disposed) == 0 && version == Volatile.Read(ref _refreshRequestVersion);
+
+    private async Task ApplyHistoryChangeAsync(int version, ExistingCollectionFolder? folder)
+    {
+        try
+        {
+            if (folder is null)
+                await Task.Delay(RefreshDebounceMilliseconds);
+            else if (!await Task.Run(() => Directory.Exists(folder.Directory)))
+                return;
+
+            if (!IsCurrent(version))
+                return;
+
+            await UiDispatcher.InvokeAsync(() =>
+            {
+                if (folder is null)
+                    return IsCurrent(version) ? RefreshAsync() : Task.CompletedTask;
+
+                lock (_lifecycleGate)
+                {
+                    if (IsCurrent(version) && _byPath.TryAdd(folder.Directory, folder))
+                    {
+                        var hadFolders = HasFolders;
+                        _folders.Insert(0, folder);
+                        NotifyFolderAvailabilityChanged(hadFolders);
+                    }
+                }
+                return Task.CompletedTask;
+            });
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[ExistingCollectionFolderStore] History update failed: {ex.Message}");
+        }
+    }
 
     private bool CanProcessHistoryChange()
     {
@@ -272,27 +229,6 @@ public sealed partial class ExistingCollectionFolderStore : ObservableObject, ID
         return false;
     }
 
-    private async Task RefreshAfterInvalidationAsync(int version)
-    {
-        try
-        {
-            await Task.Delay(RefreshDebounceMilliseconds);
-            if (version != Volatile.Read(ref _refreshRequestVersion)
-                || !_isLoaded
-                || Volatile.Read(ref _disposed) != 0)
-            {
-                return;
-            }
-
-            await InvokeOnApplicationDispatcherAsync(RefreshAsync);
-        }
-        catch (Exception ex)
-        {
-            System.Diagnostics.Debug.WriteLine(
-                $"[ExistingCollectionFolderStore] Refresh after history change failed: {ex.Message}");
-        }
-    }
-
     private void NotifyFolderAvailabilityChanged(bool previousValue)
     {
         if (previousValue == HasFolders)
@@ -302,111 +238,56 @@ public sealed partial class ExistingCollectionFolderStore : ObservableObject, ID
         OnPropertyChanged(nameof(Placeholder));
     }
 
-    private static Task InvokeOnApplicationDispatcherAsync(Action action)
+    private static List<ExistingCollectionFolder> Normalize(
+        IEnumerable<ExistingCollectionFolder> history, IEnumerable<string> configured)
     {
-        var dispatcher = System.Windows.Application.Current?.Dispatcher;
-        if (dispatcher is null || dispatcher.CheckAccess())
+        // Group before probing the filesystem so repeated batches in one directory cost one stat.
+        var groups = new Dictionary<string, (ExistingCollectionFolder Latest, long Count)>(DirectoryComparer);
+        foreach (var item in history)
         {
-            action();
-            return Task.CompletedTask;
+            if (string.IsNullOrWhiteSpace(item.BatchId))
+                continue;
+            var path = DownloadDirectories.NormalizeOptional(item.Directory);
+            if (path.Length == 0)
+                continue;
+            groups.TryGetValue(path, out var group);
+            if (group.Latest is null || item.LastDownloadTime > group.Latest.LastDownloadTime)
+                group.Latest = item;
+            group.Count += Math.Max(0, item.ExistingItemCount);
+            groups[path] = group;
         }
 
-        return dispatcher.InvokeAsync(action).Task;
-    }
-
-    private static Task InvokeOnApplicationDispatcherAsync(Func<Task> action)
-    {
-        var dispatcher = System.Windows.Application.Current?.Dispatcher;
-        if (dispatcher is null || dispatcher.CheckAccess())
-            return action();
-
-        return dispatcher.InvokeAsync(action).Task.Unwrap();
-    }
-
-    private static IReadOnlyList<ExistingCollectionFolder> Normalize(
-        IEnumerable<ExistingCollectionFolder> folders)
-    {
-        var normalized = new List<ExistingCollectionFolder>();
-        foreach (var folder in folders)
+        foreach (var directory in configured)
         {
-            try
-            {
-                if (string.IsNullOrWhiteSpace(folder.BatchId)
-                    || string.IsNullOrWhiteSpace(folder.Directory))
-                {
-                    continue;
-                }
-
-                var fullPath = Path.TrimEndingDirectorySeparator(
-                    Path.GetFullPath(folder.Directory.Trim()));
-                if (!Directory.Exists(fullPath))
-                    continue;
-
-                var name = string.IsNullOrWhiteSpace(folder.Name)
-                    ? Path.GetFileName(fullPath)
-                    : folder.Name.Trim();
-                normalized.Add(new ExistingCollectionFolder
-                {
-                    BatchId = folder.BatchId.Trim(),
-                    Name = string.IsNullOrWhiteSpace(name) ? "已有合集" : name,
-                    Directory = fullPath,
-                    ExistingItemCount = Math.Max(0, folder.ExistingItemCount),
-                    LastDownloadTime = folder.LastDownloadTime
-                });
-            }
-            catch (Exception ex) when (ex is ArgumentException
-                                       or NotSupportedException
-                                       or PathTooLongException
-                                       or IOException
-                                       or UnauthorizedAccessException)
-            {
-                // Stale or malformed history entries are not valid selection targets.
-            }
+            var path = DownloadDirectories.NormalizeOptional(directory);
+            if (path.Length > 0 && !groups.ContainsKey(path))
+                groups[path] = (ConfiguredFolder(path), 0);
         }
 
-        return normalized
-            .GroupBy(folder => folder.Directory, StringComparer.OrdinalIgnoreCase)
-            .Select(group =>
-            {
-                var latest = group
-                    .OrderByDescending(folder => folder.LastDownloadTime)
-                    .First();
-                var itemCount = group.Sum(folder => (long)folder.ExistingItemCount);
-                return new ExistingCollectionFolder
-                {
-                    BatchId = latest.BatchId,
-                    Name = latest.Name,
-                    Directory = latest.Directory,
-                    ExistingItemCount = (int)Math.Min(int.MaxValue, itemCount),
-                    LastDownloadTime = latest.LastDownloadTime
-                };
-            })
-            .OrderByDescending(folder => folder.LastDownloadTime)
-            .ThenBy(folder => folder.Name, StringComparer.CurrentCultureIgnoreCase)
-            .ToList();
+        return [.. groups.Where(pair => Directory.Exists(pair.Key)).Select(pair =>
+        {
+            var (latest, count) = pair.Value;
+            return MakeFolder(latest.BatchId, latest.Name, DownloadDirectories.NormalizeOptional(latest.Directory),
+                (int)Math.Min(int.MaxValue, count), latest.LastDownloadTime);
+        }).OrderByDescending(folder => folder.LastDownloadTime)
+          .ThenBy(folder => folder.Name, StringComparer.CurrentCultureIgnoreCase)];
     }
 
-    private IReadOnlyList<ExistingCollectionFolder> CreateConfiguredFolders()
-    {
-        if (_configService is null)
-            return [];
+    private static ExistingCollectionFolder ConfiguredFolder(string path)
+        => MakeFolder(BatchDownloadOrganizer.CreateDirectoryGroupId(path),
+            Path.GetFileName(path) is { Length: > 0 } name ? name : "合集", path, 0, DateTime.MinValue);
 
-        return _configService.Config.CollectionDirectories
-            .Select(directory =>
-            {
-                var name = Path.GetFileName(directory.TrimEnd(
-                    Path.DirectorySeparatorChar,
-                    Path.AltDirectorySeparatorChar));
-                return new ExistingCollectionFolder
-                {
-                    BatchId = BatchDownloadOrganizer.CreateDirectoryGroupId(directory),
-                    Name = string.IsNullOrWhiteSpace(name) ? "合集" : name,
-                    Directory = directory,
-                    ExistingItemCount = 0,
-                    LastDownloadTime = DateTime.MinValue
-                };
-            })
-            .ToList();
+    private static ExistingCollectionFolder MakeFolder(string batchId, string? name, string directory, int count, DateTime latest)
+    {
+        var title = string.IsNullOrWhiteSpace(name) ? Path.GetFileName(directory) : name.Trim();
+        return new ExistingCollectionFolder
+        {
+            BatchId = batchId.Trim(),
+            Directory = directory,
+            Name = string.IsNullOrWhiteSpace(title) ? "已有合集" : title,
+            ExistingItemCount = count,
+            LastDownloadTime = latest
+        };
     }
 
     public void Dispose()
@@ -429,7 +310,7 @@ public sealed partial class ExistingCollectionFolderStore : ObservableObject, ID
             _historyService.HistoryInvalidated -= OnHistoryInvalidated;
         }
         if (_configService is not null)
-            _configService.CollectionDirectoriesChanged -= OnCollectionDirectoriesChanged;
+            _configService.CollectionDirectoriesChanged -= OnHistoryInvalidated;
 
         // In-flight refreshes still release the managed gate after observing _disposed.
         GC.SuppressFinalize(this);

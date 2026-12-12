@@ -14,9 +14,7 @@ internal static class HlsPlaylistParser
         if (mediaPlaylist.Segments.Any(segment => !string.IsNullOrWhiteSpace(segment.KeyUrl)))
             throw new NotSupportedException("该 m3u8 视频流被加密，当前同步解析入口不执行解密。");
 
-        return mediaPlaylist.Segments
-            .Select(segment => segment.Url)
-            .ToList();
+        return [.. mediaPlaylist.Segments.Select(segment => segment.Url)];
     }
 
     internal static M3u8MediaPlaylist ParseMediaPlaylist(string m3u8Content, string m3u8Url)
@@ -26,23 +24,19 @@ internal static class HlsPlaylistParser
         var segments = new List<M3u8SegmentRequest>();
         M3u8SegmentRequest? initializationSegment = null;
         M3u8KeyState? currentKey = null;
-        long? previousByteRangeEnd = null;
-        string? previousByteRangeUrl = null;
         var nextSequence = 0L;
-        var hasVariant = false;
-        var hasMediaSegment = false;
         string? pendingByteRangeText = null;
-        foreach (var line in EnumeratePlaylistLines(playlist))
+        string? lastReference = null;
+        string? segmentUrl = null;
+        foreach (var line in playlist.AsSpan().EnumerateLines())
         {
-            var trimmedLine = line.Span.Trim();
+            var trimmedLine = line.Trim();
             if (trimmedLine.IsEmpty)
                 continue;
 
             if (trimmedLine.StartsWith("#EXT-X-STREAM-INF", StringComparison.OrdinalIgnoreCase))
-            {
-                hasVariant = true;
-                continue;
-            }
+                throw new NotSupportedException(
+                    "该 m3u8 是主播放列表，包含多个码率的子播放列表。请提供具体媒体播放列表链接后重试。");
 
             if (trimmedLine.StartsWith("#EXT-X-MEDIA-SEQUENCE:", StringComparison.OrdinalIgnoreCase))
             {
@@ -60,7 +54,7 @@ internal static class HlsPlaylistParser
 
             if (trimmedLine.StartsWith("#EXT-X-KEY:", StringComparison.OrdinalIgnoreCase))
             {
-                currentKey = ParseKeyState(trimmedLine["#EXT-X-KEY:".Length..].ToString(), baseUri, nextSequence);
+                currentKey = ParseKeyState(trimmedLine["#EXT-X-KEY:".Length..].ToString(), baseUri);
                 continue;
             }
 
@@ -68,20 +62,7 @@ internal static class HlsPlaylistParser
             {
                 var attributes = ParseAttributeList(trimmedLine["#EXT-X-MAP:".Length..].ToString());
                 var mapUrl = ResolveRequiredUri(attributes, "URI", baseUri, "初始化片段");
-                M3u8ByteRange? mapRange = null;
-                if (attributes.TryGetValue("BYTERANGE", out var mapRangeText))
-                {
-                    if (!TryParseByteRange(mapRangeText, 0, out var parsedMapRange))
-                        throw new NotSupportedException($"无法解析 M3U8 初始化片段字节范围: {mapRangeText}");
-                    mapRange = parsedMapRange;
-                }
-                var parsedMap = new M3u8SegmentRequest(
-                    mapUrl,
-                    currentKey?.KeyUrl,
-                    currentKey?.InitializationVector,
-                    mapRange?.Length,
-                    mapRange?.Offset,
-                    nextSequence);
+                var parsedMap = Segment(mapUrl, attributes.GetValueOrDefault("BYTERANGE"), 0);
                 if (initializationSegment is not null
                     && (!string.Equals(initializationSegment.Url, parsedMap.Url, StringComparison.Ordinal)
                         || initializationSegment.RangeLength != parsedMap.RangeLength
@@ -103,53 +84,35 @@ internal static class HlsPlaylistParser
             if (trimmedLine.StartsWith("#", StringComparison.Ordinal))
                 continue;
 
-            if (hasVariant && !hasMediaSegment)
+            // Byte-range playlists commonly address one file thousands of times.
+            // Reuse only an exact consecutive match, including the full signed query.
+            if (segmentUrl == null || !trimmedLine.SequenceEqual(lastReference))
             {
-                throw new NotSupportedException(
-                    "该 m3u8 是主播放列表，包含多个码率的子播放列表。请提供具体媒体播放列表链接后重试。");
+                lastReference = trimmedLine.ToString();
+                segmentUrl = new Uri(baseUri, lastReference).AbsoluteUri;
             }
-
-            var segmentUrl = new Uri(baseUri, trimmedLine.ToString()).AbsoluteUri;
-            M3u8ByteRange? byteRange = null;
-            if (pendingByteRangeText is not null)
-            {
-                var fallbackOffset = string.Equals(previousByteRangeUrl, segmentUrl, StringComparison.Ordinal)
-                    ? previousByteRangeEnd
-                    : null;
-                if (!TryParseByteRange(pendingByteRangeText, fallbackOffset, out var parsedByteRange))
-                {
-                    throw new NotSupportedException($"无法解析 M3U8 字节范围: {pendingByteRangeText}");
-                }
-
-                byteRange = parsedByteRange;
-                previousByteRangeEnd = parsedByteRange.Offset + parsedByteRange.Length;
-                previousByteRangeUrl = segmentUrl;
-                pendingByteRangeText = null;
-            }
-            else
-            {
-                previousByteRangeUrl = null;
-                previousByteRangeEnd = null;
-            }
-
-            segments.Add(new M3u8SegmentRequest(
-                segmentUrl,
-                currentKey?.KeyUrl,
-                currentKey?.InitializationVector ?? HlsSegmentCrypto.CreateInitializationVector(nextSequence),
-                byteRange?.Length,
-                byteRange?.Offset,
-                nextSequence));
-            hasMediaSegment = true;
+            // An implicit offset is legal only for consecutive ranges of the same URI.
+            var previous = segments.LastOrDefault();
+            var offset = previous?.Url == segmentUrl ? previous.RangeOffset + previous.RangeLength : null;
+            segments.Add(Segment(segmentUrl, pendingByteRangeText, offset));
+            pendingByteRangeText = null;
             nextSequence++;
         }
 
-        if (hasVariant)
-        {
-            throw new NotSupportedException(
-                "该 m3u8 是主播放列表，包含多个码率的子播放列表。请提供具体媒体播放列表链接后重试。");
-        }
-
         return new M3u8MediaPlaylist(segments, initializationSegment);
+
+        M3u8SegmentRequest Segment(string url, string? rangeText, long? defaultOffset)
+        {
+            M3u8ByteRange? range = null;
+            if (rangeText != null)
+            {
+                if (!TryParseByteRange(rangeText, defaultOffset, out var value))
+                    throw new NotSupportedException($"无法解析 M3U8 字节范围: {rangeText}");
+                range = value;
+            }
+            return new(url, currentKey?.KeyUrl, currentKey?.InitializationVector,
+                range?.Length, range?.Offset, nextSequence);
+        }
     }
 
     internal static bool TryParseMasterPlaylist(
@@ -158,30 +121,32 @@ internal static class HlsPlaylistParser
         out List<M3u8Variant> variants)
     {
         variants = [];
+        if (!content.Contains("#EXT-X-STREAM-INF:", StringComparison.OrdinalIgnoreCase))
+            return false;
         var normalized = RequirePlaylist(content);
         var baseUri = CreatePlaylistUri(playlistUrl);
-        M3u8VariantBuilder? pending = null;
-        foreach (var line in EnumeratePlaylistLines(normalized))
+        (long Bandwidth, int Height)? pending = null;
+        foreach (var line in normalized.AsSpan().EnumerateLines())
         {
-            var trimmed = line.Span.Trim();
+            var trimmed = line.Trim();
             if (trimmed.IsEmpty)
                 continue;
 
             if (trimmed.StartsWith("#EXT-X-STREAM-INF:", StringComparison.OrdinalIgnoreCase))
             {
                 var attributes = ParseAttributeList(trimmed["#EXT-X-STREAM-INF:".Length..].ToString());
-                pending = new M3u8VariantBuilder(
+                pending = (
                     ParseLongAttribute(attributes, "BANDWIDTH"),
                     ParseResolutionHeight(attributes.GetValueOrDefault("RESOLUTION")));
                 continue;
             }
 
-            if (pending is not null && !trimmed.StartsWith("#", StringComparison.Ordinal))
+            if (pending is { } variant && !trimmed.StartsWith("#", StringComparison.Ordinal))
             {
                 variants.Add(new M3u8Variant(
                     new Uri(baseUri, trimmed.ToString()).AbsoluteUri,
-                    pending.Bandwidth,
-                    pending.Height));
+                    variant.Bandwidth,
+                    variant.Height));
                 pending = null;
             }
         }
@@ -200,10 +165,7 @@ internal static class HlsPlaylistParser
         return uri;
     }
 
-    private static M3u8KeyState? ParseKeyState(
-        string value,
-        Uri baseUri,
-        long sequence)
+    private static M3u8KeyState? ParseKeyState(string value, Uri baseUri)
     {
         var attributes = ParseAttributeList(value);
         var method = attributes.GetValueOrDefault("METHOD", "NONE");
@@ -227,7 +189,7 @@ internal static class HlsPlaylistParser
         if (attributes.TryGetValue("IV", out var ivText))
             iv = ParseInitializationVector(ivText);
 
-        return new M3u8KeyState(keyUrl, iv, sequence);
+        return new M3u8KeyState(keyUrl, iv);
     }
 
     private static byte[] ParseInitializationVector(string text)
@@ -238,21 +200,11 @@ internal static class HlsPlaylistParser
         if (normalized.Length > 32 || normalized.Length == 0)
             throw new NotSupportedException("M3U8 AES-128 IV 长度无效。");
 
-        normalized = normalized.PadLeft(32, '0');
-        var iv = new byte[16];
-        for (var index = 0; index < iv.Length; index++)
+        try { return Convert.FromHexString(normalized.PadLeft(32, '0')); }
+        catch (FormatException ex)
         {
-            if (!byte.TryParse(
-                    normalized.AsSpan(index * 2, 2),
-                    NumberStyles.HexNumber,
-                    CultureInfo.InvariantCulture,
-                    out iv[index]))
-            {
-                throw new NotSupportedException("M3U8 AES-128 IV 不是有效的十六进制值。");
-            }
+            throw new NotSupportedException("M3U8 AES-128 IV 不是有效的十六进制值。", ex);
         }
-
-        return iv;
     }
 
     private static Dictionary<string, string> ParseAttributeList(string value)
@@ -332,32 +284,16 @@ internal static class HlsPlaylistParser
         if (string.IsNullOrWhiteSpace(value))
             return false;
 
-        var parts = value.Trim().Split('@', 2);
-        if (!long.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out var length)
-            || length <= 0)
-        {
+        var text = value.AsSpan().Trim();
+        var at = text.IndexOf('@');
+        var lengthText = at < 0 ? text : text[..at];
+        if (!long.TryParse(lengthText, NumberStyles.Integer, CultureInfo.InvariantCulture, out var length) || length <= 0)
             return false;
-        }
 
-        long offset;
-        if (parts.Length == 2)
-        {
-            if (!long.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out offset)
-                || offset < 0)
-            {
-                return false;
-            }
-        }
-        else if (fallbackOffset is { } previousOffset)
-        {
-            offset = previousOffset;
-        }
-        else
-        {
+        var offset = fallbackOffset ?? -1;
+        if (at >= 0 && !long.TryParse(text[(at + 1)..], NumberStyles.Integer, CultureInfo.InvariantCulture, out offset))
             return false;
-        }
-
-        if (offset > long.MaxValue - length)
+        if (offset < 0 || offset > long.MaxValue - length)
             return false;
         range = new M3u8ByteRange(length, offset);
         return true;
@@ -376,29 +312,6 @@ internal static class HlsPlaylistParser
         return span.ToString();
     }
 
-    private static IEnumerable<ReadOnlyMemory<char>> EnumeratePlaylistLines(string content)
-    {
-        var start = 0;
-        while (start < content.Length)
-        {
-            var end = start;
-            while (end < content.Length && content[end] is not ('\r' or '\n'))
-            {
-                end++;
-            }
-
-            if (end > start)
-            {
-                yield return content.AsMemory(start, end - start);
-            }
-
-            start = end;
-            while (start < content.Length && content[start] is '\r' or '\n')
-            {
-                start++;
-            }
-        }
-    }
 }
 
 internal sealed record M3u8MediaPlaylist(
@@ -413,13 +326,8 @@ internal sealed record M3u8SegmentRequest(
     long? RangeOffset,
     long SequenceNumber);
 
-internal sealed record M3u8KeyState(
-    string KeyUrl,
-    byte[]? InitializationVector,
-    long SequenceNumber);
+internal sealed record M3u8KeyState(string KeyUrl, byte[]? InitializationVector);
 
 internal readonly record struct M3u8ByteRange(long Length, long Offset);
 
 internal sealed record M3u8Variant(string Url, long Bandwidth, int Height);
-
-internal sealed record M3u8VariantBuilder(long Bandwidth, int Height);

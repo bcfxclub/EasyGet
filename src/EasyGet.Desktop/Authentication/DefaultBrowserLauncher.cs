@@ -46,8 +46,6 @@ public sealed class DefaultBrowserLauncher : IDefaultBrowserLauncher
 
     private static void StartProcess(ProcessStartInfo startInfo)
     {
-        using var process = Process.Start(startInfo);
-        if (process is null)
-            throw new InvalidOperationException("The system default browser could not be started.");
+        using var process = Process.Start(startInfo) ?? throw new InvalidOperationException("The system default browser could not be started.");
     }
 }

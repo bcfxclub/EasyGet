@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.IO;
 using System.Text;
 
 namespace EasyGet.Services;
@@ -11,7 +10,7 @@ internal static class MediaProcessRunner
 {
     private static readonly TimeSpan DefaultDownloadNoOutputTimeout = TimeSpan.FromMinutes(10);
 
-    private static ProcessStartInfo CreateProcessStartInfo(string fileName, IEnumerable<string> args)
+    internal static ProcessStartInfo CreateProcessStartInfo(string fileName, IEnumerable<string> args)
     {
         var psi = new ProcessStartInfo
         {
@@ -54,8 +53,8 @@ internal static class MediaProcessRunner
         }
 
         TouchOutput();
-        var stdoutTask = ReadProcessLinesAsync(process.StandardOutput, stdoutLineReceived, TouchOutput);
-        var stderrTask = ReadProcessLinesAsync(process.StandardError, stderrLineReceived, TouchOutput);
+        var stdoutTask = ReadProcessLinesAsync(process, process.StandardOutput, stdoutLineReceived, TouchOutput);
+        var stderrTask = ReadProcessLinesAsync(process, process.StandardError, stderrLineReceived, TouchOutput);
         try
         {
             await WaitForProcessAndOutputAsync(process, stdoutTask, stderrTask, deadline.Token);
@@ -68,14 +67,16 @@ internal static class MediaProcessRunner
         return new ProcessOutput("", "", process.ExitCode);
     }
 
+    internal static Task<ProcessOutput> RunProcessAsync(
+        string fileName, IEnumerable<string> args, TimeSpan? timeout = null, CancellationToken ct = default)
+        => RunProcessAsync(CreateProcessStartInfo(fileName, args), timeout, ct);
+
     internal static async Task<ProcessOutput> RunProcessAsync(
-        string fileName,
-        IEnumerable<string> args,
-        TimeSpan? timeout = null,
-        CancellationToken ct = default)
+        ProcessStartInfo startInfo, TimeSpan? timeout, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        using var process = Process.Start(CreateProcessStartInfo(fileName, args))
+        var fileName = startInfo.FileName;
+        using var process = Process.Start(startInfo)
             ?? throw new InvalidOperationException($"无法启动命令: {fileName}");
 
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -120,7 +121,7 @@ internal static class MediaProcessRunner
     }
 
     private static async Task ReadProcessLinesAsync(
-        StreamReader reader, Action<string>? lineReceived, Action touchOutput)
+        Process process, StreamReader reader, Action<string>? lineReceived, Action touchOutput)
     {
         try
         {
@@ -141,18 +142,18 @@ internal static class MediaProcessRunner
         }
         catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException)
         {
-            Debug.WriteLine($"[MediaProcessRunner] process output read error: {ex.Message}");
+            // A broken pipe is an engine failure, unlike an optional UI observer.
+            // Stop the writer now instead of waiting for the idle timer.
+            TryKill(process);
+            throw new IOException("下载进程输出流读取失败。", ex);
         }
     }
 
-    private static string FormatDuration(TimeSpan duration)
-    {
-        return duration.TotalMinutes >= 1
+    private static string FormatDuration(TimeSpan duration) => duration.TotalMinutes >= 1
             ? $"{duration.TotalMinutes:0.#} 分钟"
             : $"{duration.TotalSeconds:0.#} 秒";
-    }
 
-    private static void TryKill(Process process)
+    internal static void TryKill(Process process)
     {
         try
         {

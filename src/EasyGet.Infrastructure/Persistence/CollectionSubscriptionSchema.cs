@@ -1,8 +1,6 @@
-using System.Globalization;
-using EasyGet.Models;
 using Microsoft.Data.Sqlite;
-using static EasyGet.Services.HistorySqlite;
 using static EasyGet.Services.CollectionSubscriptionSql;
+using static EasyGet.Services.HistorySqlite;
 
 namespace EasyGet.Services;
 
@@ -12,105 +10,39 @@ internal sealed class CollectionSubscriptionSchema(SqliteConnection connection)
     public void Initialize()
     {
         using var transaction = connection.BeginTransaction();
-        using (var subscriptions = connection.CreateCommand())
+        var db = new HistoryDatabase(connection, transaction);
+        EnsureTables(db);
+        if (RequiresCollectionKeyMigration(db))
         {
-            subscriptions.Transaction = transaction;
-            subscriptions.CommandText = """
-                CREATE TABLE IF NOT EXISTS collection_subscriptions (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    canonical_key TEXT NOT NULL DEFAULT '',
-                    source_url TEXT NOT NULL DEFAULT '',
-                    platform TEXT NOT NULL DEFAULT '',
-                    title TEXT NOT NULL DEFAULT '',
-                    output_directory TEXT NOT NULL DEFAULT '',
-                    format TEXT NOT NULL DEFAULT 'mp4',
-                    quality TEXT NOT NULL DEFAULT 'best',
-                    subtitle TEXT NOT NULL DEFAULT 'none',
-                    batch_id TEXT NOT NULL DEFAULT '',
-                    batch_name TEXT NOT NULL DEFAULT '',
-                    auto_check_enabled INTEGER NOT NULL DEFAULT 1,
-                    check_interval_minutes INTEGER NOT NULL DEFAULT 1440,
-                    last_attempt_utc TEXT,
-                    last_success_utc TEXT,
-                    next_check_utc TEXT,
-                    failure_message TEXT NOT NULL DEFAULT '',
-                    created_at_utc TEXT NOT NULL DEFAULT '',
-                    updated_at_utc TEXT NOT NULL DEFAULT ''
-                )
-                """;
-            subscriptions.ExecuteNonQuery();
-        }
-
-        using (var items = connection.CreateCommand())
-        {
-            items.Transaction = transaction;
-            items.CommandText = """
-                CREATE TABLE IF NOT EXISTS collection_subscription_items (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    subscription_id INTEGER NOT NULL DEFAULT 0,
-                    entry_key TEXT NOT NULL DEFAULT '',
-                    entry_id TEXT NOT NULL DEFAULT '',
-                    url TEXT NOT NULL DEFAULT '',
-                    title TEXT NOT NULL DEFAULT '',
-                    position INTEGER NOT NULL DEFAULT 0,
-                    local_sequence INTEGER NOT NULL DEFAULT 0,
-                    state TEXT NOT NULL DEFAULT 'Known',
-                    is_present INTEGER NOT NULL DEFAULT 1,
-                    first_seen_utc TEXT NOT NULL DEFAULT '',
-                    last_seen_utc TEXT NOT NULL DEFAULT '',
-                    state_changed_utc TEXT NOT NULL DEFAULT '',
-                    updated_at_utc TEXT NOT NULL DEFAULT '',
-                    task_id TEXT NOT NULL DEFAULT ''
-                )
-                """;
-            items.ExecuteNonQuery();
-        }
-
-        EnsureCollectionSubscriptionColumns(transaction);
-        if (RequiresCollectionKeyMigration(transaction))
-        {
-            using (var dropLegacyIndexes = connection.CreateCommand())
-            {
-                dropLegacyIndexes.Transaction = transaction;
-                dropLegacyIndexes.CommandText = """
-                    DROP INDEX IF EXISTS idx_collection_subscriptions_canonical_key;
-                    DROP INDEX IF EXISTS idx_collection_subscription_items_key;
-                    """;
-                dropLegacyIndexes.ExecuteNonQuery();
-            }
-
-            NormalizeLegacyCollectionKeys(transaction);
-            MergeDuplicateCollectionSubscriptions(transaction);
-            MergeDuplicateCollectionItems(transaction);
-
-            using var uniqueIndexes = connection.CreateCommand();
-            uniqueIndexes.Transaction = transaction;
-            uniqueIndexes.CommandText = """
+            db.Execute("""
+                DROP INDEX IF EXISTS idx_collection_subscriptions_canonical_key;
+                DROP INDEX IF EXISTS idx_collection_subscription_items_key;
+                """);
+            NormalizeLegacyCollectionKeys(db);
+            MergeDuplicateCollectionSubscriptions(db);
+            MergeDuplicateCollectionItems(db);
+            db.Execute("""
                 CREATE UNIQUE INDEX idx_collection_subscriptions_canonical_key
-                ON collection_subscriptions (canonical_key);
+                    ON collection_subscriptions (canonical_key);
                 CREATE UNIQUE INDEX idx_collection_subscription_items_key
-                ON collection_subscription_items (subscription_id, entry_key);
-                """;
-            uniqueIndexes.ExecuteNonQuery();
+                    ON collection_subscription_items (subscription_id, entry_key);
+                """);
         }
 
-        using var indexes = connection.CreateCommand();
-        indexes.Transaction = transaction;
-        indexes.CommandText = """
+        db.Execute("""
             CREATE INDEX IF NOT EXISTS idx_collection_subscriptions_due
-            ON collection_subscriptions (auto_check_enabled, next_check_utc);
+                ON collection_subscriptions (auto_check_enabled, next_check_utc);
             CREATE INDEX IF NOT EXISTS idx_collection_subscription_items_pending
-            ON collection_subscription_items (subscription_id, is_present, state);
-            """;
-        indexes.ExecuteNonQuery();
+                ON collection_subscription_items (subscription_id, is_present, state);
+            """);
         transaction.Commit();
     }
 
-    private bool RequiresCollectionKeyMigration(SqliteTransaction transaction)
+    private static bool RequiresCollectionKeyMigration(HistoryDatabase db)
     {
-        if (!HasCollectionKeyIndex(transaction, "collection_subscriptions",
+        if (!HasCollectionKeyIndex(db, "collection_subscriptions",
                 "idx_collection_subscriptions_canonical_key", ["canonical_key"])
-            || !HasCollectionKeyIndex(transaction, "collection_subscription_items",
+            || !HasCollectionKeyIndex(db, "collection_subscription_items",
                 "idx_collection_subscription_items_key", ["subscription_id", "entry_key"]))
         {
             return true;
@@ -118,9 +50,7 @@ internal sealed class CollectionSubscriptionSchema(SqliteConnection connection)
 
         // Valid unique indexes already guarantee there are no duplicate normalized
         // keys. Only legacy blank or untrimmed keys still require the merge pass.
-        using var invalidKeys = connection.CreateCommand();
-        invalidKeys.Transaction = transaction;
-        invalidKeys.CommandText = """
+        return db.Scalar("""
             SELECT EXISTS (
                 SELECT 1 FROM collection_subscriptions
                 WHERE canonical_key IS NULL OR TRIM(canonical_key) = ''
@@ -130,36 +60,24 @@ internal sealed class CollectionSubscriptionSchema(SqliteConnection connection)
                 WHERE entry_key IS NULL OR TRIM(entry_key) = ''
                    OR entry_key <> TRIM(entry_key)
             )
-            """;
-        return Convert.ToInt64(invalidKeys.ExecuteScalar(), CultureInfo.InvariantCulture) != 0;
+            """) is 1L;
     }
 
-    private bool HasCollectionKeyIndex(
-        SqliteTransaction transaction,
+    private static bool HasCollectionKeyIndex(
+        HistoryDatabase db,
         string tableName,
         string indexName,
         IReadOnlyList<string> expectedColumns)
     {
-        using (var index = connection.CreateCommand())
-        {
-            index.Transaction = transaction;
-            index.CommandText = """
+        if (db.Scalar("""
                 SELECT 1 FROM pragma_index_list($tableName)
                 WHERE name = $indexName AND "unique" = 1 AND partial = 0
-                """;
-            index.Parameters.AddWithValue("$tableName", tableName);
-            index.Parameters.AddWithValue("$indexName", indexName);
-            if (index.ExecuteScalar() is null)
-                return false;
-        }
+                """, ("$tableName", tableName), ("$indexName", indexName)) is null)
+            return false;
 
-        using var columns = connection.CreateCommand();
-        columns.Transaction = transaction;
-        columns.CommandText = """
-            SELECT name, coll FROM pragma_index_xinfo($indexName)
-            WHERE key = 1 ORDER BY seqno
-            """;
-        columns.Parameters.AddWithValue("$indexName", indexName);
+        using var columns = db.Command("""
+            SELECT name, coll FROM pragma_index_xinfo($indexName) WHERE key = 1 ORDER BY seqno
+            """, ("$indexName", indexName));
         using var reader = columns.ExecuteReader();
         foreach (var expectedColumn in expectedColumns)
         {
@@ -174,9 +92,17 @@ internal sealed class CollectionSubscriptionSchema(SqliteConnection connection)
         return !reader.Read();
     }
 
-    private void EnsureCollectionSubscriptionColumns(SqliteTransaction transaction)
+    // Creation and legacy ALTER TABLE share one column definition per persisted field.
+    private static void EnsureTable(HistoryDatabase db, string name, Dictionary<string, string> columns)
     {
-        EnsureTableColumns(connection, "collection_subscriptions", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        var definitions = string.Join(", ", columns.Select(pair => $"{pair.Key} {pair.Value}"));
+        db.Execute($"CREATE TABLE IF NOT EXISTS {name} (id INTEGER PRIMARY KEY AUTOINCREMENT, {definitions})");
+        EnsureTableColumns(db.Connection, name, columns, db.Transaction);
+    }
+
+    private static void EnsureTables(HistoryDatabase db)
+    {
+        EnsureTable(db, "collection_subscriptions", new()
         {
             ["canonical_key"] = "TEXT NOT NULL DEFAULT ''",
             ["source_url"] = "TEXT NOT NULL DEFAULT ''",
@@ -196,9 +122,9 @@ internal sealed class CollectionSubscriptionSchema(SqliteConnection connection)
             ["failure_message"] = "TEXT NOT NULL DEFAULT ''",
             ["created_at_utc"] = "TEXT NOT NULL DEFAULT ''",
             ["updated_at_utc"] = "TEXT NOT NULL DEFAULT ''"
-        }, transaction);
+        });
 
-        EnsureTableColumns(connection, "collection_subscription_items", new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
+        EnsureTable(db, "collection_subscription_items", new()
         {
             ["subscription_id"] = "INTEGER NOT NULL DEFAULT 0",
             ["entry_key"] = "TEXT NOT NULL DEFAULT ''",
@@ -214,14 +140,11 @@ internal sealed class CollectionSubscriptionSchema(SqliteConnection connection)
             ["state_changed_utc"] = "TEXT NOT NULL DEFAULT ''",
             ["updated_at_utc"] = "TEXT NOT NULL DEFAULT ''",
             ["task_id"] = "TEXT NOT NULL DEFAULT ''"
-        }, transaction);
+        });
     }
 
-    private void NormalizeLegacyCollectionKeys(SqliteTransaction transaction)
-    {
-        using var normalize = connection.CreateCommand();
-        normalize.Transaction = transaction;
-        normalize.CommandText = """
+    private static void NormalizeLegacyCollectionKeys(HistoryDatabase db)
+        => db.Execute("""
             UPDATE collection_subscriptions
             SET canonical_key = CASE
                 WHEN TRIM(COALESCE(canonical_key, '')) = '' THEN 'legacy:subscription:' || id
@@ -232,40 +155,18 @@ internal sealed class CollectionSubscriptionSchema(SqliteConnection connection)
                 WHEN TRIM(COALESCE(entry_key, '')) = '' THEN 'legacy:item:' || id
                 ELSE TRIM(entry_key)
             END;
-            """;
-        normalize.ExecuteNonQuery();
-    }
+            """);
 
-    private void MergeDuplicateCollectionSubscriptions(SqliteTransaction transaction)
+    private static void MergeDuplicateCollectionSubscriptions(HistoryDatabase db)
     {
-        var duplicateKeys = new List<string>();
-        using (var duplicates = connection.CreateCommand())
-        {
-            duplicates.Transaction = transaction;
-            duplicates.CommandText = """
-                SELECT canonical_key
-                FROM collection_subscriptions
-                GROUP BY canonical_key
-                HAVING COUNT(*) > 1
-                """;
-            using var reader = duplicates.ExecuteReader();
-            while (reader.Read())
-                duplicateKeys.Add(ReadString(reader, 0));
-        }
-
+        var duplicateKeys = db.Query("""
+            SELECT canonical_key FROM collection_subscriptions GROUP BY canonical_key HAVING COUNT(*) > 1
+            """, row => ReadString(row, 0));
         foreach (var canonicalKey in duplicateKeys)
         {
-            var rows = new List<CollectionSubscription>();
-            using (var read = connection.CreateCommand())
-            {
-                read.Transaction = transaction;
-                read.CommandText = $"SELECT {CollectionSubscriptionColumns} FROM collection_subscriptions WHERE canonical_key = $canonicalKey";
-                read.Parameters.AddWithValue("$canonicalKey", canonicalKey);
-                using var reader = read.ExecuteReader();
-                while (reader.Read())
-                    rows.Add(ReadCollectionSubscription(reader));
-            }
-
+            var rows = db.Query($"""
+                SELECT {CollectionSubscriptionColumns} FROM collection_subscriptions WHERE canonical_key = $key
+                """, ReadCollectionSubscription, ("$key", canonicalKey));
             var ordered = rows
                 .OrderByDescending(row => row.UpdatedAtUtc)
                 .ThenByDescending(row => row.LastSuccessUtc)
@@ -293,99 +194,39 @@ internal sealed class CollectionSubscriptionSchema(SqliteConnection connection)
 
             foreach (var duplicate in rows.Where(row => row.Id != keeper.Id))
             {
-                using (var moveItems = connection.CreateCommand())
-                {
-                    moveItems.Transaction = transaction;
-                    moveItems.CommandText = "UPDATE collection_subscription_items SET subscription_id = $keeperId WHERE subscription_id = $duplicateId";
-                    moveItems.Parameters.AddWithValue("$keeperId", keeper.Id);
-                    moveItems.Parameters.AddWithValue("$duplicateId", duplicate.Id);
-                    moveItems.ExecuteNonQuery();
-                }
-
-                using var delete = connection.CreateCommand();
-                delete.Transaction = transaction;
-                delete.CommandText = "DELETE FROM collection_subscriptions WHERE id = $id";
-                delete.Parameters.AddWithValue("$id", duplicate.Id);
-                delete.ExecuteNonQuery();
+                db.Execute("""
+                    UPDATE collection_subscription_items SET subscription_id = $keeper WHERE subscription_id = $id;
+                    DELETE FROM collection_subscriptions WHERE id = $id;
+                    """, ("$keeper", keeper.Id), ("$id", duplicate.Id));
             }
 
-            WriteMergedCollectionSubscription(keeper, transaction);
+            using var update = db.Command($"""
+                UPDATE collection_subscriptions SET {SettingsAssignment},
+                    last_attempt_utc = $attempt, last_success_utc = $success, next_check_utc = $next,
+                    failure_message = $failure, created_at_utc = $created, updated_at_utc = $updated
+                WHERE id = $id
+                """, ("$attempt", ToCollectionDbValue(keeper.LastAttemptUtc)), ("$success", ToCollectionDbValue(keeper.LastSuccessUtc)),
+                ("$next", ToCollectionDbValue(keeper.NextCheckUtc)), ("$failure", keeper.FailureMessage),
+                ("$created", FormatCollectionDateOrEmpty(keeper.CreatedAtUtc)), ("$updated", FormatCollectionDateOrEmpty(keeper.UpdatedAtUtc)),
+                ("$id", keeper.Id));
+            AddCollectionSubscriptionSettingsParameters(update, keeper);
+            update.ExecuteNonQuery();
         }
     }
 
-    private void WriteMergedCollectionSubscription(
-        CollectionSubscription subscription,
-        SqliteTransaction transaction)
+    private static void MergeDuplicateCollectionItems(HistoryDatabase db)
     {
-        using var update = connection.CreateCommand();
-        update.Transaction = transaction;
-        update.CommandText = """
-            UPDATE collection_subscriptions
-            SET source_url = $sourceUrl,
-                platform = $platform,
-                title = $title,
-                output_directory = $outputDirectory,
-                format = $format,
-                quality = $quality,
-                subtitle = $subtitle,
-                batch_id = $batchId,
-                batch_name = $batchName,
-                auto_check_enabled = $autoCheckEnabled,
-                check_interval_minutes = $checkIntervalMinutes,
-                last_attempt_utc = $lastAttemptUtc,
-                last_success_utc = $lastSuccessUtc,
-                next_check_utc = $nextCheckUtc,
-                failure_message = $failureMessage,
-                created_at_utc = $createdAtUtc,
-                updated_at_utc = $updatedAtUtc
-            WHERE id = $id
-            """;
-        AddCollectionSubscriptionSettingsParameters(update, subscription);
-        update.Parameters.AddWithValue("$lastAttemptUtc", ToCollectionDbValue(subscription.LastAttemptUtc));
-        update.Parameters.AddWithValue("$lastSuccessUtc", ToCollectionDbValue(subscription.LastSuccessUtc));
-        update.Parameters.AddWithValue("$nextCheckUtc", ToCollectionDbValue(subscription.NextCheckUtc));
-        update.Parameters.AddWithValue("$failureMessage", subscription.FailureMessage);
-        update.Parameters.AddWithValue("$createdAtUtc", FormatCollectionDateOrEmpty(subscription.CreatedAtUtc));
-        update.Parameters.AddWithValue("$updatedAtUtc", FormatCollectionDateOrEmpty(subscription.UpdatedAtUtc));
-        update.Parameters.AddWithValue("$id", subscription.Id);
-        update.ExecuteNonQuery();
-    }
+        var keys = db.Query("""
+            SELECT subscription_id, entry_key FROM collection_subscription_items
+            GROUP BY subscription_id, entry_key HAVING COUNT(*) > 1
+            """, row => (SubscriptionId: ReadNonNegativeInt64(row, 0), EntryKey: ReadString(row, 1)));
 
-    private void MergeDuplicateCollectionItems(SqliteTransaction transaction)
-    {
-        var duplicateKeys = new List<(long SubscriptionId, string EntryKey)>();
-        using (var duplicates = connection.CreateCommand())
+        foreach (var duplicateKey in keys)
         {
-            duplicates.Transaction = transaction;
-            duplicates.CommandText = """
-                SELECT subscription_id, entry_key
-                FROM collection_subscription_items
-                GROUP BY subscription_id, entry_key
-                HAVING COUNT(*) > 1
-                """;
-            using var reader = duplicates.ExecuteReader();
-            while (reader.Read())
-            {
-                duplicateKeys.Add((
-                    ReadNonNegativeInt64(reader, 0),
-                    ReadString(reader, 1)));
-            }
-        }
-
-        foreach (var duplicateKey in duplicateKeys)
-        {
-            var rows = new List<CollectionSubscriptionItem>();
-            using (var read = connection.CreateCommand())
-            {
-                read.Transaction = transaction;
-                read.CommandText = $"SELECT {CollectionSubscriptionItemColumns} FROM collection_subscription_items WHERE subscription_id = $subscriptionId AND entry_key = $entryKey";
-                read.Parameters.AddWithValue("$subscriptionId", duplicateKey.SubscriptionId);
-                read.Parameters.AddWithValue("$entryKey", duplicateKey.EntryKey);
-                using var reader = read.ExecuteReader();
-                while (reader.Read())
-                    rows.Add(ReadCollectionSubscriptionItem(reader));
-            }
-
+            var rows = db.Query($"""
+                SELECT {CollectionSubscriptionItemColumns} FROM collection_subscription_items
+                WHERE subscription_id = $subscription AND entry_key = $key
+                """, ReadCollectionSubscriptionItem, ("$subscription", duplicateKey.SubscriptionId), ("$key", duplicateKey.EntryKey));
             var stateWinner = rows
                 .OrderByDescending(row => GetCollectionItemMigrationStatePriority(row.State))
                 .ThenByDescending(row => !string.IsNullOrWhiteSpace(row.TaskId))
@@ -419,25 +260,15 @@ internal sealed class CollectionSubscriptionSchema(SqliteConnection connection)
                 TaskId = stateWinner.TaskId
             };
 
-            WriteMergedCollectionItem(merged, transaction);
+            WriteMergedCollectionItem(merged, db);
             foreach (var duplicate in rows.Where(row => row.Id != merged.Id))
-            {
-                using var delete = connection.CreateCommand();
-                delete.Transaction = transaction;
-                delete.CommandText = "DELETE FROM collection_subscription_items WHERE id = $id";
-                delete.Parameters.AddWithValue("$id", duplicate.Id);
-                delete.ExecuteNonQuery();
-            }
+                db.Execute("DELETE FROM collection_subscription_items WHERE id = $id", ("$id", duplicate.Id));
         }
     }
 
-    private void WriteMergedCollectionItem(
-        CollectionSubscriptionItem item,
-        SqliteTransaction transaction)
+    private static void WriteMergedCollectionItem(CollectionSubscriptionItem item, HistoryDatabase db)
     {
-        using var update = connection.CreateCommand();
-        update.Transaction = transaction;
-        update.CommandText = """
+        using var update = db.Command("""
             UPDATE collection_subscription_items
             SET subscription_id = $subscriptionId,
                 entry_key = $entryKey,
@@ -454,7 +285,7 @@ internal sealed class CollectionSubscriptionSchema(SqliteConnection connection)
                 updated_at_utc = $updatedAtUtc,
                 task_id = $taskId
             WHERE id = $id
-            """;
+            """);
         update.Parameters.AddWithValue("$subscriptionId", item.SubscriptionId);
         update.Parameters.AddWithValue("$entryKey", item.EntryKey);
         update.Parameters.AddWithValue("$entryId", item.EntryId);

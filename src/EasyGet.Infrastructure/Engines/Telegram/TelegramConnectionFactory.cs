@@ -1,5 +1,4 @@
 using System.Globalization;
-using System.IO;
 using System.Net;
 using System.Net.Sockets;
 using System.Text;
@@ -196,7 +195,7 @@ internal static class TelegramConnectionFactory
                 || response[count - 2] != '\r' || response[count - 1] != '\n')
                 continue;
 
-            var header = Encoding.ASCII.GetString(response.ToArray());
+            var header = Encoding.ASCII.GetString([.. response]);
             var firstLine = header[..header.IndexOf("\r\n", StringComparison.Ordinal)];
             var fields = firstLine.Split(' ', 3, StringSplitOptions.RemoveEmptyEntries);
             if (fields.Length < 2 || fields[0] is not ("HTTP/1.0" or "HTTP/1.1")

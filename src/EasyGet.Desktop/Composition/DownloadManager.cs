@@ -64,12 +64,9 @@ internal sealed class WpfQueueDispatcher(Dispatcher dispatcher) : IQueueDispatch
 
     public void Post(Action action)
     {
-        if (dispatcher.CheckAccess())
-        {
-            action();
+        // Always enqueue so bursts of state changes share one snapshot on the owner thread.
+        if (dispatcher.HasShutdownStarted || dispatcher.HasShutdownFinished)
             return;
-        }
-
         try
         {
             _ = dispatcher.BeginInvoke(action);

@@ -4,6 +4,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Interop;
+using System.Windows.Threading;
 
 namespace EasyGet.Services;
 
@@ -53,17 +54,12 @@ public sealed class TrayIconService : IDisposable
 
         try
         {
-            var dispatcher = Application.Current?.Dispatcher;
-            if (dispatcher is not null && !dispatcher.CheckAccess())
+            return UiDispatcher.InvokeIfRunning(() =>
             {
-                if (dispatcher.HasShutdownStarted)
-                    return false;
-
-                return dispatcher.Invoke(() => TryInitialize());
-            }
-
-            InitializeCore();
-            return _isAdded;
+                if (!_isAdded && !_disposed)
+                    InitializeCore();
+                return _isAdded && !_disposed;
+            });
         }
         catch (Exception ex)
         {
@@ -103,15 +99,9 @@ public sealed class TrayIconService : IDisposable
         var data = CreateNotifyData(NotifyIconMessage | NotifyIconIcon | NotifyIconTip);
         data.IconHandle = _iconHandle;
         data.Tooltip = TrimBalloonText("EasyGet", 127);
-        if (!ShellNotifyIcon(NotifyIconAdd, ref data))
-        {
-            _isAdded = false;
-            if (!reuseExistingWindow)
-                CleanupResourcesSafely();
-            return;
-        }
-
-        _isAdded = true;
+        _isAdded = ShellNotifyIcon(NotifyIconAdd, ref data);
+        if (!_isAdded && !reuseExistingWindow)
+            CleanupResourcesSafely();
     }
 
     public void ShowNotification(string title, string message, bool isError = false)
@@ -119,42 +109,27 @@ public sealed class TrayIconService : IDisposable
         if (_disposed)
             return;
 
-        var dispatcher = Application.Current?.Dispatcher;
-        if (dispatcher is not null && !dispatcher.CheckAccess())
+        // Notifications must not block download workers on the shell thread.
+        UiDispatcher.Post(() =>
         {
-            if (dispatcher.HasShutdownStarted)
+            if (!TryInitialize())
                 return;
 
+            var data = CreateNotifyData(NotifyIconInfo);
+            data.InfoTitle = TrimBalloonText(title, 63);
+            data.Info = TrimBalloonText(message, 255);
+            data.InfoFlags = isError ? NotifyError : NotifyInfo;
             try
             {
-                _ = dispatcher.BeginInvoke(() => ShowNotification(title, message, isError));
+                if (ShouldReAddIcon(_isAdded, ShellNotifyIcon(NotifyIconModify, ref data)))
+                    _isAdded = false;
             }
             catch (Exception ex)
             {
-                Debug.WriteLine($"[TrayIconService] Tray notification dispatch failed: {ex.Message}");
+                Debug.WriteLine($"[TrayIconService] Tray notification failed: {ex.Message}");
+                CleanupResourcesSafely();
             }
-
-            return;
-        }
-
-        if (!TryInitialize())
-            return;
-
-        var data = CreateNotifyData(NotifyIconInfo);
-        data.InfoTitle = TrimBalloonText(title, 63);
-        data.Info = TrimBalloonText(message, 255);
-        data.InfoFlags = isError ? NotifyError : NotifyInfo;
-        try
-        {
-            var modifySucceeded = ShellNotifyIcon(NotifyIconModify, ref data);
-            if (ShouldReAddIcon(_isAdded, modifySucceeded))
-                _isAdded = false;
-        }
-        catch (Exception ex)
-        {
-            Debug.WriteLine($"[TrayIconService] Tray notification failed: {ex.Message}");
-            CleanupResourcesSafely();
-        }
+        }, Application.Current?.Dispatcher, DispatcherPriority.Normal);
     }
 
     internal static string TrimBalloonText(string? value, int maximumLength)
@@ -273,22 +248,17 @@ public sealed class TrayIconService : IDisposable
         _disposed = true;
         try
         {
-            var dispatcher = Application.Current?.Dispatcher;
-            if (dispatcher is not null && !dispatcher.CheckAccess())
+            UiDispatcher.InvokeIfRunning(() =>
             {
-                if (dispatcher.HasShutdownStarted)
-                    return;
-
-                dispatcher.Invoke(CleanupResourcesSafely);
-                return;
-            }
+                CleanupResourcesSafely();
+                return true;
+            });
         }
         catch (Exception ex)
         {
             Debug.WriteLine($"[TrayIconService] Tray cleanup dispatch failed: {ex.Message}");
+            CleanupResourcesSafely();
         }
-
-        CleanupResourcesSafely();
     }
 
     private void CleanupResourcesSafely()

@@ -1,7 +1,3 @@
-using System.IO;
-using EasyGet.Models;
-using EasyGet.Services;
-
 namespace EasyGet.ViewModels;
 
 internal static class BatchSubscriptionPlan
@@ -12,20 +8,21 @@ internal static class BatchSubscriptionPlan
     {
         var confirmedByKey = confirmedItems
             .Where(item => !string.IsNullOrWhiteSpace(item.CollectionEntryKey))
-            .GroupBy(item => item.CollectionEntryKey, StringComparer.Ordinal)
-            .ToDictionary(group => group.Key, group => group.First(), StringComparer.Ordinal);
+            .DistinctBy(item => item.CollectionEntryKey, StringComparer.Ordinal)
+            .ToDictionary(item => item.CollectionEntryKey, StringComparer.Ordinal);
 
         return playlist.Entries
-            .Where(entry => !string.IsNullOrWhiteSpace(entry.StableKey))
-            .GroupBy(entry => entry.StableKey, StringComparer.Ordinal)
-            .Select(group => group.First())
-            .Select((entry, index) =>
+            .Select(entry => (entry, key: entry.StableKey))
+            .Where(pair => !string.IsNullOrWhiteSpace(pair.key))
+            .DistinctBy(pair => pair.key, StringComparer.Ordinal)
+            .Select((pair, index) =>
             {
-                confirmedByKey.TryGetValue(entry.StableKey, out var confirmed);
+                var (entry, key) = pair;
+                confirmedByKey.TryGetValue(key, out var confirmed);
                 var resolvedTitle = confirmed?.ResolvedInfo?.Title?.Trim() ?? "";
                 return new CollectionSubscriptionItemSnapshot
                 {
-                    EntryKey = entry.StableKey,
+                    EntryKey = key,
                     EntryId = entry.Id.Trim(),
                     Url = entry.Url.Trim(),
                     Title = string.IsNullOrWhiteSpace(entry.OriginalTitle)
@@ -55,35 +52,22 @@ internal static class BatchSubscriptionPlan
         IEnumerable<ConfirmedBatchItem> remaining,
         IReadOnlyDictionary<string, DownloadTask> trackingTasksByKey)
     {
-        var recoveryUpdates = new List<CollectionSubscriptionItemStateUpdate>();
+        var updates = new List<CollectionSubscriptionItemStateUpdate>();
         if (!primaryEnqueued && !string.IsNullOrWhiteSpace(task.CollectionEntryKey))
-        {
-            recoveryUpdates.Add(new CollectionSubscriptionItemStateUpdate
-            {
-                EntryKey = task.CollectionEntryKey,
-                State = CollectionSubscriptionItemState.Failed,
-                TaskId = "",
-                ExpectedTaskId = task.Id
-            });
-        }
+            updates.Add(CollectionSubscriptionItemStateUpdate.Transition(
+                task.CollectionEntryKey, CollectionSubscriptionItemState.Failed, task.Id));
 
-        foreach (var pendingItem in remaining)
-        {
-            if (!trackingTasksByKey.TryGetValue(
-                    pendingItem.CollectionEntryKey,
-                    out var pendingTask))
-            {
-                continue;
-            }
+        foreach (var item in remaining)
+            if (trackingTasksByKey.TryGetValue(item.CollectionEntryKey, out var pending))
+                updates.Add(CollectionSubscriptionItemStateUpdate.Transition(
+                    item.CollectionEntryKey, CollectionSubscriptionItemState.New, pending.Id));
 
-            recoveryUpdates.Add(new CollectionSubscriptionItemStateUpdate
-            {
-                EntryKey = pendingItem.CollectionEntryKey,
-                State = CollectionSubscriptionItemState.New,
-                TaskId = "",
-                ExpectedTaskId = pendingTask.Id
-            });
-        }
-        return recoveryUpdates;
+        return updates;
     }
+
+    internal static DownloadBatchContext Context(CollectionSubscription saved, string title)
+        => new(string.IsNullOrWhiteSpace(saved.BatchId)
+                ? BatchDownloadOrganizer.CreateBatchId(saved.SourceUrl, saved.Title) : saved.BatchId,
+            string.IsNullOrWhiteSpace(saved.BatchName) ? ResolveName(saved.Title, saved.OutputDirectory) : saved.BatchName,
+            saved.OutputDirectory, title);
 }

@@ -1,9 +1,5 @@
 using System.Collections.ObjectModel;
 using System.Diagnostics;
-using CommunityToolkit.Mvvm.ComponentModel;
-using CommunityToolkit.Mvvm.Input;
-using EasyGet.Models;
-using EasyGet.Services;
 
 namespace EasyGet.ViewModels;
 
@@ -89,14 +85,7 @@ public partial class HistoryViewModel : ObservableObject, IDisposable
     public bool ShouldShowFolderOnlyHint => HasVisibleHistory && !HasDisplayedHistoryCards;
     public bool CanCreateFolder => !string.IsNullOrWhiteSpace(NewFolderName);
     public string SelectionSummaryText => $"已选择 {SelectedCount} 项";
-    public bool AreAllVisibleItemsSelected
-    {
-        get
-        {
-            var items = GetCurrentLocationItems().ToList();
-            return items.Count > 0 && items.All(item => item.IsSelected);
-        }
-    }
+    public bool AreAllVisibleItemsSelected => _displayedItems.Length > 0 && _displayedItems.All(item => item.IsSelected);
     public string SelectAllVisibleActionText
         => AreAllVisibleItemsSelected ? "取消全选" : "全选当前";
     public string SelectAllVisibleActionGlyph
@@ -119,9 +108,9 @@ public partial class HistoryViewModel : ObservableObject, IDisposable
     public string WorkspaceSummaryText
         => $"{HistoryFolders.Count} 个自定义文件夹 · {BatchFolderCards.Count} 个批量文件夹";
     public string CurrentLocationPathText => ResolveCurrentLocationPath();
-    public string CurrentLocationFileCountText => GetCurrentLocationSummaryItems().Count.ToString("N0");
+    public string CurrentLocationFileCountText => _locationItems.Count.ToString("N0");
     public string CurrentLocationSizeText
-        => ByteSizeFormatter.FormatClampZero(HistoryGrouping.SumFileSizes(GetCurrentLocationSummaryItems()));
+        => ByteSizeFormatter.FormatClampZero(HistoryGrouping.SumFileSizes(_locationItems));
 
     [ObservableProperty] private int _totalHistoryCount;
     [ObservableProperty] private string _storageStatusText = "磁盘空间获取中";
@@ -140,7 +129,6 @@ public partial class HistoryViewModel : ObservableObject, IDisposable
             folder.IsSelected = value == folder.Id;
         ClearSelection();
         RebuildHistoryGroups();
-        NotifyLocationState();
     }
 
     partial void OnSelectedBatchKeyChanged(string? value)
@@ -152,7 +140,6 @@ public partial class HistoryViewModel : ObservableObject, IDisposable
             group.IsSelected = string.Equals(value, group.Key, StringComparison.Ordinal);
         ClearSelection();
         RebuildHistoryGroups();
-        NotifyLocationState();
     }
 
     partial void OnSearchKeywordChanged(string value)
@@ -187,12 +174,12 @@ public partial class HistoryViewModel : ObservableObject, IDisposable
     }
 
     public string[] MediaFilterOptions { get; } = ["全部", "视频", "音频"];
-    public ObservableCollection<DownloadHistory> HistoryItems { get; } = [];
-    public ObservableCollection<DownloadHistoryGroup> HistoryGroups { get; } = [];
-    public ObservableCollection<HistoryCardRow> HistoryCardRows { get; } = [];
-    public ObservableCollection<DownloadHistoryGroup> BatchFolderCards { get; } = [];
-    public ObservableCollection<HistoryFolder> HistoryFolders { get; } = [];
-    public ObservableCollection<HistoryMoveTarget> BulkTargetFolders { get; } = [];
+    public SnapshotCollection<DownloadHistory> HistoryItems { get; } = [];
+    public SnapshotCollection<DownloadHistoryGroup> HistoryGroups { get; } = [];
+    public SnapshotCollection<HistoryCardRow> HistoryCardRows { get; } = [];
+    public SnapshotCollection<DownloadHistoryGroup> BatchFolderCards { get; } = [];
+    public SnapshotCollection<HistoryFolder> HistoryFolders { get; } = [];
+    public SnapshotCollection<HistoryMoveTarget> BulkTargetFolders { get; } = [];
 
     public event Action<string, bool>? RequestShowNotification;
 
@@ -297,21 +284,13 @@ public partial class HistoryViewModel : ObservableObject, IDisposable
 
     private void SchedulePendingHistoryAdded()
     {
-        var shouldSchedule = false;
         lock (_historyAddedGate)
         {
-            if (!_isDisposed
-                && Volatile.Read(ref _hasLoadedHistory)
-                && _pendingHistoryAdded.Count > 0
-                && !_historyAddedDrainScheduled)
-            {
-                _historyAddedDrainScheduled = true;
-                shouldSchedule = true;
-            }
+            if (_isDisposed || !Volatile.Read(ref _hasLoadedHistory)
+                || _pendingHistoryAdded.Count == 0 || _historyAddedDrainScheduled)
+                return;
+            _historyAddedDrainScheduled = true;
         }
-
-        if (!shouldSchedule)
-            return;
 
         try
         {
@@ -335,21 +314,9 @@ public partial class HistoryViewModel : ObservableObject, IDisposable
         }
         finally
         {
-            var shouldReschedule = false;
             lock (_historyAddedGate)
-            {
                 _historyAddedDrainScheduled = false;
-                if (!_isDisposed
-                    && Volatile.Read(ref _hasLoadedHistory)
-                    && _pendingHistoryAdded.Count > 0)
-                {
-                    _historyAddedDrainScheduled = true;
-                    shouldReschedule = true;
-                }
-            }
-
-            if (shouldReschedule)
-                _scheduleHistoryUpdate(DrainPendingHistoryAddedAsync);
+            SchedulePendingHistoryAdded();
         }
     }
 
@@ -367,7 +334,7 @@ public partial class HistoryViewModel : ObservableObject, IDisposable
                 if (_pendingHistoryAdded.Count == 0)
                     return false;
 
-                pendingItems = _pendingHistoryAdded.Values.ToList();
+                pendingItems = [.. _pendingHistoryAdded.Values];
                 _pendingHistoryAdded.Clear();
             }
 
@@ -423,21 +390,14 @@ public partial class HistoryViewModel : ObservableObject, IDisposable
                 ApplyHistoryItemEnrichment(result, folderNames);
                 result.Item.IsRecentlyCompleted = true;
                 result.Item.PropertyChanged += OnHistoryItemPropertyChanged;
-                HistoryItems.Add(result.Item);
                 addedItems.Add(result.Item);
                 shouldRebuild = true;
             }
 
             if (shouldRebuild)
             {
-                var orderedItems = HistoryItems
-                    .OrderByDescending(item => item.DownloadTime)
-                    .ThenByDescending(item => item.Id)
-                    .ToList();
-                HistoryItems.Clear();
-                foreach (var item in orderedItems)
-                    HistoryItems.Add(item);
-
+                if (addedItems.Count != 0)
+                    HistoryItems.ReplaceWith(InHistoryOrder(HistoryItems.Concat(addedItems)));
                 RebuildHistoryGroups();
             }
             else
@@ -480,12 +440,9 @@ public partial class HistoryViewModel : ObservableObject, IDisposable
     /// 加载/刷新历史记录
     /// </summary>
     [RelayCommand]
-    public async Task LoadHistory()
-    {
-        await LoadHistoryCore(
+    public async Task LoadHistory() => await LoadHistoryCore(
             string.IsNullOrWhiteSpace(SearchKeyword) ? null : SearchKeyword,
             SelectedMediaFilter);
-    }
 
     public Task EnsureHistoryLoadedAsync()
     {
@@ -532,11 +489,7 @@ public partial class HistoryViewModel : ObservableObject, IDisposable
             var items = await _historyService.GetAllAsync(searchKeyword);
             // Primary keys are unique. Keep the date sort because legacy timestamps
             // may parse differently from SQLite's raw text ordering.
-            var filteredItems = items
-                .Where(item => MatchesMediaFilter(item, mediaFilter))
-                .OrderByDescending(item => item.DownloadTime)
-                .ThenByDescending(item => item.Id)
-                .ToList();
+            var filteredItems = InHistoryOrder(items.Where(item => MatchesMediaFilter(item, mediaFilter)));
             var folderNames = folders.ToDictionary(folder => folder.Id, folder => folder.Name);
 
             var bulkTargetSnapshotTask = LoadBulkTargetFolderSnapshotAsync(
@@ -554,22 +507,18 @@ public partial class HistoryViewModel : ObservableObject, IDisposable
             TotalHistoryCount = totalCount;
             UnfiledHistoryCount = unfiledCount;
             UnsubscribeHistoryItems();
-            HistoryItems.Clear();
             foreach (var result in fileExistsResults)
             {
                 ApplyHistoryItemEnrichment(result, folderNames);
                 lock (_historyAddedGate)
                     result.Item.IsRecentlyCompleted = _recentlyCompletedHistoryIds.Contains(result.Item.Id);
                 result.Item.PropertyChanged += OnHistoryItemPropertyChanged;
-                HistoryItems.Add(result.Item);
             }
+            HistoryItems.ReplaceWith(fileExistsResults.Select(result => result.Item));
 
-            HistoryFolders.Clear();
             foreach (var folder in folders)
-            {
                 folder.IsSelected = folder.Id == SelectedFolderId;
-                HistoryFolders.Add(folder);
-            }
+            HistoryFolders.ReplaceWith(folders);
 
             if (SelectedFolderId > 0 && HistoryFolders.All(folder => folder.Id != SelectedFolderId))
                 SelectedFolderId = null;
@@ -602,20 +551,22 @@ public partial class HistoryViewModel : ObservableObject, IDisposable
         }
     }
 
+    private static IOrderedEnumerable<DownloadHistory> InHistoryOrder(IEnumerable<DownloadHistory> items)
+        => items.OrderByDescending(item => item.DownloadTime).ThenByDescending(item => item.Id);
+
+    private DownloadHistory[] _displayedItems = [];
+    private IReadOnlyList<DownloadHistory> _locationItems = [];
+    private DownloadHistoryGroup? _selectedBatch;
+
     private void RebuildHistoryGroups()
     {
-        HistoryGroups.Clear();
-        BatchFolderCards.Clear();
-
-        var visibleItems = HistoryItems
-            .Where(MatchesSelectedFolder)
-            .ToList();
-
-        var grouping = HistoryGrouping.Build(visibleItems, SelectedBatchKey);
-        foreach (var folder in grouping.BatchFolders)
-            BatchFolderCards.Add(folder);
-        foreach (var group in grouping.Groups)
-            HistoryGroups.Add(group);
+        var visible = HistoryItems.Where(MatchesSelectedFolder).ToList();
+        var grouping = HistoryGrouping.Build(visible, SelectedBatchKey);
+        BatchFolderCards.ReplaceWith(grouping.BatchFolders);
+        HistoryGroups.ReplaceWith(grouping.Groups);
+        _selectedBatch = grouping.SelectedBatch;
+        _locationItems = _selectedBatch?.Items ?? (SelectedFolderId == null ? HistoryItems : visible);
+        _displayedItems = [.. grouping.Groups.SelectMany(group => group.Items)];
         if (grouping.SelectedBatch is null)
             ClearSelectedBatchWithoutRefresh();
         VisibleHistoryCount = grouping.VisibleCount;
@@ -673,9 +624,7 @@ public partial class HistoryViewModel : ObservableObject, IDisposable
             .Select(folder => folder.Directory)
             .Concat(historyDirectories)
             .Where(directory => !string.IsNullOrWhiteSpace(directory))
-            .Distinct(OperatingSystem.IsWindows()
-                ? StringComparer.OrdinalIgnoreCase
-                : StringComparer.Ordinal)
+            .Distinct(DownloadDirectories.Comparer)
             .ToArray();
         var discoveredDirectories = await _directoryDiscoveryService.DiscoverAsync(
             _configService.Config.DefaultDownloadPath,
@@ -698,25 +647,16 @@ public partial class HistoryViewModel : ObservableObject, IDisposable
             Name = folder.Name
         }));
 
+        var root = DownloadDirectories.NormalizeOptional(_configService.Config.DefaultDownloadPath);
+        var visible = IndexFolders(BatchFolderCards, group => group.Directory);
+        var persisted = IndexFolders(existingCollectionFolders, folder => folder.Directory);
         foreach (var directory in discoveredDirectories)
         {
-            var visibleBatch = BatchFolderCards.FirstOrDefault(group =>
-                ExistingCollectionFolderStore.PathsEqual(group.Directory, directory));
-            var persistedBatch = existingCollectionFolders.FirstOrDefault(folder =>
-                ExistingCollectionFolderStore.PathsEqual(folder.Directory, directory));
-            var displayName = HistoryDirectoryDiscoveryService.DescribeDirectory(
-                directory,
-                _configService.Config.DefaultDownloadPath);
-            var batchName = !string.IsNullOrWhiteSpace(visibleBatch?.Name)
-                ? visibleBatch.Name
-                : !string.IsNullOrWhiteSpace(persistedBatch?.Name)
-                    ? persistedBatch.Name
-                    : displayName;
-            var batchId = !string.IsNullOrWhiteSpace(visibleBatch?.BatchId)
-                ? visibleBatch.BatchId
-                : !string.IsNullOrWhiteSpace(persistedBatch?.BatchId)
-                    ? persistedBatch.BatchId
-                    : BatchDownloadOrganizer.CreateDirectoryGroupId(directory);
+            var current = visible.GetValueOrDefault(directory);
+            var saved = persisted.GetValueOrDefault(directory);
+            var displayName = HistoryDirectoryDiscoveryService.DescribeDirectory(directory, root);
+            var batchName = Prefer(current?.Name, saved?.Name) ?? displayName;
+            var batchId = Prefer(current?.BatchId, saved?.BatchId) ?? BatchDownloadOrganizer.CreateDirectoryGroupId(directory);
             targets.Add(new HistoryMoveTarget
             {
                 Kind = HistoryMoveTargetKind.LocalDirectory,
@@ -727,9 +667,7 @@ public partial class HistoryViewModel : ObservableObject, IDisposable
             });
         }
 
-        BulkTargetFolders.Clear();
-        foreach (var target in targets)
-            BulkTargetFolders.Add(target);
+        BulkTargetFolders.ReplaceWith(targets);
 
         BulkTargetFolder = previousTarget?.Kind switch
         {
@@ -746,6 +684,18 @@ public partial class HistoryViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(BulkTargetFolderPlaceholderText));
     }
 
+    private static string? Prefer(string? first, string? second)
+        => !string.IsNullOrWhiteSpace(first) ? first : !string.IsNullOrWhiteSpace(second) ? second : null;
+
+    private static Dictionary<string, T> IndexFolders<T>(IEnumerable<T> folders, Func<T, string> directory)
+    {
+        var byPath = new Dictionary<string, T>(DownloadDirectories.Comparer);
+        foreach (var folder in folders)
+            if (DownloadDirectories.NormalizeOptional(directory(folder)) is { Length: > 0 } key)
+                byPath.TryAdd(key, folder);
+        return byPath;
+    }
+
     private bool MatchesSelectedFolder(DownloadHistory item)
         => SelectedFolderId switch
         {
@@ -754,54 +704,17 @@ public partial class HistoryViewModel : ObservableObject, IDisposable
             var folderId => item.FolderId == folderId
         };
 
-    private IEnumerable<DownloadHistory> GetCurrentLocationItems()
-        => HistoryGroups.SelectMany(group => group.Items);
-
-    private IReadOnlyList<DownloadHistory> GetCurrentLocationSummaryItems()
-    {
-        if (!string.IsNullOrWhiteSpace(SelectedBatchKey))
-        {
-            var selectedBatch = BatchFolderCards.FirstOrDefault(
-                group => string.Equals(group.Key, SelectedBatchKey, StringComparison.Ordinal));
-            if (selectedBatch is not null)
-                return selectedBatch.Items;
-        }
-
-        if (SelectedFolderId is null)
-            return HistoryItems.ToList();
-
-        return HistoryItems
-            .Where(item => item.FolderId == SelectedFolderId.Value)
-            .ToList();
-    }
-
     private string ResolveCurrentLocationPath()
     {
-        var items = GetCurrentLocationSummaryItems();
-        if (!string.IsNullOrWhiteSpace(SelectedBatchKey))
-        {
-            var selectedBatch = BatchFolderCards.FirstOrDefault(
-                group => string.Equals(group.Key, SelectedBatchKey, StringComparison.Ordinal));
-            if (!string.IsNullOrWhiteSpace(selectedBatch?.Directory))
-                return selectedBatch.Directory.Trim();
+        if (!string.IsNullOrWhiteSpace(_selectedBatch?.Directory))
+            return _selectedBatch.Directory.Trim();
+        if (_selectedBatch is null && SelectedFolderId is not > 0)
+            return string.IsNullOrWhiteSpace(_configService.Config.DefaultDownloadPath)
+                ? "未设置下载路径" : _configService.Config.DefaultDownloadPath;
 
-            var inferredDirectory = HistoryGrouping.ResolveCommonOutputDirectory(items);
-            return !string.IsNullOrWhiteSpace(inferredDirectory)
-                ? inferredDirectory
-                : items.Count == 0 ? "暂无本地路径" : "多个本地位置";
-        }
-
-        if (SelectedFolderId > 0)
-        {
-            var commonDirectory = HistoryGrouping.ResolveCommonOutputDirectory(items);
-            return !string.IsNullOrWhiteSpace(commonDirectory)
-                ? commonDirectory
-                : items.Count == 0 ? "暂无本地路径" : "多个本地位置";
-        }
-
-        return string.IsNullOrWhiteSpace(_configService.Config.DefaultDownloadPath)
-            ? "未设置下载路径"
-            : _configService.Config.DefaultDownloadPath;
+        var directory = HistoryGrouping.ResolveCommonOutputDirectory(_locationItems);
+        return !string.IsNullOrWhiteSpace(directory) ? directory
+            : _locationItems.Count == 0 ? "暂无本地路径" : "多个本地位置";
     }
 
     public void SetHistoryCardColumnCount(int columnCount)
@@ -815,20 +728,8 @@ public partial class HistoryViewModel : ObservableObject, IDisposable
     }
 
     private void RebuildHistoryCardRows()
-    {
-        var displayedItems = GetCurrentLocationItems().ToList();
-        HistoryCardRows.Clear();
-        for (var index = 0; index < displayedItems.Count; index += _historyCardColumnCount)
-        {
-            HistoryCardRows.Add(new HistoryCardRow
-            {
-                Items = displayedItems
-                    .Skip(index)
-                    .Take(_historyCardColumnCount)
-                    .ToArray()
-            });
-        }
-    }
+        => HistoryCardRows.ReplaceWith(_displayedItems.Chunk(_historyCardColumnCount)
+            .Select(items => new HistoryCardRow { Items = items }));
 
     private void NotifyLocationState()
     {
@@ -875,24 +776,15 @@ public partial class HistoryViewModel : ObservableObject, IDisposable
         GC.SuppressFinalize(this);
     }
 
-    private static bool MatchesMediaFilter(DownloadHistory item, string filter)
+    private static bool MatchesMediaFilter(DownloadHistory item, string filter) => filter switch
     {
-        return filter switch
-        {
-            "音频" => IsAudioFormat(item.Format),
-            "视频" => !IsAudioFormat(item.Format),
-            _ => true
-        };
-    }
+        "音频" => IsAudioFormat(item.Format),
+        "视频" => !IsAudioFormat(item.Format),
+        _ => true
+    };
 
     private static bool IsAudioFormat(string? format)
-    {
-        return format?.Trim().ToLowerInvariant() switch
-        {
-            "mp3" or "m4a" or "wav" or "flac" or "aac" or "opus" or "ogg" => true,
-            _ => false
-        };
-    }
+        => !string.IsNullOrWhiteSpace(format) && MediaFileClassifier.IsAudioExtension("." + format.Trim());
 
     private static void ApplyHistoryItemEnrichment(
         HistoryItemEnrichmentService.HistoryItemEnrichment result,

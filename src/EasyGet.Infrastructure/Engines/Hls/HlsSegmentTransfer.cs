@@ -1,8 +1,5 @@
-using System.Buffers;
 using System.Collections.Concurrent;
-using System.IO;
 using System.Net;
-using System.Net.Http;
 using System.Security.Cryptography;
 using static EasyGet.Services.HlsWorkingFiles;
 
@@ -11,7 +8,6 @@ namespace EasyGet.Services;
 /// <summary>下载和校验单个分片。每次下载任务内的分片共享密钥请求，失败的传输会回退字节计数。</summary>
 internal sealed class HlsSegmentTransfer(HttpClient httpClient, Action<string>? logCallback)
 {
-    private const int KeyMaxAttempts = 3;
     private readonly ConcurrentDictionary<string, Lazy<Task<byte[]>>> _keyCache = new(StringComparer.Ordinal);
 
     /// <summary>
@@ -61,7 +57,7 @@ internal sealed class HlsSegmentTransfer(HttpClient httpClient, Action<string>? 
                     filePath, FileMode.Create, FileAccess.Write, FileShare.None, SegmentIoBufferSize, useAsync: true);
                 if (key is null)
                 {
-                    await CopySegmentAsync(source, output, skip, request.RangeLength, CountBytes, ct);
+                    await HttpTransferStream.CopyAsync(source, output, SegmentIoBufferSize, ct, CountBytes, skip, request.RangeLength);
                 }
                 else
                 {
@@ -71,7 +67,7 @@ internal sealed class HlsSegmentTransfer(HttpClient httpClient, Action<string>? 
                     var decrypted = new CryptoStream(output, decryptor, CryptoStreamMode.Write, leaveOpen: true);
                     try
                     {
-                        await CopySegmentAsync(source, decrypted, skip, request.RangeLength, CountBytes, ct);
+                        await HttpTransferStream.CopyAsync(source, decrypted, SegmentIoBufferSize, ct, CountBytes, skip, request.RangeLength);
                         await decrypted.FlushFinalBlockAsync(ct);
                     }
                     finally
@@ -89,7 +85,7 @@ internal sealed class HlsSegmentTransfer(HttpClient httpClient, Action<string>? 
             catch (Exception ex)
             {
                 onBytesRead(-received);
-                TryDeleteTemporaryFile(filePath);
+                StorageFiles.TryDeleteFile(filePath);
                 ct.ThrowIfCancellationRequested();
                 if (HttpTransferRetry.Delay(ex, attempt) is not { } delay)
                     throw;
@@ -133,68 +129,12 @@ internal sealed class HlsSegmentTransfer(HttpClient httpClient, Action<string>? 
         return 0;
     }
 
-    private static async Task CopySegmentAsync(
-        Stream source, Stream output, long skip, long? remaining, Action<int> onBytesRead, CancellationToken ct)
-    {
-        using var reader = new HttpIdleRead.Session(source, ct);
-        var buffer = ArrayPool<byte>.Shared.Rent(SegmentIoBufferSize);
-        try
+    private Task<byte[]> GetKeyBytesAsync(string keyUrl, CancellationToken ct)
+        => HttpTransferRetry.GetBufferedAsync(httpClient, keyUrl, "AES-128 密钥", async response =>
         {
-            while (remaining != 0)
-            {
-                var count = (int)Math.Min(SegmentIoBufferSize, skip > 0 ? skip : remaining ?? SegmentIoBufferSize);
-                var read = await reader.ReadAsync(buffer.AsMemory(0, count)).ConfigureAwait(false);
-                if (read == 0)
-                {
-                    if (skip > 0 || remaining > 0)
-                        throw new EndOfStreamException("M3U8 分片提前结束，未能读取完整字节范围。");
-                    break;
-                }
-
-                if (skip > 0)
-                {
-                    skip -= read;
-                    continue;
-                }
-
-                await output.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
-                remaining -= read;
-                onBytesRead(read);
-            }
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(buffer);
-        }
-    }
-
-    private async Task<byte[]> GetKeyBytesAsync(
-        string keyUrl,
-        CancellationToken ct)
-    {
-        Exception? lastException = null;
-        for (var attempt = 1; attempt <= KeyMaxAttempts; attempt++)
-        {
-            try
-            {
-                using var response = await httpClient.GetAsync(keyUrl, ct);
-                HttpTransferRetry.EnsureSuccess(response);
-                var bytes = await response.Content.ReadAsByteArrayAsync(ct);
-                if (bytes.Length != 16)
-                    throw new CryptographicException($"AES-128 密钥长度无效（实际 {bytes.Length} 字节）。");
-                return bytes;
-            }
-            catch (Exception ex)
-            {
-                ct.ThrowIfCancellationRequested();
-                lastException = ex;
-                if (attempt == KeyMaxAttempts || HttpTransferRetry.Delay(ex, attempt) is not { } delay)
-                    break;
-                logCallback?.Invoke($"[m3u8] 密钥请求失败，将在第 {attempt} 次重试: {ex.Message}");
-                await Task.Delay(delay, ct);
-            }
-        }
-
-        throw new IOException($"无法获取 M3U8 AES-128 密钥: {lastException?.Message}", lastException);
-    }
+            var key = await response.Content.ReadAsByteArrayAsync(ct);
+            if (key.Length != 16)
+                throw new CryptographicException($"AES-128 密钥长度无效（实际 {key.Length} 字节）。");
+            return key;
+        }, logCallback, ct);
 }

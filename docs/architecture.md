@@ -32,6 +32,21 @@ flowchart TD
 
 为了保持 XAML、现有调用方与测试兼容，保留了 `EasyGet.Models`、`EasyGet.Services` 和 `EasyGet.ViewModels` 等命名空间。各层的职责由项目引用限定。Core 中的可观察模型仍使用 CommunityToolkit.Mvvm，模型可被 WPF 绑定，程序集本身不引用 WPF。Windows 专用下载器和凭据库由宿主提供。
 
+## 代码放在哪里
+
+按职责确定归属。同一条规则在各入口共享，桌面和 CLI 各自负责组装依赖、接收输入与展示结果。
+
+| 关注点 | 归属与边界 |
+|---|---|
+| 平台、目录与文件名 | Core 的 [平台识别](../src/EasyGet.Core/Authentication/MediaPlatformResolver.cs)、[目录规则](../src/EasyGet.Core/Library/PlatformDirectoryPolicy.cs)和[文件命名](../src/EasyGet.Core/Downloads/DownloadFileNameBuilder.cs)只做计算。目录别名不授予登录权限。 |
+| 下载和任务生命周期 | Application 的 [Downloads](../src/EasyGet.Application/Downloads) 定义执行契约、预检和回退策略，[Queue](../src/EasyGet.Application/Queue) 决定任务何时开始、取消、重试或保存。独立 Agent 直接使用执行契约。 |
+| 跨模块协作 | Application 的 [Coordination](../src/EasyGet.Application/Coordination) 负责同键请求合并、批量替换、订阅清理和事件分发。[Collections](../src/EasyGet.Application/Collections) 只管理内容合集的刷新与订阅。 |
+| 传输 | Infrastructure 的 [Http](../src/EasyGet.Infrastructure/Engines/Http) 负责流复制、读超时和重试。平台引擎决定请求、分片范围、校验和文件发布方式。 |
+| 持久化 | Infrastructure 的 [Persistence](../src/EasyGet.Infrastructure/Persistence) 管理数据库、队列快照与文件原子替换。[Configuration](../src/EasyGet.Infrastructure/Configuration) 管理用户设置和跨文件备份恢复。 |
+| 桌面展示 | Desktop 的 [Controls](../src/EasyGet.Desktop/Controls) 封装布局、命令和按需创建的设置分区。[ViewModels](../src/EasyGet.Desktop/ViewModels) 保存页面状态并调用应用层。 |
+
+依赖约束可单独运行 `dotnet test EasyGet.Tests/EasyGet.Tests.csproj -c Release --filter FullyQualifiedName~ArchitectureTests` 检查。性能对比与复测命令见[本地性能基准](performance.md)。
+
 ## 从输入到文件
 
 ### 桌面

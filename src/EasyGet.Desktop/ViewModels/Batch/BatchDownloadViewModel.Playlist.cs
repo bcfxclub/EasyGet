@@ -1,10 +1,6 @@
 using System.Collections.ObjectModel;
 using System.Collections.Specialized;
 using System.ComponentModel;
-using CommunityToolkit.Mvvm.ComponentModel;
-using CommunityToolkit.Mvvm.Input;
-using EasyGet.Models;
-using EasyGet.Services;
 
 namespace EasyGet.ViewModels;
 
@@ -14,10 +10,9 @@ public partial class BatchDownloadViewModel
 
     private readonly Func<string, CancellationToken, Task<PlaylistInfo>> _getPlaylistInfoAsync;
 
-    private readonly HashSet<PlaylistEntryInfo> _trackedPlaylistEntries = [];
+    private Dictionary<string, PlaylistEntryInfo> _collectionByUrl = new(StringComparer.Ordinal);
 
     private string _pendingCollectionTitle = "";
-    private List<string> _pendingCollectionUrls = [];
     private PlaylistInfo? _pendingCollectionInfo;
 
     private bool _updatingPlaylistSelection;
@@ -32,8 +27,8 @@ public partial class BatchDownloadViewModel
     [NotifyPropertyChangedFor(nameof(HasPlaylistPreview))]
     private string _playlistTitle = "";
 
-    public ObservableCollection<PlaylistEntryInfo> PlaylistEntries { get; } = [];
-    public ObservableCollection<PlaylistSectionInfo> PlaylistSections { get; } = [];
+    public SnapshotCollection<PlaylistEntryInfo> PlaylistEntries { get; } = [];
+    public SnapshotCollection<PlaylistSectionInfo> PlaylistSections { get; } = [];
     public CollectionUpdatesViewModel? CollectionUpdatesVM { get; }
 
     public bool HasPlaylistPreview => PlaylistEntries.Count > 0;
@@ -86,16 +81,8 @@ public partial class BatchDownloadViewModel
             _ = CollectionUpdatesVM.InitializeAsync();
     }
 
-    private void OnPlaylistEntriesChanged(object? sender, NotifyCollectionChangedEventArgs e)
-    {
-        if (_updatingPlaylistSelection)
-            return;
-        RefreshPlaylistPreview();
-    }
-
     private void RefreshPlaylistPreview()
     {
-        SynchronizePlaylistEntrySubscriptions();
         OnPropertyChanged(nameof(HasPlaylistPreview));
         RefreshPlaylistSelection();
     }
@@ -117,39 +104,17 @@ public partial class BatchDownloadViewModel
         ResolveBatchNamesCommand.NotifyCanExecuteChanged();
     }
 
-    private void SynchronizePlaylistEntrySubscriptions()
-    {
-        var current = PlaylistEntries.ToHashSet();
-        foreach (var entry in _trackedPlaylistEntries
-                     .Where(entry => !current.Contains(entry))
-                     .ToList())
-        {
-            entry.PropertyChanged -= OnPlaylistEntryPropertyChanged;
-            _trackedPlaylistEntries.Remove(entry);
-        }
-
-        foreach (var entry in PlaylistEntries.Where(entry => _trackedPlaylistEntries.Add(entry)))
-            entry.PropertyChanged += OnPlaylistEntryPropertyChanged;
-    }
+    private static string Section(PlaylistEntryInfo entry)
+        => string.IsNullOrWhiteSpace(entry.SectionTitle) ? "未分组" : entry.SectionTitle.Trim();
 
     private void RebuildPlaylistSections()
-    {
-        var sectionStates = PlaylistEntries
-            .GroupBy(entry => string.IsNullOrWhiteSpace(entry.SectionTitle)
-                ? "未分组"
-                : entry.SectionTitle.Trim(), StringComparer.Ordinal)
+        => PlaylistSections.ReplaceWith(PlaylistEntries.GroupBy(Section, StringComparer.Ordinal)
             .Select(group => new PlaylistSectionInfo
             {
                 Title = group.Key,
                 EntryCount = group.Count(),
                 SelectedEntryCount = group.Count(entry => entry.IsSelected)
-            })
-            .ToList();
-
-        PlaylistSections.Clear();
-        foreach (var section in sectionStates)
-            PlaylistSections.Add(section);
-    }
+            }));
 
     partial void OnPlaylistUrlChanged(string value)
         => ImportPlaylistCommand.NotifyCanExecuteChanged();
@@ -200,16 +165,15 @@ public partial class BatchDownloadViewModel
         ArgumentNullException.ThrowIfNull(playlist);
         var sourceEntries = playlist.Entries.Count > 0
             ? playlist.Entries
-            : playlist.Urls.Select((url, index) => new PlaylistEntryInfo
+            : [.. playlist.Urls.Select((url, index) => new PlaylistEntryInfo
             {
                 Url = url,
                 OriginalIndex = index + 1,
                 Kind = PlaylistEntryKind.Unknown
-            }).ToList();
+            })];
         var entries = sourceEntries
             .Where(entry => !string.IsNullOrWhiteSpace(entry.Url))
-            .GroupBy(entry => entry.Url.Trim(), StringComparer.Ordinal)
-            .Select(group => group.First())
+            .DistinctBy(entry => entry.Url.Trim(), StringComparer.Ordinal)
             .Select((entry, index) => ClonePlaylistEntry(entry, index + 1))
             .ToList();
         if (entries.Count == 0)
@@ -218,25 +182,9 @@ public partial class BatchDownloadViewModel
         if (!IsBatchInputStep || IsResolvingNames || IsDownloading)
             return false;
 
-        _updatingPlaylistSelection = true;
-        try
-        {
-            foreach (var tracked in _trackedPlaylistEntries)
-                tracked.PropertyChanged -= OnPlaylistEntryPropertyChanged;
-            _trackedPlaylistEntries.Clear();
-            PlaylistEntries.Clear();
-            foreach (var entry in entries)
-                PlaylistEntries.Add(entry);
-        }
-        finally
-        {
-            _updatingPlaylistSelection = false;
-        }
-
-        RefreshPlaylistPreview();
-        PlaylistTitle = playlist.Title.Trim();
-        _pendingCollectionTitle = playlist.Title.Trim();
-        _pendingCollectionUrls = entries.Select(entry => entry.Url).ToList();
+        _collectionByUrl = entries.ToDictionary(item => item.Url, StringComparer.Ordinal);
+        PlaylistEntries.ReplaceWith(entries);
+        PlaylistTitle = _pendingCollectionTitle = playlist.Title.Trim();
         _pendingCollectionInfo = ClonePlaylistInfoForTracking(playlist, entries);
         TrackCollectionUpdates = true;
         OnPropertyChanged(nameof(HasTrackablePlaylist));
@@ -275,32 +223,24 @@ public partial class BatchDownloadViewModel
             ExtractorKey = playlist.ExtractorKey.Trim(),
             Title = playlist.Title.Trim(),
             SourceUrl = playlist.SourceUrl.Trim(),
-            Entries = entries.Select((entry, index) => ClonePlaylistEntry(entry, index + 1)).ToList(),
-            Urls = entries.Select(entry => entry.Url.Trim()).ToList()
+            Entries = [.. entries],
+            Urls = [.. entries.Select(entry => entry.Url.Trim())]
         };
 
     private void UpdateUrlsFromPlaylistSelection()
     {
-        if (PlaylistEntries.Count == 0)
-            return;
-
+        // Structured entries already contain the original title and URL. Do not re-parse
+        // display text (a title can itself contain a URL or the title separator).
+        _parsedInput = [.. PlaylistEntries.Where(entry => entry.IsSelected).OrderBy(entry => entry.OriginalIndex)
+            .Select(entry => new ParsedBatchInput(entry.Url, entry.OriginalTitle,
+                !string.IsNullOrWhiteSpace(entry.OriginalTitle)))];
         _updatingPlaylistSelection = true;
         try
         {
-            UrlsText = string.Join(
-                "\n",
-                PlaylistEntries
-                    .Where(entry => entry.IsSelected)
-                    .OrderBy(entry => entry.OriginalIndex)
-                    .Select(entry => BatchInputParser.Format(new ParsedBatchInput(
-                        entry.Url,
-                        entry.OriginalTitle,
-                        !string.IsNullOrWhiteSpace(entry.OriginalTitle)))));
+            UrlsText = string.Join("\n", _parsedInput.Select(BatchInputParser.Format));
+            InputSummary = _parsedInput.Count == 0 ? "请选择合集条目" : "Ctrl+Enter 解析名称";
         }
-        finally
-        {
-            _updatingPlaylistSelection = false;
-        }
+        finally { _updatingPlaylistSelection = false; }
     }
 
     [RelayCommand]
@@ -309,48 +249,25 @@ public partial class BatchDownloadViewModel
     [RelayCommand]
     private void ClearPlaylistSelection() => SetPlaylistSelection(false);
 
-    private void SetPlaylistSelection(bool selected)
-    {
-        if (PlaylistEntries.Count == 0)
-            return;
-
-        _updatingPlaylistSelection = true;
-        try
-        {
-            foreach (var entry in PlaylistEntries)
-                entry.IsSelected = selected;
-        }
-        finally
-        {
-            _updatingPlaylistSelection = false;
-        }
-
-        UpdateUrlsFromPlaylistSelection();
-        RefreshPlaylistSelection();
-    }
-
     [RelayCommand]
     private void SelectPlaylistSection(string? sectionTitle)
     {
-        if (string.IsNullOrWhiteSpace(sectionTitle) || PlaylistEntries.Count == 0)
-            return;
+        if (!string.IsNullOrWhiteSpace(sectionTitle))
+            SetPlaylistSelection(true, sectionTitle);
+    }
 
+    private void SetPlaylistSelection(bool selected, string? section = null)
+    {
+        if (PlaylistEntries.Count == 0)
+            return;
         _updatingPlaylistSelection = true;
         try
         {
             foreach (var entry in PlaylistEntries)
-            {
-                var currentTitle = string.IsNullOrWhiteSpace(entry.SectionTitle)
-                    ? "未分组"
-                    : entry.SectionTitle.Trim();
-                if (string.Equals(currentTitle, sectionTitle, StringComparison.Ordinal))
-                    entry.IsSelected = true;
-            }
+                if (section == null || Section(entry) == section)
+                    entry.IsSelected = selected;
         }
-        finally
-        {
-            _updatingPlaylistSelection = false;
-        }
+        finally { _updatingPlaylistSelection = false; }
 
         UpdateUrlsFromPlaylistSelection();
         RefreshPlaylistSelection();
@@ -358,11 +275,7 @@ public partial class BatchDownloadViewModel
 
     private void ClearPlaylistPreview()
     {
-        foreach (var tracked in _trackedPlaylistEntries)
-            tracked.PropertyChanged -= OnPlaylistEntryPropertyChanged;
-        _trackedPlaylistEntries.Clear();
         PlaylistEntries.Clear();
-        PlaylistSections.Clear();
         PlaylistTitle = "";
         ClearPendingCollectionImport();
     }
@@ -370,7 +283,7 @@ public partial class BatchDownloadViewModel
     private void ClearPendingCollectionImport()
     {
         _pendingCollectionTitle = "";
-        _pendingCollectionUrls = [];
+        _collectionByUrl.Clear();
         _pendingCollectionInfo = null;
         TrackCollectionUpdates = true;
         OnPropertyChanged(nameof(HasTrackablePlaylist));

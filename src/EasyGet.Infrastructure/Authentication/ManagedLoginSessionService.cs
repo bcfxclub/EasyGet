@@ -1,5 +1,3 @@
-using System.IO;
-
 namespace EasyGet.Services.Cookies;
 
 public interface IManagedLoginWindowFactory

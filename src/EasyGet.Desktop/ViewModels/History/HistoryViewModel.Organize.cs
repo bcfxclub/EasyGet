@@ -1,8 +1,3 @@
-using System.IO;
-using CommunityToolkit.Mvvm.Input;
-using EasyGet.Models;
-using EasyGet.Services;
-
 namespace EasyGet.ViewModels;
 
 public partial class HistoryViewModel
@@ -188,29 +183,18 @@ public partial class HistoryViewModel
     private void ToggleSelectAllVisible()
         => SetVisibleSelection(!AreAllVisibleItemsSelected);
 
-    private void SetVisibleSelection(bool isSelected)
-    {
-        _suppressSelectionRefresh = true;
-        try
-        {
-            foreach (var item in GetCurrentLocationItems())
-                item.IsSelected = isSelected;
-        }
-        finally
-        {
-            _suppressSelectionRefresh = false;
-            RefreshSelectionState();
-        }
-    }
+    private void SetVisibleSelection(bool isSelected) => SetSelection(_displayedItems, isSelected);
 
     [RelayCommand(CanExecute = nameof(HasSelection))]
-    private void ClearSelection()
+    private void ClearSelection() => SetSelection(HistoryItems, false);
+
+    private void SetSelection(IEnumerable<DownloadHistory> items, bool selected)
     {
         _suppressSelectionRefresh = true;
         try
         {
-            foreach (var item in HistoryItems.Where(item => item.IsSelected))
-                item.IsSelected = false;
+            foreach (var item in items)
+                item.IsSelected = selected;
         }
         finally
         {
@@ -314,7 +298,7 @@ public partial class HistoryViewModel
         var allItems = await _historyService.GetAllAsync();
         var missing = allItems.Where(item =>
             {
-                var candidates = LocalHistoryFiles.Enumerate(item).ToArray();
+                var candidates = item.EnumerateOutputFilePaths().ToArray();
                 return candidates.Length > 0
                        && candidates.All(path => !File.Exists(path) && !Directory.Exists(path));
             })
@@ -428,22 +412,13 @@ public partial class HistoryViewModel
             UnsubscribeHistoryItems();
             HistoryItems.Clear();
             ReturnToHistoryRoot();
-            HistoryGroups.Clear();
-            HistoryCardRows.Clear();
-            BatchFolderCards.Clear();
             TotalHistoryCount = 0;
             VisibleHistoryCount = 0;
             UnfiledHistoryCount = 0;
             foreach (var folder in HistoryFolders)
                 folder.ItemCount = 0;
             ClearSelection();
-            OnPropertyChanged(nameof(HasVisibleHistory));
-            OnPropertyChanged(nameof(HasBatchFolders));
-            OnPropertyChanged(nameof(HasWorkspaceFolders));
-            OnPropertyChanged(nameof(WorkspaceSummaryText));
-            OnPropertyChanged(nameof(HasDisplayedHistoryCards));
-            OnPropertyChanged(nameof(ShouldShowFolderOnlyHint));
-            NotifyLocationState();
+            RebuildHistoryGroups();
         }
         finally
         {
@@ -487,18 +462,7 @@ public partial class HistoryViewModel
         if (group is null)
             return;
 
-        var shouldSelect = group.Items.Any(item => !item.IsSelected);
-        _suppressSelectionRefresh = true;
-        try
-        {
-            foreach (var item in group.Items)
-                item.IsSelected = shouldSelect;
-        }
-        finally
-        {
-            _suppressSelectionRefresh = false;
-            RefreshSelectionState();
-        }
+        SetSelection(group.Items, group.Items.Any(item => !item.IsSelected));
     }
 
     [RelayCommand]
@@ -515,8 +479,7 @@ public partial class HistoryViewModel
             return;
         }
 
-        foreach (var item in group.Items)
-            await _historyService.DeleteAsync(item.Id);
+        await _historyService.DeleteManyAsync(group.Items.Select(item => item.Id));
         await LoadHistory();
     }
 }

@@ -367,13 +367,21 @@ public class AppUpdateServiceTests
         var source = File.ReadAllText(TestRepositoryPaths.GetRootPath(
             Path.Combine("src", "EasyGet.Desktop", "Updates", "AppUpdateService.cs")));
 
-        Assert.Contains("InstallerDownloadBufferSize", source, StringComparison.Ordinal);
-        Assert.Contains("new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None, InstallerDownloadBufferSize, useAsync: true)", source, StringComparison.Ordinal);
-        Assert.Contains("ArrayPool<byte>.Shared.Rent(InstallerDownloadBufferSize)", source, StringComparison.Ordinal);
-        Assert.Contains("ArrayPool<byte>.Shared.Return(buffer)", source, StringComparison.Ordinal);
-        Assert.Contains("HttpIdleRead.ReadAsync(", source, StringComparison.Ordinal);
-        Assert.Contains("catch (TimeoutException ex)", source, StringComparison.Ordinal);
-        Assert.DoesNotContain("new byte[InstallerDownloadBufferSize]", source, StringComparison.Ordinal);
+        Assert.Contains("HttpAssetTransfer.SaveAsync(", source, StringComparison.Ordinal);
+        var transfer = File.ReadAllText(TestRepositoryPaths.GetRootPath(
+            Path.Combine("src", "EasyGet.Infrastructure", "Environment", "HttpAssetTransfer.cs")));
+        var copy = File.ReadAllText(TestRepositoryPaths.GetRootPath(
+            Path.Combine("src", "EasyGet.Infrastructure", "Engines", "Http", "HttpTransferStream.cs")));
+        Assert.Contains("new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None, BufferSize, useAsync: true)", transfer, StringComparison.Ordinal);
+        Assert.Contains("HttpTransferStream.CopyAsync(source, target, BufferSize, ct", transfer, StringComparison.Ordinal);
+        Assert.Contains("ArrayPool<byte>.Shared.Rent(bufferSize)", copy, StringComparison.Ordinal);
+        Assert.Contains("ArrayPool<byte>.Shared.Return(buffer)", copy, StringComparison.Ordinal);
+        Assert.Contains("new HttpIdleRead.Session(source, ct)", copy, StringComparison.Ordinal);
+        Assert.Contains("await reader.ReadAsync(", copy, StringComparison.Ordinal);
+        Assert.Contains("catch (TimeoutException ex)", transfer, StringComparison.Ordinal);
+        Assert.DoesNotContain("new byte[BufferSize]", transfer, StringComparison.Ordinal);
+        Assert.DoesNotContain("new byte[bufferSize]", copy, StringComparison.Ordinal);
+        Assert.DoesNotContain("File.Create(path)", transfer, StringComparison.Ordinal);
         Assert.DoesNotContain("File.Create(tempPath)", source, StringComparison.Ordinal);
     }
 

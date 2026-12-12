@@ -1,4 +1,3 @@
-using System.IO;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -60,10 +59,6 @@ public sealed class PlatformCookieVault
         var path = GetPath(platformId);
         cancellationToken.ThrowIfCancellationRequested();
 
-        Directory.CreateDirectory(_vaultDirectory);
-        var temporaryPath = Path.Combine(
-            _vaultDirectory,
-            $"{platformId}-{Guid.NewGuid():N}.tmp");
         byte[]? plaintext = null;
         byte[]? ciphertext = null;
 
@@ -71,14 +66,7 @@ public sealed class PlatformCookieVault
         {
             plaintext = Encoding.UTF8.GetBytes(content);
             ciphertext = _protector.Protect(plaintext);
-            await File.WriteAllBytesAsync(temporaryPath, ciphertext, cancellationToken);
-            CookieFilePermissions.RestrictToCurrentUser(temporaryPath);
-            File.Move(temporaryPath, path, overwrite: true);
-        }
-        catch
-        {
-            TryDelete(temporaryPath);
-            throw;
+            await StorageFiles.SaveAsync(path, ciphertext, cancellationToken, CookieFilePermissions.RestrictToCurrentUser);
         }
         finally
         {
@@ -151,7 +139,7 @@ public sealed class PlatformCookieVault
         var directory = Path.GetDirectoryName(path);
         if (string.IsNullOrEmpty(directory))
         {
-            TryDelete(path);
+            StorageFiles.TryDeleteFile(path);
             return;
         }
 
@@ -166,20 +154,7 @@ public sealed class PlatformCookieVault
                                    or UnauthorizedAccessException
                                    or System.Security.SecurityException)
         {
-            TryDelete(path);
-        }
-    }
-
-    private static void TryDelete(string path)
-    {
-        try
-        {
-            File.Delete(path);
-        }
-        catch (Exception ex) when (ex is IOException
-                                   or UnauthorizedAccessException
-                                   or System.Security.SecurityException)
-        {
+            StorageFiles.TryDeleteFile(path);
         }
     }
 }

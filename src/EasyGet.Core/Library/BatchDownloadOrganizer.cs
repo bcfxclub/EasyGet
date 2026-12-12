@@ -1,7 +1,7 @@
-using System.IO;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
+using EasyGet.Services.Cookies;
 
 namespace EasyGet.Services;
 
@@ -50,26 +50,11 @@ internal static partial class BatchDownloadOrganizer
 
     internal static string CreateBatchId(string? collectionSourceUrl, string collectionTitle)
     {
-        string identity;
-        if (!string.IsNullOrWhiteSpace(collectionSourceUrl)
-            && TryDescribeCollectionUrl(collectionSourceUrl, out var collectionKey, out _))
-        {
-            identity = collectionKey;
-        }
-        else if (!string.IsNullOrWhiteSpace(collectionSourceUrl))
-        {
-            identity = collectionSourceUrl.Trim();
-        }
-        else if (!string.IsNullOrWhiteSpace(collectionTitle))
-        {
-            identity = collectionTitle.Trim();
-        }
-        else
-        {
-            return Guid.NewGuid().ToString("N");
-        }
-
-        return CreateStableId("collection", identity);
+        if (!string.IsNullOrWhiteSpace(collectionSourceUrl))
+            return CreateStableId("collection", TryDescribeCollectionUrl(collectionSourceUrl, out var key, out _)
+                ? key : collectionSourceUrl.Trim());
+        return string.IsNullOrWhiteSpace(collectionTitle)
+            ? Guid.NewGuid().ToString("N") : CreateStableId("collection", collectionTitle.Trim());
     }
 
     internal static string CreateDirectoryGroupId(string directory)
@@ -87,14 +72,19 @@ internal static partial class BatchDownloadOrganizer
     internal static string ResolveCommonOutputDirectory(IEnumerable<string?> filePaths)
     {
         ArgumentNullException.ThrowIfNull(filePaths);
-        var directories = filePaths
-            .Select(ResolveOutputDirectory)
-            .Where(directory => !string.IsNullOrWhiteSpace(directory))
-            .Distinct(OperatingSystem.IsWindows()
-                ? StringComparer.OrdinalIgnoreCase
-                : StringComparer.Ordinal)
-            .ToList();
-        return directories.Count == 1 ? directories[0] : "";
+        var result = "";
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        foreach (var path in filePaths)
+        {
+            var directory = ResolveOutputDirectory(path);
+            if (string.IsNullOrWhiteSpace(directory))
+                continue;
+            if (result.Length == 0)
+                result = directory;
+            else if (!directory.Equals(result, comparison))
+                return "";
+        }
+        return result;
     }
 
     internal static string ResolveOutputDirectory(string? filePath)
@@ -120,65 +110,36 @@ internal static partial class BatchDownloadOrganizer
         return $"{prefix}-{Convert.ToHexString(digest)[..20].ToLowerInvariant()}";
     }
 
-    internal static bool TryDescribeCollectionUrl(
-        string value,
-        out string collectionKey,
-        out string displayName)
+    internal static bool TryDescribeCollectionUrl(string value, out string collectionKey, out string displayName)
     {
-        collectionKey = "";
-        displayName = "";
-
-        var bilibiliId = TryGetBilibiliVideoId(value);
-        if (!string.IsNullOrWhiteSpace(bilibiliId))
-        {
-            collectionKey = $"bilibili:{bilibiliId}";
-            displayName = $"Bilibili 合集 · {bilibiliId}";
-            return true;
-        }
-
-        if (TryGetYoutubePlaylistId(value, out var playlistId))
-        {
-            collectionKey = $"youtube:{playlistId}";
-            displayName = $"YouTube 播放列表 · {playlistId}";
-            return true;
-        }
-
-        return false;
-    }
-
-    private static string? TryGetBilibiliVideoId(string value)
-    {
-        if (!Uri.TryCreate(value, UriKind.Absolute, out var uri)
-            || !uri.Host.Contains("bilibili.com", StringComparison.OrdinalIgnoreCase))
-        {
-            return null;
-        }
-
-        var match = BilibiliVideoIdRegex().Match(uri.AbsolutePath);
-        return match.Success ? match.Groups[1].Value : null;
-    }
-
-    private static bool TryGetYoutubePlaylistId(string value, out string playlistId)
-    {
-        playlistId = "";
-        if (!Uri.TryCreate(value, UriKind.Absolute, out var uri)
-            || (!uri.Host.Contains("youtube.com", StringComparison.OrdinalIgnoreCase)
-                && !uri.Host.Contains("youtu.be", StringComparison.OrdinalIgnoreCase)))
-        {
+        collectionKey = displayName = "";
+        if (!Uri.TryCreate(value, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https"))
             return false;
+        if (MediaPlatformResolver.HostMatches(uri.Host, "bilibili.com"))
+        {
+            var match = BilibiliVideoIdRegex().Match(uri.AbsolutePath);
+            if (!match.Success)
+                return false;
+            var id = match.Groups[1].Value;
+            collectionKey = $"bilibili:{id}";
+            displayName = $"Bilibili 合集 · {id}";
+            return true;
         }
+        if (MediaPlatformResolver.FindByHost(uri.Host)?.Id != "youtube")
+            return false;
 
         foreach (var pair in uri.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
         {
-            var parts = pair.Split('=', 2);
-            if (parts.Length == 2
-                && string.Equals(Uri.UnescapeDataString(parts[0]), "list", StringComparison.OrdinalIgnoreCase))
-            {
-                playlistId = Uri.UnescapeDataString(parts[1]).Trim();
-                return playlistId.Length > 0;
-            }
+            var separator = pair.IndexOf('=');
+            if (separator < 1 || !Uri.UnescapeDataString(pair[..separator]).Equals("list", StringComparison.OrdinalIgnoreCase))
+                continue;
+            var id = Uri.UnescapeDataString(pair[(separator + 1)..]).Trim();
+            if (id.Length == 0)
+                return false;
+            collectionKey = $"youtube:{id}";
+            displayName = $"YouTube 播放列表 · {id}";
+            return true;
         }
-
         return false;
     }
 

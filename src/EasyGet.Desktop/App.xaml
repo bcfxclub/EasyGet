@@ -16,10 +16,7 @@
             <converters:PlatformToColorConverter x:Key="PlatformToColor"/>
             <converters:OptionalThumbnailConverter x:Key="OptionalThumbnail"/>
             <converters:IntToBoolConverter x:Key="IntToBoolConverter"/>
-            <converters:CookieStatusConverter x:Key="CookieStatusConverter"/>
             <converters:StringToVisibilityConverter x:Key="StringToVisibility"/>
-            <converters:HttpUrlToBooleanConverter x:Key="HttpUrlToBool"/>
-            <converters:FileExistsToOpacityConverter x:Key="FileExistsToOpacity"/>
             <converters:EqualsToBoolConverter x:Key="EqualsToBoolConverter"/>
             <converters:EqualsToVisibilityConverter x:Key="EqualsToVisibilityConverter"/>
         </ResourceDictionary>

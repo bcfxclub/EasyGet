@@ -1,4 +1,3 @@
-using System.IO;
 using static EasyGet.Services.HlsWorkingFiles;
 
 namespace EasyGet.Services;
@@ -63,7 +62,7 @@ internal static class HlsSegmentMerger
                 }
                 else
                 {
-                    TryDeleteTemporaryFile(muxedOutputPath);
+                    StorageFiles.TryDeleteFile(muxedOutputPath);
                     logCallback?.Invoke(
                         $"[m3u8] ffmpeg 封装未成功（退出码: {processResult.ExitCode}），将保留原始流。");
                 }
@@ -74,7 +73,7 @@ internal static class HlsSegmentMerger
             }
             catch (Exception ex)
             {
-                TryDeleteTemporaryFile(muxedOutputPath);
+                StorageFiles.TryDeleteFile(muxedOutputPath);
                 logCallback?.Invoke($"[m3u8] 使用 ffmpeg 封装 MP4 失败: {ex.Message}");
             }
         }

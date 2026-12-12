@@ -1,4 +1,3 @@
-using System.IO;
 using System.IO.Pipes;
 using System.Text;
 
@@ -49,10 +48,9 @@ public sealed class SingleInstanceService : IDisposable
     /// </summary>
     public bool TryClaimPrimary()
     {
-        ObjectDisposedException.ThrowIf(_disposed, this);
-
         lock (_gate)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             if (_ownsPrimary)
                 return true;
 
@@ -87,10 +85,9 @@ public sealed class SingleInstanceService : IDisposable
     public bool TryStartListening(Action<string?> onUrlReceived)
     {
         ArgumentNullException.ThrowIfNull(onUrlReceived);
-        ObjectDisposedException.ThrowIf(_disposed, this);
-
         lock (_gate)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             if (_listenTask is not null)
                 return true;
 
@@ -129,16 +126,8 @@ public sealed class SingleInstanceService : IDisposable
                 _pipeName,
                 PipeDirection.Out);
             client.Connect(timeout);
-            using var writer = new StreamWriter(
-                client,
-                new UTF8Encoding(encoderShouldEmitUTF8Identifier: false),
-                bufferSize: 1024,
-                leaveOpen: true)
-            {
-                AutoFlush = true
-            };
-            writer.Write(payload);
-            writer.Flush();
+            if (payload.Length > 0)
+                client.Write(Encoding.UTF8.GetBytes(payload));
             return true;
         }
         catch (Exception)
@@ -152,23 +141,14 @@ public sealed class SingleInstanceService : IDisposable
         if (arguments is null)
             return null;
 
-        var urls = arguments.SelectMany(ShareUrlExtractor.EnumerateValidUrls)
-            .Distinct(StringComparer.Ordinal)
-            .ToArray();
-        return urls.Length == 0 ? null : string.Join('\n', urls);
+        var urls = arguments.SelectMany(ShareUrlExtractor.EnumerateValidUrls).Distinct(StringComparer.Ordinal);
+        var result = string.Join('\n', urls);
+        return result.Length == 0 ? null : result;
     }
 
     internal static string SerializePipeMessage(IEnumerable<string>? arguments)
-    {
-        if (arguments is null)
-            return string.Empty;
-
-        var parts = arguments
-            .Where(static argument => !string.IsNullOrWhiteSpace(argument))
-            .Select(static argument => argument.Trim())
-            .ToArray();
-        return parts.Length == 0 ? string.Empty : string.Join('\n', parts);
-    }
+        => arguments is null ? string.Empty : string.Join('\n',
+            arguments.Where(static value => !string.IsNullOrWhiteSpace(value)).Select(static value => value.Trim()));
 
     internal static SingleInstanceActivation DeserializePipeMessage(string? payload)
     {
@@ -215,13 +195,16 @@ public sealed class SingleInstanceService : IDisposable
         if (server is null)
             return;
 
+        var buffer = new byte[MaxMessageBytes];
         try
         {
             while (!cancellationToken.IsCancellationRequested)
             {
                 await server.WaitForConnectionAsync(cancellationToken).ConfigureAwait(false);
-                var payload = await ReadPayloadAsync(server, cancellationToken).ConfigureAwait(false);
-                var activation = DeserializePipeMessage(payload);
+                var count = await server.ReadAtLeastAsync(buffer, buffer.Length, throwOnEndOfStream: false, cancellationToken)
+                    .ConfigureAwait(false);
+                var activation = DeserializePipeMessage(Encoding.UTF8.GetString(buffer, 0, count));
+                Array.Clear(buffer, 0, count);
 
                 try
                 {
@@ -236,36 +219,10 @@ public sealed class SingleInstanceService : IDisposable
                     server.Disconnect();
             }
         }
-        catch (OperationCanceledException)
+        catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException or IOException)
         {
+            // The listener is stopped by cancelling the token and closing the pipe.
         }
-        catch (ObjectDisposedException)
-        {
-        }
-        catch (IOException)
-        {
-        }
-    }
-
-    private static async Task<string> ReadPayloadAsync(
-        NamedPipeServerStream server,
-        CancellationToken cancellationToken)
-    {
-        var buffer = new byte[MaxMessageBytes];
-        var total = 0;
-        while (total < buffer.Length)
-        {
-            var read = await server.ReadAsync(buffer.AsMemory(total, buffer.Length - total), cancellationToken)
-                .ConfigureAwait(false);
-            if (read == 0)
-                break;
-
-            total += read;
-        }
-
-        return total == 0
-            ? string.Empty
-            : Encoding.UTF8.GetString(buffer, 0, total);
     }
 
     private void StopListener_NoLock()

@@ -1,19 +1,13 @@
-using Message = TL.Message;
-using System;
-using System.Collections.Generic;
 using System.Diagnostics;
-using System.IO;
 using System.Text;
-using System.Threading;
-using System.Threading.Tasks;
-using EasyGet.Models;
 using TL;
+using Message = TL.Message;
 
 namespace EasyGet.Services;
 
-public class TelegramDownloadService : IDisposable
+public class TelegramDownloadService(ConfigService configService) : IDisposable
 {
-    private readonly ConfigService _configService;
+    private readonly ConfigService _configService = configService;
     private WTelegram.Client? _client;
     private ITelegramDownloadClient? _downloadClient;
     private string? _loginRequirement; // 缓存登录步骤，如 "verification_code" 或 "password"
@@ -23,11 +17,6 @@ public class TelegramDownloadService : IDisposable
     // queued video starts. Reconnecting must not reset a known Telegram wait.
     private readonly TelegramDownloadThrottle _downloadThrottle = new();
     private int _disposed;
-
-    public TelegramDownloadService(ConfigService configService)
-    {
-        _configService = configService;
-    }
 
     internal TelegramDownloadService(ConfigService configService, ITelegramDownloadClient client)
         : this(configService)
@@ -47,65 +36,83 @@ public class TelegramDownloadService : IDisposable
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(chatTarget);
 
-        const string markedPrefix = "-100";
-        if (chatTarget.StartsWith(markedPrefix, StringComparison.Ordinal)
-            && TryParsePositiveLong(chatTarget[markedPrefix.Length..], out var channelId))
-        {
-            return channelId;
-        }
-
-        if (TryParsePositiveLong(chatTarget, out channelId))
-            return channelId;
+        var digits = chatTarget.StartsWith("-100", StringComparison.Ordinal) ? chatTarget.AsSpan(4) : chatTarget.AsSpan();
+        if (digits.Length > 0 && !digits.ContainsAnyExceptInRange('0', '9')
+            && long.TryParse(digits, out var id) && id > 0)
+            return id;
 
         throw new ArgumentException("不是有效的 Telegram 私有频道标识。", nameof(chatTarget));
-    }
-
-    private static bool TryParsePositiveLong(string value, out long result)
-    {
-        result = 0;
-        return ContainsOnlyAsciiDigits(value)
-            && long.TryParse(value, out result)
-            && result > 0;
-    }
-
-    private static bool ContainsOnlyAsciiDigits(string value)
-    {
-        if (value.Length == 0)
-            return false;
-
-        foreach (var character in value)
-        {
-            if (character is < '0' or > '9')
-                return false;
-        }
-
-        return true;
     }
 
     /// <summary>
     /// 初始化并连接 Telegram，检查登录状态
     /// </summary>
-    public async Task<string?> CheckLoginStatusAsync()
+    public Task<string?> CheckLoginStatusAsync() => WithClientAsync(async () =>
+    {
+        if (_downloadClient == null)
+        {
+            if (!HasConfiguredSession)
+                return "phone_number";
+            InitClient();
+        }
+
+        if (_downloadClient!.IsLoggedIn)
+            return null;
+        if (_loginRequirement is not null)
+            return _loginRequirement;
+        if (!_downloadClient.HasSavedSession)
+            return "phone_number";
+        await _downloadClient.RestoreSessionAsync(_shutdown.Token);
+        return _downloadClient.IsLoggedIn ? null : "phone_number";
+    });
+
+    /// <summary>保存用户提交的配置，启动第一步授权。</summary>
+    public Task<string?> SendCodeAsync(string phone, string apiId, string apiHash) => WithClientAsync(async () =>
+    {
+        _configService.Config.TgPhoneNumber = phone;
+        _configService.Config.TgApiId = apiId;
+        _configService.Config.TgApiHash = apiHash;
+        await _configService.SaveAsync();
+        ResetClient();
+        InitClient();
+        return _loginRequirement = await _client!.Login(phone);
+    });
+
+    public Task<string?> SubmitCodeAsync(string code) => SubmitAsync(code, "客户端未初始化，请先发送验证码");
+
+    public Task<string?> SubmitPasswordAsync(string password) => SubmitAsync(password, "客户端未初始化");
+
+    private Task<string?> SubmitAsync(string answer, string error) => WithClientAsync(async () =>
+    {
+        if (_client is null)
+            throw new InvalidOperationException(error);
+        return _loginRequirement = await _client.Login(answer);
+    });
+
+    /// <summary>退出登录，并清理本地缓存的 session 文件。</summary>
+    public Task LogOutAsync() => WithClientAsync(async () =>
+    {
+        if (_client != null)
+            await _client.Auth_LogOut();
+        ResetClient();
+        File.Delete(GetSessionPath());
+        return null;
+    });
+
+    private void ResetClient()
+    {
+        _client?.Dispose();
+        _client = null;
+        _downloadClient = null;
+        _loginRequirement = null;
+    }
+
+    private async Task<string?> WithClientAsync(Func<Task<string?>> action)
     {
         await _clientSemaphore.WaitAsync(_shutdown.Token);
         try
         {
-            if (_client == null && _downloadClient == null)
-            {
-                if (!HasCredentials() || !File.Exists(GetSessionPath()))
-                    return "phone_number";
-                InitClient();
-            }
-
-            if (_downloadClient!.IsLoggedIn)
-                return null;
-
-            if (_loginRequirement is not null)
-                return _loginRequirement;
-            if (!_downloadClient.HasSavedSession)
-                return "phone_number";
-            await _downloadClient.RestoreSessionAsync(_shutdown.Token);
-            return _downloadClient.IsLoggedIn ? null : "phone_number";
+            return await action();
         }
         catch (Exception ex) when (ex is TimeoutException or OperationCanceledException)
         {
@@ -119,114 +126,7 @@ public class TelegramDownloadService : IDisposable
         }
     }
 
-    /// <summary>
-    /// 发送验证码（用于登录的第一步）
-    /// </summary>
-    public async Task<string?> SendCodeAsync(string phone, string apiId, string apiHash)
-    {
-        await _clientSemaphore.WaitAsync(_shutdown.Token);
-        try
-        {
-            // 保存凭证
-            _configService.Config.TgPhoneNumber = phone;
-            _configService.Config.TgApiId = apiId;
-            _configService.Config.TgApiHash = apiHash;
-            await _configService.SaveAsync();
-
-            if (_client != null)
-            {
-                _client.Dispose();
-                _client = null;
-            }
-
-            _downloadClient = null;
-            _loginRequirement = null;
-            InitClient();
-            var loginResult = await _client!.Login(phone);
-            _loginRequirement = loginResult;
-            return loginResult;
-        }
-        finally
-        {
-            _clientSemaphore.Release();
-        }
-    }
-
-    /// <summary>
-    /// 提交接收到的验证码
-    /// </summary>
-    public async Task<string?> SubmitCodeAsync(string code)
-    {
-        await _clientSemaphore.WaitAsync(_shutdown.Token);
-        try
-        {
-            if (_client == null)
-                throw new InvalidOperationException("客户端未初始化，请先发送验证码");
-
-            var loginResult = await _client.Login(code);
-            _loginRequirement = loginResult;
-            return loginResult;
-        }
-        finally
-        {
-            _clientSemaphore.Release();
-        }
-    }
-
-    /// <summary>
-    /// 提交两步验证密码
-    /// </summary>
-    public async Task<string?> SubmitPasswordAsync(string password)
-    {
-        await _clientSemaphore.WaitAsync(_shutdown.Token);
-        try
-        {
-            if (_client == null)
-                throw new InvalidOperationException("客户端未初始化");
-
-            var loginResult = await _client.Login(password);
-            _loginRequirement = loginResult;
-            return loginResult;
-        }
-        finally
-        {
-            _clientSemaphore.Release();
-        }
-    }
-
-    /// <summary>
-    /// 退出登录，并清理本地缓存的 session 文件
-    /// </summary>
-    public async Task LogOutAsync()
-    {
-        await _clientSemaphore.WaitAsync(_shutdown.Token);
-        try
-        {
-            if (_client != null)
-            {
-                await _client.Auth_LogOut();
-                _client.Dispose();
-                _client = null;
-            }
-
-            _downloadClient = null;
-            _loginRequirement = null;
-            var sessionPath = GetSessionPath();
-            if (File.Exists(sessionPath))
-            {
-                File.Delete(sessionPath);
-            }
-        }
-        finally
-        {
-            _clientSemaphore.Release();
-        }
-    }
-
-    private string GetSessionPath()
-    {
-        return Path.Combine(_configService.ToolsDirectory, "telegram.session");
-    }
+    private string GetSessionPath() => Path.Combine(_configService.ToolsDirectory, "telegram.session");
 
     internal bool HasConfiguredSession => HasCredentials() && File.Exists(GetSessionPath());
 
@@ -370,7 +270,7 @@ public class TelegramDownloadService : IDisposable
             }
 
             ct.ThrowIfCancellationRequested();
-            UpdateTaskFileSizeFromDirectory(task, savePath, logCallback);
+            UpdateSavedFileSize(task, logCallback);
             if (failureCount > 0)
                 throw new IOException($"Telegram 范围下载未全部完成：成功 {successes}，跳过 {skipped}，失败 {failureCount}。失败消息 ID：{string.Join(", ", failedMessageIds)}。{firstError} 已下载文件保留在：{savePath}");
             if (successes == 0)
@@ -583,23 +483,16 @@ public class TelegramDownloadService : IDisposable
         };
     }
 
-    private static void UpdateTaskFileSizeFromDirectory(DownloadTask task, string directoryPath, Action<string>? logCallback)
+    private static void UpdateSavedFileSize(DownloadTask task, Action<string>? logCallback)
     {
         try
         {
-            if (Directory.Exists(directoryPath))
-            {
-                long totalSize = 0;
-                var dirInfo = new DirectoryInfo(directoryPath);
-                foreach (var file in dirInfo.GetFiles("*", SearchOption.AllDirectories))
-                {
-                    totalSize += file.Length;
-                }
-                if (totalSize > 0)
-                {
-                    task.FileSize = totalSize;
-                }
-            }
+            // Count only files from this request. Existing files in the destination
+            // may belong to a previous run or a different message range.
+            var bytes = task.OutputFilePaths.Distinct(StringComparer.OrdinalIgnoreCase)
+                .Sum(path => new FileInfo(path).Length);
+            if (bytes > 0)
+                task.FileSize = bytes;
         }
         catch (Exception ex)
         {

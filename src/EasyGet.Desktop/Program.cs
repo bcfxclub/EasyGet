@@ -1,6 +1,4 @@
-using System.IO;
 using System.Text;
-using EasyGet.Services;
 using EasyGet.Services.Agent;
 
 namespace EasyGet;

@@ -1,6 +1,3 @@
-using System.IO;
-using EasyGet.Models;
-
 namespace EasyGet.Services;
 
 /// <summary>Persists completed downloads and filters their attachment paths before recording history.</summary>

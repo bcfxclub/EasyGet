@@ -1,9 +1,6 @@
-using System.Buffers;
 using System.Diagnostics;
-using System.IO;
 using System.IO.Compression;
 using System.Net;
-using System.Net.Http;
 using System.Text.Json;
 
 namespace EasyGet.Services;
@@ -24,12 +21,11 @@ public class EnvironmentService : IEnvironmentProbe
 
     private static readonly HttpClient HttpClient = CreateDefaultToolHttpClient();
     private const int ToolDownloadMaxAttempts = 3;
-    private const int ToolDownloadBufferSize = 81920;
     private readonly ConfigService? _configService;
-    private readonly Func<string, string, Task<(bool found, string version, string path)>> _checkToolAsync;
+    private readonly Func<string, string, Task<(bool found, string version, string path)>>? _checkToolAsync;
     private readonly Func<HttpClient>? _httpClientFactory;
-    private readonly SemaphoreSlim _checkGate = new(1, 1);
-    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _checkErrors = new();
+    private readonly object _probeLock = new();
+    private Task<EnvironmentStatus>? _inFlight;
 
     private string ToolsDirectory => _configService?.ToolsDirectory ?? ConfigService.GetToolsDirectory();
 
@@ -56,44 +52,46 @@ public class EnvironmentService : IEnvironmentProbe
         Func<HttpClient>? httpClientFactory)
     {
         _configService = configService;
-        _checkToolAsync = checkToolAsync ?? CheckToolAsync;
+        _checkToolAsync = checkToolAsync;
         _httpClientFactory = httpClientFactory;
     }
 
-    public async Task<EnvironmentStatus> CheckEnvironmentAsync()
+    public Task<EnvironmentStatus> CheckEnvironmentAsync() => StartProbe(afterInstallation: false);
+
+    private Task<EnvironmentStatus> StartProbe(bool afterInstallation)
     {
-        await _checkGate.WaitAsync();
-        try
+        lock (_probeLock)
         {
-            _checkErrors.Clear();
-
-            var ytDlpTask = _checkToolAsync("yt-dlp", "--version");
-            var ffmpegTask = _checkToolAsync("ffmpeg", "-version");
-            await Task.WhenAll(ytDlpTask, ffmpegTask);
-
-            var (ytFound, ytVer, ytPath) = await ytDlpTask;
-            var (ffFound, ffVer, ffPath) = await ffmpegTask;
-
-            var status = new EnvironmentStatus
-            {
-                HasBeenChecked = true,
-                YtDlpError = _checkErrors.GetValueOrDefault("yt-dlp", ""),
-                FfmpegError = _checkErrors.GetValueOrDefault("ffmpeg", ""),
-                YtDlpFound = ytFound,
-                YtDlpVersion = ytVer,
-                YtDlpPath = ytPath,
-                FfmpegFound = ffFound,
-                FfmpegVersion = ffVer,
-                FfmpegPath = ffPath
-            };
-
-            Status = status;
-            return status;
+            // Concurrent readers share the same two processes. A tool replacement always
+            // queues a fresh pair after any probe that could still see the old executable.
+            if (_inFlight is { IsCompleted: false } pending)
+                return afterInstallation ? _inFlight = ProbeAsync(pending) : pending;
+            return _inFlight = ProbeAsync(null);
         }
-        finally
+    }
+
+    private async Task<EnvironmentStatus> ProbeAsync(Task<EnvironmentStatus>? previous)
+    {
+        if (previous is not null)
+            await ((Task)previous).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+
+        var ytDlp = CheckToolAsync("yt-dlp", "--version");
+        var ffmpeg = CheckToolAsync("ffmpeg", "-version");
+        await Task.WhenAll(ytDlp, ffmpeg).ConfigureAwait(false);
+        var yt = await ytDlp;
+        var ff = await ffmpeg;
+        return Status = new EnvironmentStatus
         {
-            _checkGate.Release();
-        }
+            HasBeenChecked = true,
+            YtDlpFound = yt.found,
+            YtDlpError = yt.error,
+            YtDlpVersion = yt.version,
+            YtDlpPath = yt.path,
+            FfmpegFound = ff.found,
+            FfmpegError = ff.error,
+            FfmpegVersion = ff.version,
+            FfmpegPath = ff.path
+        };
     }
 
     public async Task<EnvironmentStatus> InstallMissingToolsAsync(IProgress<string>? log = null, CancellationToken ct = default)
@@ -112,13 +110,10 @@ public class EnvironmentService : IEnvironmentProbe
         foreach (var tool in missingTools)
         {
             log?.Report($"正在安装 {tool}...");
-            if (tool == "yt-dlp")
-                await InstallYtDlpAsync(log, ct);
-            else if (tool == "ffmpeg")
-                await InstallFfmpegAsync(log, ct);
+            await InstallToolAsync(tool, log, ct);
         }
 
-        var updated = await CheckEnvironmentAsync();
+        var updated = await StartProbe(afterInstallation: true);
         log?.Report(updated.IsReady ? "环境安装完成。" : "环境安装未完成，请检查网络或手动安装。");
         return updated;
     }
@@ -133,7 +128,7 @@ public class EnvironmentService : IEnvironmentProbe
         IProgress<string>? log = null,
         CancellationToken ct = default)
     {
-        await CheckEnvironmentAsync();
+        var current = await CheckEnvironmentAsync();
 
         log?.Report("正在获取 yt-dlp 与 ffmpeg 的最新版本...");
         using var http = RentToolHttpClient();
@@ -143,8 +138,8 @@ public class EnvironmentService : IEnvironmentProbe
 
         var results = new[]
         {
-            CreateToolUpdateCheckResult("yt-dlp", Status.YtDlpFound, Status.YtDlpVersion, await ytDlpTask),
-            CreateToolUpdateCheckResult("ffmpeg", Status.FfmpegFound, Status.FfmpegVersion, await ffmpegTask)
+            CreateToolUpdateCheckResult("yt-dlp", current.YtDlpFound, current.YtDlpVersion, await ytDlpTask),
+            CreateToolUpdateCheckResult("ffmpeg", current.FfmpegFound, current.FfmpegVersion, await ffmpegTask)
         };
 
         var available = results.Count(result => result.IsUpdateAvailable);
@@ -156,15 +151,12 @@ public class EnvironmentService : IEnvironmentProbe
         return results;
     }
 
-    internal static Uri GetToolDownloadUri(string tool)
+    internal static Uri GetToolDownloadUri(string tool) => tool.ToLowerInvariant() switch
     {
-        return tool.ToLowerInvariant() switch
-        {
-            "yt-dlp" => new Uri("https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"),
-            "ffmpeg" => new Uri("https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"),
-            _ => throw new ArgumentOutOfRangeException(nameof(tool), tool, "Unknown tool")
-        };
-    }
+        "yt-dlp" => new Uri("https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"),
+        "ffmpeg" => new Uri("https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"),
+        _ => throw new ArgumentOutOfRangeException(nameof(tool), tool, "Unknown tool")
+    };
 
     internal static string? FindExecutableInDirectoryTree(string rootDirectory, string executableName)
     {
@@ -189,22 +181,17 @@ public class EnvironmentService : IEnvironmentProbe
         if (string.IsNullOrWhiteSpace(executableName))
             return null;
 
-        var pathValue = searchPath ?? Environment.GetEnvironmentVariable("PATH") ?? "";
-        var fileNames = Path.HasExtension(executableName)
-            ? [executableName]
-            : new[] { $"{executableName}.exe", executableName };
+        var names = Path.HasExtension(executableName)
+            ? [executableName] : new[] { $"{executableName}.exe", executableName };
+        return SearchPathCandidates(searchPath, names).FirstOrDefault(File.Exists);
+    }
 
-        foreach (var directory in pathValue.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-        {
-            foreach (var fileName in fileNames)
-            {
-                var candidate = Path.Combine(directory.Trim('"'), fileName);
-                if (File.Exists(candidate))
-                    return candidate;
-            }
-        }
-
-        return null;
+    private static IEnumerable<string> SearchPathCandidates(string? path, params string[] names)
+    {
+        path ??= Environment.GetEnvironmentVariable("PATH") ?? "";
+        foreach (var directory in path.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+            foreach (var fileName in names)
+                yield return Path.Combine(directory.Trim('"'), fileName);
     }
 
     public string? GetAria2cPath()
@@ -215,55 +202,32 @@ public class EnvironmentService : IEnvironmentProbe
             : FindExecutableOnPath("aria2c");
     }
 
-    private async Task InstallYtDlpAsync(IProgress<string>? log, CancellationToken ct)
+    private async Task InstallToolAsync(string tool, IProgress<string>? log, CancellationToken ct)
     {
-        var targetPath = Path.Combine(ToolsDirectory, "yt-dlp.exe");
-        var tempPath = Path.Combine(Path.GetTempPath(), $"easyget-ytdlp-{Guid.NewGuid():N}.exe");
-
+        var url = GetToolDownloadUri(tool);
+        var directory = Directory.CreateTempSubdirectory("easyget-tool-").FullName;
+        var download = Path.Combine(directory, Path.GetFileName(url.LocalPath));
         try
         {
             using var http = RentToolHttpClient();
-            await DownloadFileAsync(GetToolDownloadUri("yt-dlp"), tempPath, "yt-dlp", log, ct, http.Client);
-            await VerifyDownloadedExecutableAsync(tempPath, "yt-dlp", "--version", ct);
-            ReplaceExecutable(tempPath, targetPath);
-            log?.Report("yt-dlp 安装完成。");
+            await DownloadFileAsync(url, download, tool, log, ct, http.Client);
+            var executable = download;
+            if (tool == "ffmpeg")
+            {
+                log?.Report("正在解压 ffmpeg...");
+                ZipFile.ExtractToDirectory(download, directory);
+                executable = FindExecutableInDirectoryTree(directory, "ffmpeg.exe")
+                    ?? throw new FileNotFoundException("未能在 ffmpeg 压缩包中找到 ffmpeg.exe。");
+            }
+            await VerifyDownloadedExecutableAsync(executable, tool, tool == "ffmpeg" ? "-version" : "--version", ct);
+            ReplaceExecutable(executable, Path.Combine(ToolsDirectory, $"{tool}.exe"));
+            if (tool == "ffmpeg" && FindExecutableInDirectoryTree(directory, "ffprobe.exe") is { } probe)
+                ReplaceExecutable(probe, Path.Combine(ToolsDirectory, "ffprobe.exe"));
+            log?.Report($"{tool} 安装完成。");
         }
         finally
         {
-            TryDeleteFile(tempPath);
-        }
-    }
-
-    private async Task InstallFfmpegAsync(IProgress<string>? log, CancellationToken ct)
-    {
-        var toolsDir = ToolsDirectory;
-        var zipPath = Path.Combine(Path.GetTempPath(), $"easyget-ffmpeg-{Guid.NewGuid():N}.zip");
-        var extractDir = Path.Combine(Path.GetTempPath(), $"easyget-ffmpeg-{Guid.NewGuid():N}");
-
-        try
-        {
-            using var http = RentToolHttpClient();
-            await DownloadFileAsync(GetToolDownloadUri("ffmpeg"), zipPath, "ffmpeg", log, ct, http.Client);
-            log?.Report("正在解压 ffmpeg...");
-            ZipFile.ExtractToDirectory(zipPath, extractDir);
-
-            var ffmpegPath = FindExecutableInDirectoryTree(extractDir, "ffmpeg.exe");
-            if (string.IsNullOrWhiteSpace(ffmpegPath))
-                throw new FileNotFoundException("未能在 ffmpeg 压缩包中找到 ffmpeg.exe。");
-
-            await VerifyDownloadedExecutableAsync(ffmpegPath, "ffmpeg", "-version", ct);
-            ReplaceExecutable(ffmpegPath, Path.Combine(toolsDir, "ffmpeg.exe"));
-
-            var ffprobePath = FindExecutableInDirectoryTree(extractDir, "ffprobe.exe");
-            if (!string.IsNullOrWhiteSpace(ffprobePath))
-                ReplaceExecutable(ffprobePath, Path.Combine(toolsDir, "ffprobe.exe"));
-
-            log?.Report("ffmpeg 安装完成。");
-        }
-        finally
-        {
-            TryDeleteFile(zipPath);
-            TryDeleteDirectory(extractDir);
+            StorageFiles.TryDeleteDirectory(directory);
         }
     }
 
@@ -287,7 +251,7 @@ public class EnvironmentService : IEnvironmentProbe
             }
             catch (Exception ex) when (!ct.IsCancellationRequested)
             {
-                TryDeleteFile(targetPath);
+                StorageFiles.TryDeleteFile(targetPath);
                 if (!ShouldRetryToolDownload(ex, attempt, ct))
                     throw;
 
@@ -309,55 +273,19 @@ public class EnvironmentService : IEnvironmentProbe
         using var response = await httpClient.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, ct);
         response.EnsureSuccessStatusCode();
 
-        var totalBytes = response.Content.Headers.ContentLength;
-        var buffer = ArrayPool<byte>.Shared.Rent(ToolDownloadBufferSize);
-
-        try
+        var lastPercent = -1;
+        void Report(double progress)
         {
-            await using var source = await response.Content.ReadAsStreamAsync(ct);
-            await using var target = new FileStream(targetPath, FileMode.Create, FileAccess.Write, FileShare.None, ToolDownloadBufferSize, useAsync: true);
-
-            long totalRead = 0;
-            var lastPercent = -1;
-
-            while (true)
-            {
-                int read;
-                try
-                {
-                    read = await HttpIdleRead.ReadAsync(
-                        source,
-                        buffer.AsMemory(0, ToolDownloadBufferSize),
-                        ct);
-                }
-                catch (TimeoutException ex)
-                {
-                    throw new IOException(ex.Message, ex);
-                }
-                if (read == 0)
-                    break;
-
-                await target.WriteAsync(buffer.AsMemory(0, read), ct);
-                totalRead += read;
-
-                if (totalBytes is > 0)
-                {
-                    var percent = (int)Math.Floor(totalRead * 100d / totalBytes.Value);
-                    if (percent >= lastPercent + 5 || percent == 100)
-                    {
-                        lastPercent = percent;
-                        log?.Report($"{toolName} 下载中... {percent}%");
-                    }
-                }
-            }
-
-            if (totalBytes is > 0 && totalRead != totalBytes.Value)
-                throw new IOException($"{toolName} 下载不完整：已下载 {totalRead} / {totalBytes.Value} 字节。");
+            var percent = (int)Math.Floor(progress);
+            if (percent < lastPercent + 5 && percent != 100)
+                return;
+            lastPercent = percent;
+            log?.Report($"{toolName} 下载中... {percent}%");
         }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(buffer);
-        }
+
+        var size = response.Content.Headers.ContentLength;
+        await HttpAssetTransfer.SaveAsync(response.Content, targetPath, toolName + " ",
+            size is > 0 ? size : null, log is null ? null : Report, ct);
     }
 
     private static bool ShouldRetryToolDownload(Exception ex, int attempt, CancellationToken ct)
@@ -387,26 +315,25 @@ public class EnvironmentService : IEnvironmentProbe
     private static TimeSpan GetToolDownloadRetryDelay(int attempt)
         => TimeSpan.FromSeconds(Math.Min(attempt, 3));
 
-    private async Task<(bool found, string version, string path)> CheckToolAsync(string tool, string versionArg)
+    private async Task<(bool found, string version, string path, string error)> CheckToolAsync(string tool, string versionArg)
     {
-        var candidates = new List<string>
+        if (_checkToolAsync is not null)
         {
-            Path.Combine(ToolsDirectory, $"{tool}.exe"),
-            Path.Combine(AppContext.BaseDirectory, "tools", $"{tool}.exe"),
-            Path.Combine(AppContext.BaseDirectory, $"{tool}.exe")
-        };
-        foreach (var directory in (Environment.GetEnvironmentVariable("PATH") ?? "")
-                     .Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-        {
-            try { candidates.Add(Path.Combine(directory.Trim('"'), $"{tool}.exe")); }
-            catch (ArgumentException) { }
+            var (found, version, path) = await _checkToolAsync(tool, versionArg);
+            return (found, version, path, "");
         }
 
-        var result = await ProbeToolCandidatesAsync(candidates, path => GetVersionAsync(path, versionArg));
-        if (!string.IsNullOrWhiteSpace(result.error))
-            _checkErrors[tool] = result.error;
+        var name = $"{tool}.exe";
+        var bundled = new[]
+        {
+            Path.Combine(ToolsDirectory, name),
+            Path.Combine(AppContext.BaseDirectory, "tools", name),
+            Path.Combine(AppContext.BaseDirectory, name)
+        };
+        var result = await ProbeToolCandidatesAsync(bundled.Concat(SearchPathCandidates(null, name)),
+            path => GetVersionAsync(path, versionArg));
         WriteDetectionLog(tool, result.found, result.path, result.error);
-        return (result.found, result.version, result.path);
+        return result;
     }
 
     internal static async Task<(bool found, string version, string path, string error)> ProbeToolCandidatesAsync(
@@ -495,17 +422,13 @@ public class EnvironmentService : IEnvironmentProbe
             await process.WaitForExitAsync(timeoutCts.Token);
             await Task.WhenAll(stdoutTask, stderrTask).WaitAsync(timeoutCts.Token);
         }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-        {
-            TryKill(process);
-            await DrainProcessOutputAsync(stdoutTask, stderrTask);
-            throw new TimeoutException($"命令执行超时: {fileName} {arguments}");
-        }
         catch (OperationCanceledException)
         {
             TryKill(process);
             await DrainProcessOutputAsync(stdoutTask, stderrTask);
-            throw;
+            if (ct.IsCancellationRequested)
+                throw;
+            throw new TimeoutException($"命令执行超时: {fileName} {arguments}");
         }
 
         if (process.ExitCode != 0)
@@ -544,16 +467,11 @@ public class EnvironmentService : IEnvironmentProbe
         {
             Directory.CreateDirectory(ToolsDirectory);
             log?.Report($"正在获取并应用 {tool}...");
-            if (tool == "yt-dlp")
-                await InstallYtDlpAsync(log, ct);
-            else if (tool == "ffmpeg")
-                await InstallFfmpegAsync(log, ct);
-            else
-                throw new ArgumentOutOfRangeException(nameof(tool), tool, "Unknown tool");
+            await InstallToolAsync(tool, log, ct);
 
-            await CheckEnvironmentAsync();
-            var found = tool == "yt-dlp" ? Status.YtDlpFound : Status.FfmpegFound;
-            var version = tool == "yt-dlp" ? Status.YtDlpVersion : Status.FfmpegVersion;
+            var updated = await StartProbe(afterInstallation: true);
+            var found = tool == "yt-dlp" ? updated.YtDlpFound : updated.FfmpegFound;
+            var version = tool == "yt-dlp" ? updated.YtDlpVersion : updated.FfmpegVersion;
             log?.Report(found ? $"{tool} 已更新到 {version}。" : $"{tool} 更新失败。");
             return found;
         }
@@ -571,25 +489,17 @@ public class EnvironmentService : IEnvironmentProbe
     {
         try
         {
-            if (tool == "yt-dlp")
+            var url = tool switch
             {
-                var json = await ReadSmallTextAsync(httpClient, new Uri(YtDlpLatestReleaseApiUrl), ct);
-                var version = ParseYtDlpLatestVersion(json);
-                return string.IsNullOrWhiteSpace(version)
-                    ? (null, "未能解析 yt-dlp 最新版本。")
-                    : (version, null);
-            }
-
-            if (tool == "ffmpeg")
-            {
-                var text = await ReadSmallTextAsync(httpClient, new Uri(FfmpegReleaseVersionUrl), ct);
-                var version = ParseFfmpegLatestVersion(text);
-                return string.IsNullOrWhiteSpace(version)
-                    ? (null, "未能解析 ffmpeg 最新版本。")
-                    : (version, null);
-            }
-
-            return (null, "未知组件");
+                "yt-dlp" => YtDlpLatestReleaseApiUrl,
+                "ffmpeg" => FfmpegReleaseVersionUrl,
+                _ => null
+            };
+            if (url is null)
+                return (null, "未知组件");
+            var text = await ReadSmallTextAsync(httpClient, new Uri(url), ct);
+            var version = tool == "yt-dlp" ? ParseYtDlpLatestVersion(text) : ParseFfmpegLatestVersion(text);
+            return string.IsNullOrWhiteSpace(version) ? (null, $"未能解析 {tool} 最新版本。") : (version, null);
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
@@ -682,7 +592,7 @@ public class EnvironmentService : IEnvironmentProbe
         var parts = new List<int>();
         foreach (var part in normalized.Split('.', StringSplitOptions.RemoveEmptyEntries))
         {
-            var digits = new string(part.TakeWhile(char.IsDigit).ToArray());
+            var digits = new string([.. part.TakeWhile(char.IsDigit)]);
             if (!int.TryParse(digits, out var number))
                 return [];
             parts.Add(number);
@@ -700,7 +610,7 @@ public class EnvironmentService : IEnvironmentProbe
 
         Directory.CreateDirectory(Path.GetDirectoryName(targetPath) ?? ConfigService.GetToolsDirectory());
         var backupPath = targetPath + ".old";
-        TryDeleteFile(backupPath);
+        StorageFiles.TryDeleteFile(backupPath);
 
         if (File.Exists(targetPath))
         {
@@ -717,7 +627,7 @@ public class EnvironmentService : IEnvironmentProbe
         try
         {
             File.Copy(sourcePath, targetPath, overwrite: true);
-            TryDeleteFile(backupPath);
+            StorageFiles.TryDeleteFile(backupPath);
         }
         catch
         {
@@ -747,7 +657,7 @@ public class EnvironmentService : IEnvironmentProbe
 
         using var response = await httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct);
         response.EnsureSuccessStatusCode();
-        return (await response.Content.ReadAsStringAsync(ct)).Trim();
+        return (await HttpAssetTransfer.ReadTextAsync(response.Content, 2 * 1024 * 1024, ct)).Trim();
     }
 
     internal HttpClient CreateToolHttpClient()
@@ -795,32 +705,6 @@ public class EnvironmentService : IEnvironmentProbe
         if (client.DefaultRequestHeaders.UserAgent.Count == 0)
             client.DefaultRequestHeaders.UserAgent.ParseAdd(ToolUpdaterUserAgent);
         return client;
-    }
-
-    private static void TryDeleteFile(string path)
-    {
-        try
-        {
-            if (File.Exists(path))
-                File.Delete(path);
-        }
-        catch
-        {
-            // 忽略临时文件清理失败。
-        }
-    }
-
-    private static void TryDeleteDirectory(string path)
-    {
-        try
-        {
-            if (Directory.Exists(path))
-                Directory.Delete(path, recursive: true);
-        }
-        catch
-        {
-            // 忽略临时目录清理失败。
-        }
     }
 
     private static void TryKill(Process process)

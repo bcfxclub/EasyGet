@@ -91,7 +91,7 @@ internal static class CollectionSubscriptionPolicy
             };
         }
 
-        return byKey.Values.ToList();
+        return [.. byKey.Values];
     }
 
     public static int IntervalMinutes(TimeSpan interval)

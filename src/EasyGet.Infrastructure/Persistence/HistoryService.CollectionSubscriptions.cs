@@ -1,44 +1,34 @@
-using EasyGet.Models;
-using Microsoft.Data.Sqlite;
 using static EasyGet.Services.CollectionSubscriptionSql;
+using Policy = EasyGet.Services.CollectionSubscriptionPolicy;
 
 namespace EasyGet.Services;
 
 public partial class HistoryService
 {
-    private CollectionSubscriptionReader Subscriptions => new(_connection);
-
     public Task<List<CollectionSubscription>> GetCollectionSubscriptionsAsync()
-        => WithConnectionAsync(() => Subscriptions.ReadAllAsync());
+        => WithConnectionAsync(db => new CollectionSubscriptionReader(db).ReadAll());
 
-    /// <summary>
-    /// Reads subscription scheduling metadata without loading item snapshots.
-    /// </summary>
+    /// <summary>Reads subscription scheduling metadata without loading item snapshots.</summary>
     public Task<List<CollectionSubscription>> GetCollectionSubscriptionSchedulesAsync()
-        => WithConnectionAsync(() => Subscriptions.ReadSchedulesAsync());
+        => WithConnectionAsync(db => new CollectionSubscriptionReader(db).ReadSchedules());
 
     public Task<CollectionSubscription?> GetCollectionSubscriptionAsync(long subscriptionId)
-    {
-        if (subscriptionId <= 0)
-            return Task.FromResult<CollectionSubscription?>(null);
-
-        return WithConnectionAsync(() => Subscriptions.ReadAsync(subscriptionId));
-    }
+        => subscriptionId <= 0
+            ? Task.FromResult<CollectionSubscription?>(null)
+            : WithConnectionAsync(db => new CollectionSubscriptionReader(db).Read(subscriptionId));
 
     public Task<CollectionSubscription?> GetCollectionSubscriptionByCanonicalKeyAsync(string canonicalKey)
     {
-        var normalizedKey = CollectionSubscriptionPolicy.RequireText(canonicalKey, nameof(canonicalKey));
-        return WithConnectionAsync(() => Subscriptions.ReadByKeyAsync(normalizedKey));
+        var key = Policy.RequireText(canonicalKey, nameof(canonicalKey));
+        return WithConnectionAsync(db => new CollectionSubscriptionReader(db).ReadByKey(key));
     }
 
     public Task<List<CollectionSubscription>> GetDueCollectionSubscriptionsAsync(DateTimeOffset? asOfUtc = null)
-        => WithConnectionAsync(async () =>
+        => WithConnectionAsync(db =>
         {
             var now = (asOfUtc ?? DateTimeOffset.UtcNow).ToUniversalTime();
-            var subscriptions = await Subscriptions.ReadSchedulesAsync();
-            return subscriptions
-                .Where(subscription => subscription.AutoCheckEnabled
-                    && (subscription.NextCheckUtc is null || subscription.NextCheckUtc <= now))
+            return new CollectionSubscriptionReader(db).ReadSchedules()
+                .Where(s => s.AutoCheckEnabled && (s.NextCheckUtc is null || s.NextCheckUtc <= now))
                 .ToList();
         });
 
@@ -46,11 +36,7 @@ public partial class HistoryService
         CollectionSubscription subscription,
         IReadOnlyCollection<CollectionSubscriptionItemSnapshot> baselineItems,
         DateTimeOffset? observedAtUtc = null)
-        => UpsertCollectionSubscriptionCoreAsync(
-            subscription,
-            baselineItems,
-            [],
-            observedAtUtc);
+        => UpsertCollectionSubscriptionAsync(subscription, baselineItems, [], observedAtUtc);
 
     public Task<CollectionSubscription> UpsertCollectionSubscriptionAsync(
         CollectionSubscription subscription,
@@ -61,60 +47,32 @@ public partial class HistoryService
         ArgumentNullException.ThrowIfNull(subscription);
         ArgumentNullException.ThrowIfNull(baselineItems);
         ArgumentNullException.ThrowIfNull(initialItemStates);
-        return UpsertCollectionSubscriptionCoreAsync(
-            subscription,
-            baselineItems,
-            initialItemStates,
-            observedAtUtc);
-    }
-
-    private Task<CollectionSubscription> UpsertCollectionSubscriptionCoreAsync(
-        CollectionSubscription subscription,
-        IReadOnlyCollection<CollectionSubscriptionItemSnapshot> baselineItems,
-        IReadOnlyCollection<CollectionSubscriptionItemStateUpdate> initialItemStates,
-        DateTimeOffset? observedAtUtc)
-    {
-        ArgumentNullException.ThrowIfNull(subscription);
-        ArgumentNullException.ThrowIfNull(baselineItems);
-        var normalized = CollectionSubscriptionPolicy.NormalizeSettings(subscription);
+        var normalized = Policy.NormalizeSettings(subscription);
         var snapshot = CollectionSnapshot.Create(baselineItems);
-        var normalizedInitialStates = CollectionSubscriptionPolicy.NormalizeStateUpdates(initialItemStates);
-        var observedAt = (observedAtUtc ?? DateTimeOffset.UtcNow).ToUniversalTime();
+        var states = Policy.NormalizeStateUpdates(initialItemStates);
+        var observed = (observedAtUtc ?? DateTimeOffset.UtcNow).ToUniversalTime();
 
-        return WithConnectionAsync(async () =>
+        return WithConnectionAsync(db =>
         {
-            using var transaction = _connection.BeginTransaction();
-            var insertedId = await InsertCollectionSubscriptionCoreAsync(normalized, observedAt, transaction);
-            var existing = insertedId is null
-                ? await Subscriptions.ReadByKeyAsync(normalized.CanonicalKey, transaction, includeItems: false)
-                    ?? throw new InvalidOperationException("The conflicting collection subscription could not be read.")
-                : null;
-            var id = insertedId ?? existing!.Id;
-            CollectionSubscriptionPolicy.ResolveUpsert(normalized, id, existing);
-
-            await WriteCollectionSubscriptionCoreAsync(
-                normalized,
-                observedAt,
-                observedAt,
-                CollectionSubscriptionPolicy.CalculateNextCheckUtc(normalized.AutoCheckEnabled, observedAt, normalized.CheckInterval),
-                "",
-                transaction);
-            var items = new CollectionItemWriter(transaction);
-            var storedItems = await Subscriptions.ReadItemsAsync(id, transaction);
-            var changes = snapshot.CompareWith(storedItems, isBaseline: existing is null);
-            await items.ApplyAsync(id, changes, observedAt);
-            var initialStateCount = await items.UpdateStatesAsync(id, normalizedInitialStates, observedAt);
-            if (initialStateCount != normalizedInitialStates.Count)
+            subscription.Id = db.InTransaction(tx =>
             {
-                throw new InvalidOperationException(
-                    "One or more initial collection item states did not match the stored baseline.");
-            }
-            transaction.Commit();
+                var reader = new CollectionSubscriptionReader(tx);
+                var inserted = TryInsert(tx, normalized, observed);
+                var existing = inserted is null
+                    ? reader.ReadByKey(normalized.CanonicalKey, includeItems: false)
+                        ?? throw new InvalidOperationException("The conflicting collection subscription could not be read.")
+                    : null;
+                var id = inserted ?? existing!.Id;
+                Policy.ResolveUpsert(normalized, id, existing);
+                SaveSettings(tx, normalized, observed, NextCheck(normalized, observed), observedBaseline: true);
 
-            subscription.Id = id;
-            var stored = await Subscriptions.ReadAsync(id)
-                ?? throw new InvalidOperationException("The collection subscription could not be read after it was stored.");
-            return stored;
+                var writer = new CollectionItemWriter(tx);
+                writer.Apply(id, snapshot.CompareWith(reader.ReadIdentities(id), isBaseline: existing is null), observed);
+                if (writer.UpdateStates(id, states, observed) != states.Count)
+                    throw new InvalidOperationException("One or more initial collection item states did not match the stored baseline.");
+                return id;
+            });
+            return ReadStored(db, subscription.Id);
         });
     }
 
@@ -124,95 +82,41 @@ public partial class HistoryService
         string? title = null,
         DateTimeOffset? attemptedAtUtc = null)
     {
-        if (subscriptionId <= 0)
-            throw new ArgumentOutOfRangeException(nameof(subscriptionId));
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(subscriptionId);
         ArgumentNullException.ThrowIfNull(snapshotItems);
         var snapshot = CollectionSnapshot.Create(snapshotItems);
-        var attemptedAt = (attemptedAtUtc ?? DateTimeOffset.UtcNow).ToUniversalTime();
+        var attempted = (attemptedAtUtc ?? DateTimeOffset.UtcNow).ToUniversalTime();
 
-        return WithConnectionAsync(async () =>
+        return WithConnectionAsync(db =>
         {
-            using var transaction = _connection.BeginTransaction();
-            var subscription = await Subscriptions.ReadAsync(subscriptionId, transaction)
-                ?? throw new KeyNotFoundException($"Collection subscription {subscriptionId} does not exist.");
-            var changes = snapshot.CompareWith(subscription.Items, isBaseline: false);
-            await new CollectionItemWriter(transaction).ApplyAsync(subscriptionId, changes, attemptedAt);
-
-            var refreshedTitle = string.IsNullOrWhiteSpace(title) ? subscription.Title : title.Trim();
-            using (var update = _connection.CreateCommand())
+            var newKeys = db.InTransaction(tx =>
             {
-                update.Transaction = transaction;
-                update.CommandText = """
-                    UPDATE collection_subscriptions
-                    SET title = $title,
-                        last_attempt_utc = $lastAttemptUtc,
-                        last_success_utc = $lastSuccessUtc,
-                        next_check_utc = $nextCheckUtc,
-                        failure_message = '',
-                        updated_at_utc = $updatedAtUtc
-                    WHERE id = $id
-                    """;
-                update.Parameters.AddWithValue("$title", refreshedTitle);
-                update.Parameters.AddWithValue("$lastAttemptUtc", FormatCollectionDate(attemptedAt));
-                update.Parameters.AddWithValue("$lastSuccessUtc", FormatCollectionDate(attemptedAt));
-                update.Parameters.AddWithValue(
-                    "$nextCheckUtc",
-                    ToCollectionDbValue(CollectionSubscriptionPolicy.CalculateNextCheckUtc(
-                        subscription.AutoCheckEnabled,
-                        attemptedAt,
-                        subscription.CheckInterval)));
-                update.Parameters.AddWithValue("$updatedAtUtc", FormatCollectionDate(attemptedAt));
-                update.Parameters.AddWithValue("$id", subscriptionId);
-                await update.ExecuteNonQueryAsync();
-            }
+                var subscription = ReadMetadata(tx, subscriptionId);
+                var identities = new CollectionSubscriptionReader(tx).ReadIdentities(subscriptionId);
+                var changes = snapshot.CompareWith(identities, isBaseline: false);
+                new CollectionItemWriter(tx).Apply(subscriptionId, changes, attempted);
+                RecordAttempt(tx, subscription, attempted, "", string.IsNullOrWhiteSpace(title) ? subscription.Title : title.Trim());
+                return changes.NewKeys;
+            });
 
-            transaction.Commit();
-            var stored = await Subscriptions.ReadAsync(subscriptionId)
-                ?? throw new InvalidOperationException("The refreshed collection subscription could not be read.");
+            var stored = ReadStored(db, subscriptionId);
             return new CollectionSubscriptionRefreshResult
             {
                 Subscription = stored,
-                NewItems = stored.Items.Where(item => changes.NewKeys.Contains(item.EntryKey)).ToList()
+                NewItems = stored.Items.Where(item => newKeys.Contains(item.EntryKey)).ToList()
             };
         });
     }
 
     public Task<CollectionSubscription> RecordCollectionSubscriptionRefreshFailureAsync(
-        long subscriptionId,
-        string failureMessage,
-        DateTimeOffset? attemptedAtUtc = null)
+        long subscriptionId, string failureMessage, DateTimeOffset? attemptedAtUtc = null)
     {
-        if (subscriptionId <= 0)
-            throw new ArgumentOutOfRangeException(nameof(subscriptionId));
-        var attemptedAt = (attemptedAtUtc ?? DateTimeOffset.UtcNow).ToUniversalTime();
-        var normalizedFailure = (failureMessage ?? "").Trim();
-
-        return WithConnectionAsync(async () =>
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(subscriptionId);
+        var attempted = (attemptedAtUtc ?? DateTimeOffset.UtcNow).ToUniversalTime();
+        return WithConnectionAsync(db =>
         {
-            var subscription = await Subscriptions.ReadAsync(subscriptionId, includeItems: false)
-                ?? throw new KeyNotFoundException($"Collection subscription {subscriptionId} does not exist.");
-            using var update = _connection.CreateCommand();
-            update.CommandText = """
-                UPDATE collection_subscriptions
-                SET last_attempt_utc = $lastAttemptUtc,
-                    next_check_utc = $nextCheckUtc,
-                    failure_message = $failureMessage,
-                    updated_at_utc = $updatedAtUtc
-                WHERE id = $id
-                """;
-            update.Parameters.AddWithValue("$lastAttemptUtc", FormatCollectionDate(attemptedAt));
-            update.Parameters.AddWithValue(
-                "$nextCheckUtc",
-                ToCollectionDbValue(CollectionSubscriptionPolicy.CalculateNextCheckUtc(
-                    subscription.AutoCheckEnabled,
-                    attemptedAt,
-                    subscription.CheckInterval)));
-            update.Parameters.AddWithValue("$failureMessage", normalizedFailure);
-            update.Parameters.AddWithValue("$updatedAtUtc", FormatCollectionDate(attemptedAt));
-            update.Parameters.AddWithValue("$id", subscriptionId);
-            await update.ExecuteNonQueryAsync();
-            return await Subscriptions.ReadAsync(subscriptionId)
-                ?? throw new InvalidOperationException("The failed collection subscription refresh could not be read.");
+            RecordAttempt(db, ReadMetadata(db, subscriptionId), attempted, failureMessage?.Trim() ?? "");
+            return ReadStored(db, subscriptionId);
         });
     }
 
@@ -221,21 +125,18 @@ public partial class HistoryService
         ArgumentNullException.ThrowIfNull(subscription);
         if (subscription.Id <= 0)
             throw new ArgumentOutOfRangeException(nameof(subscription), "A persisted subscription id is required.");
-        var normalized = CollectionSubscriptionPolicy.NormalizeSettings(subscription);
 
-        return WithConnectionAsync(async () =>
+        var normalized = Policy.NormalizeSettings(subscription);
+        return WithConnectionAsync(db =>
         {
-            var existing = await Subscriptions.ReadAsync(normalized.Id, includeItems: false)
-                ?? throw new KeyNotFoundException($"Collection subscription {normalized.Id} does not exist.");
-            var collision = await Subscriptions.ReadByKeyAsync(normalized.CanonicalKey, includeItems: false);
-            if (collision is not null && collision.Id != normalized.Id)
+            var existing = ReadMetadata(db, normalized.Id);
+            if (db.Scalar("SELECT id FROM collection_subscriptions WHERE canonical_key = $key AND id <> $id",
+                    ("$key", normalized.CanonicalKey), ("$id", normalized.Id)) is not null)
                 throw new InvalidOperationException("Another collection subscription already uses this canonical key.");
 
             var now = DateTimeOffset.UtcNow;
-            var nextCheck = CollectionSubscriptionPolicy.ResolveSettingsChange(normalized, existing, now);
-            await WriteCollectionSubscriptionSettingsCoreAsync(normalized, nextCheck, now);
-            return await Subscriptions.ReadAsync(normalized.Id)
-                ?? throw new InvalidOperationException("The updated collection subscription could not be read.");
+            SaveSettings(db, normalized, now, Policy.ResolveSettingsChange(normalized, existing, now));
+            return ReadStored(db, normalized.Id);
         });
     }
 
@@ -243,84 +144,56 @@ public partial class HistoryService
         => UpdateCollectionSubscriptionAsync(subscription);
 
     public Task<int> UpdateCollectionSubscriptionItemStatesAsync(
-        long subscriptionId,
-        IReadOnlyCollection<CollectionSubscriptionItemStateUpdate> updates,
+        long subscriptionId, IReadOnlyCollection<CollectionSubscriptionItemStateUpdate> updates,
         DateTimeOffset? changedAtUtc = null)
     {
-        if (subscriptionId <= 0)
-            throw new ArgumentOutOfRangeException(nameof(subscriptionId));
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(subscriptionId);
         ArgumentNullException.ThrowIfNull(updates);
-        var normalizedUpdates = CollectionSubscriptionPolicy.NormalizeStateUpdates(updates);
-        if (normalizedUpdates.Count == 0)
+        var normalized = Policy.NormalizeStateUpdates(updates);
+        if (normalized.Count == 0)
             return Task.FromResult(0);
         var changedAt = (changedAtUtc ?? DateTimeOffset.UtcNow).ToUniversalTime();
-
-        return WithConnectionAsync(async () =>
-        {
-            using var transaction = _connection.BeginTransaction();
-            var affected = await new CollectionItemWriter(transaction)
-                .UpdateStatesAsync(subscriptionId, normalizedUpdates, changedAt);
-            transaction.Commit();
-            return affected;
-        });
+        return WithConnectionAsync(db => db.InTransaction(tx =>
+            new CollectionItemWriter(tx).UpdateStates(subscriptionId, normalized, changedAt)));
     }
 
     public Task<int> UpdateCollectionSubscriptionItemStateAsync(
-        long subscriptionId,
-        string entryKey,
-        CollectionSubscriptionItemState state,
-        string? taskId = null,
-        DateTimeOffset? changedAtUtc = null,
-        string? expectedTaskId = null)
-        => UpdateCollectionSubscriptionItemStatesAsync(
-            subscriptionId,
+        long subscriptionId, string entryKey, CollectionSubscriptionItemState state,
+        string? taskId = null, DateTimeOffset? changedAtUtc = null, string? expectedTaskId = null)
+        => UpdateCollectionSubscriptionItemStatesAsync(subscriptionId,
             [new CollectionSubscriptionItemStateUpdate
             {
                 EntryKey = entryKey,
                 State = state,
                 TaskId = taskId,
                 ExpectedTaskId = expectedTaskId
-            }],
-            changedAtUtc);
+            }], changedAtUtc);
 
     public Task<bool> DeleteCollectionSubscriptionAsync(long subscriptionId)
     {
         if (subscriptionId <= 0)
             return Task.FromResult(false);
-
-        return WithConnectionAsync(async () =>
+        return WithConnectionAsync(db => db.InTransaction(tx =>
         {
-            using var transaction = _connection.BeginTransaction();
-            using (var deleteItems = _connection.CreateCommand())
-            {
-                deleteItems.Transaction = transaction;
-                deleteItems.CommandText = "DELETE FROM collection_subscription_items WHERE subscription_id = $id";
-                deleteItems.Parameters.AddWithValue("$id", subscriptionId);
-                await deleteItems.ExecuteNonQueryAsync();
-            }
-
-            int deleted;
-            using (var deleteSubscription = _connection.CreateCommand())
-            {
-                deleteSubscription.Transaction = transaction;
-                deleteSubscription.CommandText = "DELETE FROM collection_subscriptions WHERE id = $id";
-                deleteSubscription.Parameters.AddWithValue("$id", subscriptionId);
-                deleted = await deleteSubscription.ExecuteNonQueryAsync();
-            }
-
-            transaction.Commit();
-            return deleted > 0;
-        });
+            tx.Execute("DELETE FROM collection_subscription_items WHERE subscription_id = $id", ("$id", subscriptionId));
+            return tx.Execute("DELETE FROM collection_subscriptions WHERE id = $id", ("$id", subscriptionId)) > 0;
+        }));
     }
 
-    private async Task<long?> InsertCollectionSubscriptionCoreAsync(
-        CollectionSubscription subscription,
-        DateTimeOffset observedAtUtc,
-        SqliteTransaction transaction)
+    private static CollectionSubscription ReadMetadata(HistoryDatabase db, long id)
+        => new CollectionSubscriptionReader(db).Read(id, includeItems: false)
+            ?? throw new KeyNotFoundException($"Collection subscription {id} does not exist.");
+
+    private static CollectionSubscription ReadStored(HistoryDatabase db, long id)
+        => new CollectionSubscriptionReader(db).Read(id)
+            ?? throw new InvalidOperationException("The collection subscription could not be read after it was stored.");
+
+    private static DateTimeOffset? NextCheck(CollectionSubscription subscription, DateTimeOffset time)
+        => Policy.CalculateNextCheckUtc(subscription.AutoCheckEnabled, time, subscription.CheckInterval);
+
+    private static long? TryInsert(HistoryDatabase db, CollectionSubscription subscription, DateTimeOffset observedAtUtc)
     {
-        using var insert = _connection.CreateCommand();
-        insert.Transaction = transaction;
-        insert.CommandText = """
+        using var insert = db.Command("""
             INSERT INTO collection_subscriptions (
                 canonical_key, source_url, platform, title, output_directory, format, quality,
                 subtitle, batch_id, batch_name, auto_check_enabled, check_interval_minutes,
@@ -328,86 +201,39 @@ public partial class HistoryService
             VALUES (
                 $canonicalKey, $sourceUrl, $platform, $title, $outputDirectory, $format, $quality,
                 $subtitle, $batchId, $batchName, $autoCheckEnabled, $checkIntervalMinutes,
-                $createdAtUtc, $updatedAtUtc)
-            ON CONFLICT(canonical_key) DO NOTHING
-            RETURNING id
-            """;
+                $time, $time)
+            ON CONFLICT(canonical_key) DO NOTHING RETURNING id
+            """, ("$time", FormatCollectionDate(observedAtUtc)));
         AddCollectionSubscriptionSettingsParameters(insert, subscription);
-        insert.Parameters.AddWithValue("$createdAtUtc", FormatCollectionDate(observedAtUtc));
-        insert.Parameters.AddWithValue("$updatedAtUtc", FormatCollectionDate(observedAtUtc));
-        var result = await insert.ExecuteScalarAsync();
-        return result is long id && id > 0 ? id : null;
+        return insert.ExecuteScalar() is long id && id > 0 ? id : null;
     }
 
-    private async Task WriteCollectionSubscriptionCoreAsync(
-        CollectionSubscription subscription,
-        DateTimeOffset lastAttemptUtc,
-        DateTimeOffset lastSuccessUtc,
-        DateTimeOffset? nextCheckUtc,
-        string failureMessage,
-        SqliteTransaction transaction)
+    private static void SaveSettings(HistoryDatabase db, CollectionSubscription subscription, DateTimeOffset now,
+        DateTimeOffset? nextCheck, bool observedBaseline = false)
     {
-        using var update = _connection.CreateCommand();
-        update.Transaction = transaction;
-        update.CommandText = """
-            UPDATE collection_subscriptions
-            SET canonical_key = $canonicalKey,
-                source_url = $sourceUrl,
-                platform = $platform,
-                title = $title,
-                output_directory = $outputDirectory,
-                format = $format,
-                quality = $quality,
-                subtitle = $subtitle,
-                batch_id = $batchId,
-                batch_name = $batchName,
-                auto_check_enabled = $autoCheckEnabled,
-                check_interval_minutes = $checkIntervalMinutes,
-                last_attempt_utc = $lastAttemptUtc,
-                last_success_utc = $lastSuccessUtc,
-                next_check_utc = $nextCheckUtc,
-                failure_message = $failureMessage,
-                updated_at_utc = $updatedAtUtc
+        var refresh = observedBaseline ? "last_attempt_utc = $now, last_success_utc = $now, failure_message = ''," : "";
+        using var update = db.Command($"""
+            UPDATE collection_subscriptions SET canonical_key = $canonicalKey, {SettingsAssignment},
+                {refresh} next_check_utc = $next, updated_at_utc = $now
             WHERE id = $id
-            """;
+            """, ("$now", FormatCollectionDate(now)), ("$next", ToCollectionDbValue(nextCheck)), ("$id", subscription.Id));
         AddCollectionSubscriptionSettingsParameters(update, subscription);
-        update.Parameters.AddWithValue("$lastAttemptUtc", FormatCollectionDate(lastAttemptUtc));
-        update.Parameters.AddWithValue("$lastSuccessUtc", FormatCollectionDate(lastSuccessUtc));
-        update.Parameters.AddWithValue("$nextCheckUtc", ToCollectionDbValue(nextCheckUtc));
-        update.Parameters.AddWithValue("$failureMessage", failureMessage);
-        update.Parameters.AddWithValue("$updatedAtUtc", FormatCollectionDate(lastAttemptUtc));
-        update.Parameters.AddWithValue("$id", subscription.Id);
-        await update.ExecuteNonQueryAsync();
+        update.ExecuteNonQuery();
     }
 
-    private async Task WriteCollectionSubscriptionSettingsCoreAsync(
-        CollectionSubscription subscription,
-        DateTimeOffset? nextCheckUtc,
-        DateTimeOffset updatedAtUtc)
+    private static void RecordAttempt(HistoryDatabase db, CollectionSubscription subscription,
+        DateTimeOffset attempted, string failure, string? refreshedTitle = null)
     {
-        using var update = _connection.CreateCommand();
-        update.CommandText = """
-            UPDATE collection_subscriptions
-            SET canonical_key = $canonicalKey,
-                source_url = $sourceUrl,
-                platform = $platform,
-                title = $title,
-                output_directory = $outputDirectory,
-                format = $format,
-                quality = $quality,
-                subtitle = $subtitle,
-                batch_id = $batchId,
-                batch_name = $batchName,
-                auto_check_enabled = $autoCheckEnabled,
-                check_interval_minutes = $checkIntervalMinutes,
-                next_check_utc = $nextCheckUtc,
-                updated_at_utc = $updatedAtUtc
+        // A failed refresh must not touch the last successful snapshot or title.
+        var success = refreshedTitle is not null ? "title = $title, last_success_utc = $time," : "";
+        using var command = db.Command($"""
+            UPDATE collection_subscriptions SET {success}
+                last_attempt_utc = $time, updated_at_utc = $time, next_check_utc = $next, failure_message = $failure
             WHERE id = $id
-            """;
-        AddCollectionSubscriptionSettingsParameters(update, subscription);
-        update.Parameters.AddWithValue("$nextCheckUtc", ToCollectionDbValue(nextCheckUtc));
-        update.Parameters.AddWithValue("$updatedAtUtc", FormatCollectionDate(updatedAtUtc));
-        update.Parameters.AddWithValue("$id", subscription.Id);
-        await update.ExecuteNonQueryAsync();
+            """, ("$time", FormatCollectionDate(attempted)), ("$next", ToCollectionDbValue(NextCheck(subscription, attempted))),
+            ("$failure", failure), ("$id", subscription.Id));
+        if (refreshedTitle is not null)
+            command.Parameters.AddWithValue("$title", refreshedTitle);
+        command.ExecuteNonQuery();
     }
 }

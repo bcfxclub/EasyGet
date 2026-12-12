@@ -1,7 +1,3 @@
-using System.IO;
-using EasyGet.Models;
-using EasyGet.Services;
-
 namespace EasyGet.ViewModels;
 
 /// <summary>Build the folder and card lists in history order without mutating the view or its input.</summary>
@@ -16,54 +12,40 @@ internal sealed record HistoryGrouping(
         var folders = new List<DownloadHistoryGroup>();
         var groups = new List<DownloadHistoryGroup>();
         var groupsByKey = new Dictionary<string, List<DownloadHistory>>(StringComparer.Ordinal);
-        var legacyGroupNames = new Dictionary<string, string>(StringComparer.Ordinal);
-        var orderedKeys = new List<string>();
+        var ordered = new List<(string Key, string? LegacyName, List<DownloadHistory> Items)>();
         foreach (var item in visibleItems)
         {
-            string key;
-            if (item.IsBatchHistory)
+            string? legacy = null;
+            var key = item.IsBatchHistory ? $"batch:{item.BatchId}" : "standalone";
+            if (!item.IsBatchHistory && BatchDownloadOrganizer.TryDescribeCollectionUrl(item.Url, out var id, out var name))
             {
-                key = $"batch:{item.BatchId}";
+                key = $"legacy:{id}";
+                legacy = name;
             }
-            else if (BatchDownloadOrganizer.TryDescribeCollectionUrl(
-                         item.Url,
-                         out var legacyCollectionKey,
-                         out var legacyDisplayName))
+            if (!groupsByKey.TryGetValue(key, out var members))
             {
-                key = $"legacy:{legacyCollectionKey}";
-                legacyGroupNames[key] = legacyDisplayName;
+                groupsByKey.Add(key, members = []);
+                ordered.Add((key, legacy, members));
             }
-            else
-            {
-                // 普通单条历史共用一个展示组，让 WrapPanel 能在同一行排列多张卡片。
-                key = "standalone";
-            }
-            if (!groupsByKey.TryGetValue(key, out var groupItems))
-            {
-                groupItems = [];
-                groupsByKey.Add(key, groupItems);
-                orderedKeys.Add(key);
-            }
-            groupItems.Add(item);
+            members.Add(item);
         }
 
-        foreach (var key in orderedKeys)
+        DownloadHistoryGroup? selectedBatch = null;
+        foreach (var (key, legacy, items) in ordered)
         {
-            var items = groupsByKey[key];
             var first = items[0];
-            var isLegacyCollection = key.StartsWith("legacy:", StringComparison.Ordinal);
-            var isBatch = first.IsBatchHistory || (isLegacyCollection && items.Count > 1);
-            var inferredCollectionTitle = items
-                .Select(item => CollectionNamingService.TryExtractCollectionTitle(
-                    item.Title,
-                    out var title)
-                    ? title
-                    : "")
-                .FirstOrDefault(title => !string.IsNullOrWhiteSpace(title));
+            var isBatch = first.IsBatchHistory || (legacy != null && items.Count > 1);
+            string? inferredCollectionTitle = null;
+            foreach (var item in items)
+            {
+                if (!CollectionNamingService.TryExtractCollectionTitle(item.Title, out var title))
+                    continue;
+                inferredCollectionTitle = title;
+                break;
+            }
             var name = first.IsBatchHistory
                 ? ResolveBatchName(first, inferredCollectionTitle)
-                : inferredCollectionTitle
-                    ?? legacyGroupNames.GetValueOrDefault(key, first.Title);
+                : inferredCollectionTitle ?? legacy ?? first.Title;
             var group = new DownloadHistoryGroup
             {
                 Key = key,
@@ -78,15 +60,11 @@ internal sealed record HistoryGrouping(
                 IsSelected = string.Equals(selectedBatchKey, key, StringComparison.Ordinal)
             };
 
-            if (isBatch)
-                folders.Add(group);
-            else
-                groups.Add(group);
+            (isBatch ? folders : groups).Add(group);
+            if (isBatch && group.IsSelected)
+                selectedBatch = group;
         }
 
-        var selectedBatch = string.IsNullOrWhiteSpace(selectedBatchKey)
-            ? null
-            : folders.FirstOrDefault(group => group.Key == selectedBatchKey);
         if (selectedBatch is null)
             return new HistoryGrouping(groups, folders, visibleItems.Count, null);
 

@@ -21,18 +21,12 @@ public sealed record FirstRunReadinessReport(
     }
 }
 
-public sealed class FirstRunReadinessService
+public sealed class FirstRunReadinessService(
+    IEnvironmentProbe environmentService,
+    DownloadPreflightService preflightService)
 {
-    private readonly IEnvironmentProbe _environmentService;
-    private readonly DownloadPreflightService _preflightService;
-
-    public FirstRunReadinessService(
-        IEnvironmentProbe environmentService,
-        DownloadPreflightService preflightService)
-    {
-        _environmentService = environmentService;
-        _preflightService = preflightService;
-    }
+    private readonly IEnvironmentProbe _environmentService = environmentService;
+    private readonly DownloadPreflightService _preflightService = preflightService;
 
     public async Task<FirstRunReadinessReport> CheckAsync(
         string outputDirectory,

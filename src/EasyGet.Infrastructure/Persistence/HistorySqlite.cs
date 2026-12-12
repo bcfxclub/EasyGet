@@ -3,6 +3,50 @@ using Microsoft.Data.Sqlite;
 
 namespace EasyGet.Services;
 
+/// <summary>A borrowed connection and its current transaction. Callers own both lifetimes.</summary>
+internal readonly record struct HistoryDatabase(SqliteConnection Connection, SqliteTransaction? Transaction = null)
+{
+    public SqliteCommand Command(string sql, params (string Name, object? Value)[] bindings)
+    {
+        var command = Connection.CreateCommand();
+        command.Transaction = Transaction;
+        command.CommandText = sql;
+        foreach (var (name, value) in bindings)
+            command.Parameters.AddWithValue(name, value ?? DBNull.Value);
+        return command;
+    }
+
+    public int Execute(string sql, params (string Name, object? Value)[] bindings)
+    {
+        using var command = Command(sql, bindings);
+        return command.ExecuteNonQuery();
+    }
+
+    public object? Scalar(string sql, params (string Name, object? Value)[] bindings)
+    {
+        using var command = Command(sql, bindings);
+        return command.ExecuteScalar();
+    }
+
+    public List<T> Query<T>(string sql, Func<SqliteDataReader, T> map, params (string Name, object? Value)[] bindings)
+    {
+        using var command = Command(sql, bindings);
+        using var reader = command.ExecuteReader();
+        var rows = new List<T>();
+        while (reader.Read())
+            rows.Add(map(reader));
+        return rows;
+    }
+
+    public T InTransaction<T>(Func<HistoryDatabase, T> work)
+    {
+        using var transaction = Connection.BeginTransaction();
+        var result = work(new HistoryDatabase(Connection, transaction));
+        transaction.Commit();
+        return result;
+    }
+}
+
 /// <summary>Shared SQLite schema and legacy value handling for the history database.</summary>
 internal static class HistorySqlite
 {

@@ -1,9 +1,5 @@
-using System.Collections.Concurrent;
-using System.IO;
 using System.Net;
-using System.Net.Http;
 using System.Text.RegularExpressions;
-using EasyGet.Models;
 
 namespace EasyGet.Services;
 
@@ -13,10 +9,8 @@ public sealed class YangshipinDownloadService : IYangshipinDownloadService
 
     private readonly IYangshipinPageCapture _pageCapture;
     private readonly IYangshipinDirectDownloader _directDownloader;
-    private readonly ConcurrentDictionary<string, CachedMetadata> _metadataCache =
-        new(StringComparer.OrdinalIgnoreCase);
-    private readonly ConcurrentDictionary<string, MetadataRequest> _metadataRequests =
-        new(StringComparer.OrdinalIgnoreCase);
+    private readonly SharedRequests<CachedMetadata> _metadata = new(
+        StringComparer.OrdinalIgnoreCase, item => DateTimeOffset.UtcNow - item.CreatedAt <= MetadataCacheLifetime);
 
     public YangshipinDownloadService(ConfigService configService)
         : this(
@@ -42,53 +36,12 @@ public sealed class YangshipinDownloadService : IYangshipinDownloadService
         if (!YangshipinUrlParser.TryParse(url, out var urlInfo))
             return null;
 
-        if (_metadataCache.TryGetValue(urlInfo.PageUrl, out var cached)
-            && DateTimeOffset.UtcNow - cached.CreatedAt <= MetadataCacheLifetime)
-        {
-            return CloneVideoInfo(cached.Info, url);
-        }
-
-        var request = GetMetadataRequest(urlInfo);
-        try
-        {
-            var metadata = await request.Task.WaitAsync(cancellationToken);
-            return CloneVideoInfo(metadata.Info, url);
-        }
-        finally
-        {
-            var shouldCancel = request.ReleaseWaiterAndShouldCancel();
-            if (shouldCancel)
-                RemoveMetadataRequest(urlInfo.PageUrl, request, cancel: true);
-            else if (request.Task.IsCompleted)
-                RemoveMetadataRequest(urlInfo.PageUrl, request);
-        }
+        var metadata = await _metadata.RunAsync(urlInfo.PageUrl, token => LoadMetadataAsync(urlInfo, token), cancellationToken);
+        return CloneVideoInfo(metadata.Info, url);
     }
 
-    private MetadataRequest GetMetadataRequest(YangshipinUrlInfo urlInfo)
+    private async Task<CachedMetadata> LoadMetadataAsync(YangshipinUrlInfo urlInfo, CancellationToken cancellationToken)
     {
-        while (true)
-        {
-            var request = _metadataRequests.GetOrAdd(
-                urlInfo.PageUrl,
-                _ => new MetadataRequest(
-                    cancellationToken => LoadMetadataAsync(urlInfo, cancellationToken)));
-            if (request.TryAddWaiter())
-                return request;
-
-            RemoveMetadataRequest(urlInfo.PageUrl, request);
-        }
-    }
-
-    private async Task<CachedMetadata> LoadMetadataAsync(
-        YangshipinUrlInfo urlInfo,
-        CancellationToken cancellationToken)
-    {
-        if (_metadataCache.TryGetValue(urlInfo.PageUrl, out var cached)
-            && DateTimeOffset.UtcNow - cached.CreatedAt <= MetadataCacheLifetime)
-        {
-            return cached;
-        }
-
         var capture = await _pageCapture.CaptureAsync(urlInfo, cancellationToken);
         var fileSize = await _directDownloader.GetContentLengthAsync(
             capture.VideoUrl,
@@ -104,28 +57,7 @@ public sealed class YangshipinDownloadService : IYangshipinDownloadService
             Url = urlInfo.PageUrl
         };
 
-        var metadata = new CachedMetadata(info, DateTimeOffset.UtcNow);
-        _metadataCache[urlInfo.PageUrl] = metadata;
-        return metadata;
-    }
-
-    private void RemoveMetadataRequest(
-        string pageUrl,
-        MetadataRequest expected,
-        bool cancel = false)
-    {
-        if (!_metadataRequests.TryGetValue(pageUrl, out var current)
-            || !ReferenceEquals(current, expected))
-        {
-            return;
-        }
-
-        if (((ICollection<KeyValuePair<string, MetadataRequest>>)_metadataRequests)
-            .Remove(new KeyValuePair<string, MetadataRequest>(pageUrl, current))
-            && cancel)
-        {
-            current.Cancel();
-        }
+        return new CachedMetadata(info, DateTimeOffset.UtcNow);
     }
 
     public async Task DownloadAsync(
@@ -324,67 +256,4 @@ public sealed class YangshipinDownloadService : IYangshipinDownloadService
         };
 
     private sealed record CachedMetadata(VideoInfo Info, DateTimeOffset CreatedAt);
-
-    private sealed class MetadataRequest
-    {
-        private readonly object _gate = new();
-        private readonly CancellationTokenSource _cancellation = new();
-        private readonly Lazy<Task<CachedMetadata>> _task;
-        private int _waiterCount;
-        private bool _acceptingWaiters = true;
-
-        public MetadataRequest(
-            Func<CancellationToken, Task<CachedMetadata>> requestFactory)
-        {
-            ArgumentNullException.ThrowIfNull(requestFactory);
-            _task = new Lazy<Task<CachedMetadata>>(
-                () => requestFactory(_cancellation.Token),
-                LazyThreadSafetyMode.ExecutionAndPublication);
-        }
-
-        public Task<CachedMetadata> Task => _task.Value;
-
-        public bool TryAddWaiter()
-        {
-            lock (_gate)
-            {
-                if (!_acceptingWaiters)
-                    return false;
-
-                _waiterCount++;
-                return true;
-            }
-        }
-
-        public bool ReleaseWaiterAndShouldCancel()
-        {
-            lock (_gate)
-            {
-                if (_waiterCount <= 0)
-                    throw new InvalidOperationException("央视频元数据等待者计数不平衡。");
-
-                _waiterCount--;
-                if (_waiterCount != 0
-                    || !_task.IsValueCreated
-                    || _task.Value.IsCompleted)
-                {
-                    return false;
-                }
-
-                _acceptingWaiters = false;
-                return true;
-            }
-        }
-
-        public void Cancel()
-        {
-            try
-            {
-                _cancellation.Cancel();
-            }
-            catch (ObjectDisposedException)
-            {
-            }
-        }
-    }
 }

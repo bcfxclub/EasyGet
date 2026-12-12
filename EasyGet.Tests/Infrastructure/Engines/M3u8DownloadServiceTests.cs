@@ -217,6 +217,56 @@ public class M3u8DownloadServiceTests
     }
 
     [Fact]
+    public void ByteRanges_ReuseOnlyIdenticalUrlsAndPreserveSignedQueryCase()
+    {
+        const string manifest = """
+            #EXTM3U
+            #EXT-X-BYTERANGE:4@0
+            file.ts?sig=A
+            #EXT-X-BYTERANGE:4
+            file.ts?sig=A
+            #EXT-X-BYTERANGE:4@0
+            file.ts?sig=a
+            """;
+        var ranges = HlsPlaylistParser.ParseMediaPlaylist(manifest, "https://example.test/index.m3u8").Segments;
+        Assert.Same(ranges[0].Url, ranges[1].Url);
+        Assert.Equal(4, ranges[1].RangeOffset);
+        Assert.Equal("https://example.test/file.ts?sig=a", ranges[2].Url);
+        Assert.NotEqual(ranges[1].Url, ranges[2].Url);
+    }
+
+    [Fact]
+    public async Task SegmentWorkers_TerminalErrorCancelsAndDrainsSiblingsWithoutMaskingFailure()
+    {
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var drained = false;
+        var error = await Assert.ThrowsAsync<InvalidDataException>(() =>
+            HlsSegmentDownloader.DownloadSegmentsWithWorkersAsync(new[] { 0, 1 }, 2, async (index, _, token) =>
+            {
+                if (index == 0)
+                {
+                    await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    throw new InvalidDataException("invalid range");
+                }
+                started.TrySetResult();
+                try { await Task.Delay(TimeSpan.FromSeconds(5), token); }
+                finally { drained = token.IsCancellationRequested; }
+                return true;
+            }, null, default));
+
+        Assert.True(drained);
+        Assert.Equal("invalid range", error.Message);
+    }
+
+    [Theory]
+    [InlineData("#EXT-X-BYTERANGE:4\nnew.ts")]
+    [InlineData("#EXT-X-BYTERANGE:9223372036854775807@1\npart.ts")]
+    [InlineData("#EXT-X-BYTERANGE:5@-1\npart.ts")]
+    public void ParseMediaPlaylist_RejectsMissingOrOverflowedRanges(string tail)
+        => Assert.Throws<NotSupportedException>(() => HlsPlaylistParser.ParseMediaPlaylist(
+            "#EXTM3U\n#EXT-X-BYTERANGE:5@3\npart.ts\n" + tail, "https://example.test/index.m3u8"));
+
+    [Fact]
     public void UnmuxedHlsVideoUsesTheContainerSignatureRatherThanTheFileName()
     {
         using var root = new TestDirectory();
@@ -255,8 +305,8 @@ public class M3u8DownloadServiceTests
         var source = File.ReadAllText(TestRepositoryPaths.GetRootPath(
             Path.Combine("src", "EasyGet.Infrastructure", "Engines", "Hls", "HlsPlaylistParser.cs")));
 
-        Assert.Contains("EnumeratePlaylistLines(playlist)", source, StringComparison.Ordinal);
-        Assert.DoesNotContain("EnumeratePlaylistLines(playlist).ToList()", source, StringComparison.Ordinal);
+        Assert.Contains("playlist.AsSpan().EnumerateLines()", source, StringComparison.Ordinal);
+        Assert.DoesNotContain("playlist.AsSpan().EnumerateLines().ToList()", source, StringComparison.Ordinal);
         Assert.DoesNotContain("m3u8Content.Split(new[] { '\\r', '\\n' }, StringSplitOptions.RemoveEmptyEntries)", source, StringComparison.Ordinal);
     }
 
@@ -583,7 +633,7 @@ public class M3u8DownloadServiceTests
         var startedDownloads = 0;
         var peakActiveDownloads = 0;
 
-        async Task<bool> DownloadSegmentAsync(int index, string segmentUrl)
+        async Task<bool> DownloadSegmentAsync(int index, string segmentUrl, CancellationToken token)
         {
             var active = Interlocked.Increment(ref activeDownloads);
             try
@@ -602,14 +652,9 @@ public class M3u8DownloadServiceTests
             }
         }
 
-        var retryTask = HlsSegmentDownloader.RetryFailedSegmentsAsync(
-            failedIndices,
-            segments,
-            maxParallelSegments: 2,
-            DownloadSegmentAsync,
-            onSegmentCompleted: null,
-            logCallback: null,
-            CancellationToken.None);
+        var retryTask = HlsSegmentDownloader.DownloadSegmentsWithWorkersAsync(
+            segments, maxParallelSegments: 2, DownloadSegmentAsync, onSegmentCompleted: null,
+            CancellationToken.None, segmentIndices: failedIndices);
 
         await firstTwoStarted.Task.WaitAsync(TimeSpan.FromSeconds(2));
         releaseDownloads.SetResult(true);
@@ -643,7 +688,7 @@ public class M3u8DownloadServiceTests
         var peakActiveDownloads = 0;
         var completedIndices = new List<int>();
 
-        async Task<bool> DownloadSegmentAsync(int index, string segmentUrl)
+        async Task<bool> DownloadSegmentAsync(int index, string segmentUrl, CancellationToken token)
         {
             Assert.Equal(segments[index], segmentUrl);
             var active = Interlocked.Increment(ref activeDownloads);
@@ -721,8 +766,12 @@ public class M3u8DownloadServiceTests
         var source = File.ReadAllText(TestRepositoryPaths.GetRootPath(
             Path.Combine("src", "EasyGet.Infrastructure", "Engines", "Hls", "HlsSegmentTransfer.cs")));
 
-        Assert.Contains("ArrayPool<byte>.Shared.Rent(SegmentIoBufferSize)", source, StringComparison.Ordinal);
-        Assert.Contains("ArrayPool<byte>.Shared.Return(buffer)", source, StringComparison.Ordinal);
+        Assert.Contains("HttpTransferStream.CopyAsync(", source, StringComparison.Ordinal);
+        var transfer = File.ReadAllText(TestRepositoryPaths.GetRootPath(
+            Path.Combine("src", "EasyGet.Infrastructure", "Engines", "Http", "HttpTransferStream.cs")));
+        Assert.Contains("ArrayPool<byte>.Shared.Rent(bufferSize)", transfer, StringComparison.Ordinal);
+        Assert.Contains("ArrayPool<byte>.Shared.Return(buffer)", transfer, StringComparison.Ordinal);
+        Assert.DoesNotContain("new byte[bufferSize]", transfer, StringComparison.Ordinal);
         Assert.DoesNotContain("new byte[SegmentIoBufferSize]", source, StringComparison.Ordinal);
     }
 

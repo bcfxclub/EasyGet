@@ -1,5 +1,3 @@
-using System.IO;
-using EasyGet.Models;
 using EasyGet.Services.Cookies;
 
 namespace EasyGet.Services;
@@ -7,6 +5,30 @@ namespace EasyGet.Services;
 /// <summary>Builds isolated argument lists from the current settings and a single attempt's credentials.</summary>
 internal sealed class YtDlpArgumentBuilder(AppConfig config)
 {
+    // Immutable option groups can be reused across a batch. Each invocation gets
+    // a fresh destination list so site-specific arguments never cross requests.
+    private static readonly string[] DownloadOptions =
+    [
+        "--windows-filenames", "--no-mtime", "--encoding", "utf-8",
+        "--newline", "--progress", "--progress-delta", "0.2",
+        "--progress-template", YtDlpOutputParser.ProgressTemplate,
+        "--print", YtDlpOutputParser.FinalPathTemplate,
+        "--no-simulate", "--no-quiet", "--abort-on-unavailable-fragments"
+    ];
+
+    private static readonly string[] NetworkOptions =
+    [
+        "--retries", "20", "--fragment-retries", "30", "--socket-timeout", "30",
+        "--retry-sleep", "linear=1:5:1", "--retry-sleep", "fragment:linear=1:5:1"
+    ];
+
+    private static readonly string[] BilibiliHeaders =
+    [
+        "--user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "--referer", "https://www.bilibili.com/",
+        "--add-header", "Origin:https://www.bilibili.com"
+    ];
+
     internal List<string> BuildDownloadArgs(
         DownloadTask task,
         IReadOnlyList<string> cookieArguments,
@@ -16,7 +38,7 @@ internal sealed class YtDlpArgumentBuilder(AppConfig config)
     {
         ArgumentNullException.ThrowIfNull(cookieArguments);
         downloadUrl ??= DouyinUrlParser.TryGetCanonicalVideoUrl(task.Url, out var canonical) ? canonical : task.Url;
-        var args = new List<string>
+        var args = new List<string>(64)
         {
             "--ignore-config",
             "--no-playlist",
@@ -27,42 +49,13 @@ internal sealed class YtDlpArgumentBuilder(AppConfig config)
         };
 
         if (task.Format is "mp3" or "m4a")
-        {
-            args.Add("-x");
-            args.Add("--audio-format");
-            args.Add(task.Format);
-            args.Add("--audio-quality");
-            args.Add("0");
-        }
+            args.AddRange(["-x", "--audio-format", task.Format, "--audio-quality", "0"]);
         else
-        {
-            args.Add("--merge-output-format");
-            args.Add(task.Format);
-        }
+            args.AddRange(["--merge-output-format", task.Format]);
 
-        args.Add("-o");
-        args.Add(DownloadFileNameBuilder.BuildOutputTemplate(
-            task.OutputDirectory,
-            task.OutputFileNameOverride ?? task.Title));
-
-        args.Add("--windows-filenames");
-        args.Add("--no-mtime");
-        args.Add("--encoding");
-        args.Add("utf-8");
-        args.Add("--newline");
-        // yt-dlp consumes the first "download:" as a selector. Emit our own
-        // prefix and raw numbers, independent of terminal formatting and locale.
-        args.Add("--progress");
-        args.Add("--progress-delta");
-        args.Add("0.2");
-        args.Add("--progress-template");
-        args.Add(YtDlpOutputParser.ProgressTemplate);
-        args.Add("--print");
-        args.Add(YtDlpOutputParser.FinalPathTemplate);
-        args.Add("--no-simulate");
-        args.Add("--no-quiet");
-        args.Add("--abort-on-unavailable-fragments");
-
+        var output = DownloadFileNameBuilder.BuildOutputTemplate(task.OutputDirectory, task.OutputFileNameOverride ?? task.Title);
+        args.AddRange(["-o", output]);
+        args.AddRange(DownloadOptions);
         AddDownloadThroughputArgs(args);
         AddGlobalDownloadRateLimitArgs(
             args,
@@ -73,30 +66,16 @@ internal sealed class YtDlpArgumentBuilder(AppConfig config)
             config.ConcurrentFragments,
             config.MaxConcurrentDownloads);
         if (fragments > 1)
-        {
-            args.Add("--concurrent-fragments");
-            args.Add(fragments.ToString());
-        }
+            args.AddRange(["--concurrent-fragments", fragments.ToString()]);
 
         var ffmpegDir = string.IsNullOrWhiteSpace(ffmpegPath) ? null : Path.GetDirectoryName(ffmpegPath);
         if (!string.IsNullOrWhiteSpace(ffmpegDir))
-        {
-            args.Add("--ffmpeg-location");
-            args.Add(ffmpegDir);
-        }
+            args.AddRange(["--ffmpeg-location", ffmpegDir]);
 
-        switch (task.Subtitle)
-        {
-            case "auto":
-                args.Add("--write-auto-subs");
-                args.Add("--sub-lang");
-                args.Add("zh-Hans,zh,en");
-                break;
-            case "all":
-                args.Add("--write-subs");
-                args.Add("--all-subs");
-                break;
-        }
+        if (task.Subtitle == "auto")
+            args.AddRange(["--write-auto-subs", "--sub-lang", "zh-Hans,zh,en"]);
+        else if (task.Subtitle == "all")
+            args.AddRange(["--write-subs", "--all-subs"]);
 
         AddAria2cArgs(args, config.UseAria2c, aria2cPath, fragments);
 
@@ -119,25 +98,9 @@ internal sealed class YtDlpArgumentBuilder(AppConfig config)
         args.Add($"aria2c:--min-split-size=1M --max-connection-per-server={resolvedSplitCount} --split={resolvedSplitCount} --connect-timeout=15 --timeout=30 --retry-wait=2 --max-tries=5");
     }
 
-    internal static void AddNetworkReliabilityArgs(List<string> args)
-    {
-        args.Add("--retries");
-        args.Add("20");
-        args.Add("--fragment-retries");
-        args.Add("30");
-        args.Add("--socket-timeout");
-        args.Add("30");
-        args.Add("--retry-sleep");
-        args.Add("linear=1:5:1");
-        args.Add("--retry-sleep");
-        args.Add("fragment:linear=1:5:1");
-    }
+    internal static void AddNetworkReliabilityArgs(List<string> args) => args.AddRange(NetworkOptions);
 
-    internal static void AddDownloadThroughputArgs(List<string> args)
-    {
-        args.Add("--buffer-size");
-        args.Add("1M");
-    }
+    internal static void AddDownloadThroughputArgs(List<string> args) => args.AddRange(["--buffer-size", "1M"]);
 
     internal static void AddGlobalDownloadRateLimitArgs(
         List<string> args,
@@ -156,15 +119,8 @@ internal sealed class YtDlpArgumentBuilder(AppConfig config)
 
     internal static void AddSiteCompatibilityArgs(List<string> args, string url)
     {
-        if (!IsBilibiliUrl(url))
-            return;
-
-        args.Add("--user-agent");
-        args.Add("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36");
-        args.Add("--referer");
-        args.Add("https://www.bilibili.com/");
-        args.Add("--add-header");
-        args.Add("Origin:https://www.bilibili.com");
+        if (MediaPlatformResolver.Resolve(url).Id == "bilibili")
+            args.AddRange(BilibiliHeaders);
     }
 
     internal List<string> BuildVideoInfoArgs(string url, IReadOnlyList<string> cookieArguments)
@@ -204,15 +160,7 @@ internal sealed class YtDlpArgumentBuilder(AppConfig config)
         if (format is "mp3" or "m4a")
             return "bestaudio/best";
 
-        var qualityFilter = quality switch
-        {
-            "2160" => "[height<=2160]",
-            "1080" => "[height<=1080]",
-            "720" => "[height<=720]",
-            "480" => "[height<=480]",
-            _ => ""
-        };
-
+        var qualityFilter = quality is "2160" or "1080" or "720" or "480" ? $"[height<={quality}]" : "";
         var fallback = $"bv*{qualityFilter}+ba/b{qualityFilter}/b";
         if (format.Equals("mp4", StringComparison.OrdinalIgnoreCase))
         {
@@ -221,9 +169,6 @@ internal sealed class YtDlpArgumentBuilder(AppConfig config)
 
         return fallback;
     }
-
-    private static bool IsBilibiliUrl(string url)
-        => MediaPlatformResolver.Resolve(url).Id == "bilibili";
 
     private List<string> CompleteRequest(List<string> args, string url, IReadOnlyList<string> cookieArguments)
     {

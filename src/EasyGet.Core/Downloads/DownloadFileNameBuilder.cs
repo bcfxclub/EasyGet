@@ -1,4 +1,3 @@
-using System.IO;
 using System.Text;
 
 namespace EasyGet.Services;
@@ -22,78 +21,45 @@ internal static class DownloadFileNameBuilder
         return Path.Combine(EscapeYtDlpTemplate(outputDirectory), fileName);
     }
 
-    internal static string SanitizeResolvedTitle(string? resolvedTitle)
-    {
-        return SanitizeResolvedTitle(resolvedTitle, DefaultStrictEncoding);
-    }
+    internal static string SanitizeResolvedTitle(string? resolvedTitle) => SanitizeResolvedTitle(resolvedTitle, DefaultStrictEncoding);
 
     internal static string SanitizeResolvedTitle(string? resolvedTitle, Encoding externalToolEncoding)
     {
-        var title = (resolvedTitle ?? string.Empty)
-            .Replace("\r", string.Empty)
-            .Replace("\n", " ")
-            .Trim()
-            .TrimEnd(TrailingTrimChars);
-
-        if (string.IsNullOrWhiteSpace(title))
+        if (string.IsNullOrWhiteSpace(resolvedTitle))
             return "video";
 
-        var builder = new StringBuilder(title.Length);
-        foreach (var rune in title.EnumerateRunes())
+        const string forbidden = "<>:\"/\\|?*";
+        const string safe = "＜＞：'／＼｜？＊";
+        Span<char> buffer = resolvedTitle.Length <= 512
+            ? stackalloc char[resolvedTitle.Length] : new char[resolvedTitle.Length];
+        var count = 0;
+        var utf8 = externalToolEncoding.CodePage == Encoding.UTF8.CodePage;
+        foreach (var rune in resolvedTitle.EnumerateRunes())
         {
-            var text = rune.ToString();
-            var replacement = text switch
-            {
-                "<" => "＜",
-                ">" => "＞",
-                ":" => "：",
-                "\"" => "'",
-                "/" => "／",
-                "\\" => "＼",
-                "|" => "｜",
-                "?" => "？",
-                "*" => "＊",
-                _ when Rune.IsControl(rune) => " ",
-                _ => text
-            };
-
-            if (replacement.Length == 0)
+            if (rune.Value == '\r')
                 continue;
+            var start = count;
+            var index = rune.IsAscii ? forbidden.IndexOf((char)rune.Value) : -1;
+            if (index >= 0 || Rune.IsControl(rune))
+                buffer[count++] = index >= 0 ? safe[index] : ' ';
+            else
+                count += rune.EncodeToUtf16(buffer[count..]);
 
-            if (!CanEncode(externalToolEncoding, replacement))
+            if (utf8)
                 continue;
-
-            builder.Append(replacement);
+            // Legacy tool encodings may not represent an entire Unicode scalar.
+            try { externalToolEncoding.GetByteCount(buffer[start..count]); }
+            catch (EncoderFallbackException) { count = start; }
         }
 
-        var sanitized = builder
-            .ToString()
-            .Trim()
-            .TrimEnd(TrailingTrimChars);
-
-        return string.IsNullOrWhiteSpace(sanitized) ? "video" : sanitized;
+        var title = ((ReadOnlySpan<char>)buffer[..count]).Trim().TrimEnd(TrailingTrimChars);
+        if (title.IsEmpty)
+            return "video";
+        return title.SequenceEqual(resolvedTitle) ? resolvedTitle : title.ToString();
     }
 
     private static Encoding CreateStrictEncoding(Encoding encoding)
-    {
-        return Encoding.GetEncoding(
-            encoding.CodePage,
-            EncoderFallback.ExceptionFallback,
-            DecoderFallback.ExceptionFallback);
-    }
-
-    private static bool CanEncode(Encoding encoding, string text)
-    {
-        try
-        {
-            encoding.GetBytes(text);
-            return true;
-        }
-        catch (EncoderFallbackException)
-        {
-            return false;
-        }
-    }
+        => Encoding.GetEncoding(encoding.CodePage, EncoderFallback.ExceptionFallback, DecoderFallback.ExceptionFallback);
 
     internal static string TruncateResolvedTitle(string title, int suffixLength = 0)
     {

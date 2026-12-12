@@ -1,7 +1,6 @@
-using System.Linq;
 using System.Windows;
 using System.Windows.Input;
-using EasyGet.Models;
+using EasyGet.Controls;
 using EasyGet.ViewModels;
 
 namespace EasyGet.Views;
@@ -15,15 +14,16 @@ public partial class BatchDownloadView : System.Windows.Controls.UserControl
 
     private void LocateMissingTitle_Click(object sender, RoutedEventArgs e)
     {
-        if (DataContext is not BatchDownloadViewModel vm
+        if (sender is not System.Windows.Controls.Button { CommandParameter: System.Windows.Controls.ListBox list }
+            || DataContext is not BatchDownloadViewModel vm
             || vm.PendingItems.FirstOrDefault(item => string.IsNullOrWhiteSpace(item.Title)) is not { } draft)
             return;
 
-        PendingList.ScrollIntoView(draft);
+        list.ScrollIntoView(draft);
         // Wait for the virtualized row to be realized before moving the keyboard focus.
         Dispatcher.InvokeAsync(() =>
         {
-            if (PendingList.ItemContainerGenerator.ContainerFromItem(draft) is UIElement row)
+            if (list.ItemContainerGenerator.ContainerFromItem(draft) is UIElement row)
                 row.MoveFocus(new TraversalRequest(FocusNavigationDirection.First));
         }, System.Windows.Threading.DispatcherPriority.Loaded);
     }
@@ -36,32 +36,14 @@ public partial class BatchDownloadView : System.Windows.Controls.UserControl
             return false;
         }
 
-        if (key == Key.Space)
+        ICommand? command = (key, task.Status) switch
         {
-            if (task.Status == DownloadStatus.Downloading
-                && vm.PauseTaskCommand.CanExecute(task.Id))
-            {
-                vm.PauseTaskCommand.Execute(task.Id);
-                return true;
-            }
-
-            if (task.Status == DownloadStatus.Paused
-                && vm.ResumeTaskCommand.CanExecute(task.Id))
-            {
-                vm.ResumeTaskCommand.Execute(task.Id);
-                return true;
-            }
-
-            return false;
-        }
-
-        if (key == Key.Delete && vm.CancelTaskCommand.CanExecute(task.Id))
-        {
-            vm.CancelTaskCommand.Execute(task.Id);
-            return true;
-        }
-
-        return false;
+            (Key.Space, DownloadStatus.Downloading) => vm.PauseTaskCommand,
+            (Key.Space, DownloadStatus.Paused) => vm.ResumeTaskCommand,
+            (Key.Delete, _) => vm.CancelTaskCommand,
+            _ => null
+        };
+        return UiCommands.TryExecute(command, task.Id);
     }
 
     private void OverflowButton_Click(object sender, RoutedEventArgs e)

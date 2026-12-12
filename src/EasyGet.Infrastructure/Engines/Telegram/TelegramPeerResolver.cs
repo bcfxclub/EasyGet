@@ -1,4 +1,3 @@
-using System.IO;
 using TL;
 
 namespace EasyGet.Services;

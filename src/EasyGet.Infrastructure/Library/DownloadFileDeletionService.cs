@@ -1,6 +1,3 @@
-using System.IO;
-using EasyGet.Models;
-
 namespace EasyGet.Services;
 
 public sealed record DownloadFileDeletionResult(
@@ -41,8 +38,7 @@ public sealed class DownloadFileDeletionService
             .Cast<string>()
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray();
-        var paths = items.SelectMany(EnumeratePaths)
-            .Where(path => !string.IsNullOrWhiteSpace(path))
+        var paths = items.SelectMany(item => item.EnumerateOutputFilePaths())
             .Select(path => path.Trim())
             .Distinct(StringComparer.OrdinalIgnoreCase);
 
@@ -102,17 +98,6 @@ public sealed class DownloadFileDeletionService
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
         {
             return null;
-        }
-    }
-
-    private static IEnumerable<string> EnumeratePaths(DownloadHistory item)
-    {
-        if (!string.IsNullOrWhiteSpace(item.FilePath))
-            yield return item.FilePath;
-        foreach (var path in item.AttachmentFilePaths)
-        {
-            if (!string.IsNullOrWhiteSpace(path))
-                yield return path;
         }
     }
 }

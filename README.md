@@ -114,6 +114,8 @@ dotnet run --project EasyGet.csproj -c Release --no-build
 
 Agent 的独立验收命令为 `python -B agent/tests/test-agent.py`。它使用临时配置和本地 HTTP 服务。完整媒体测试需要 PATH 中能找到 yt-dlp 与 ffmpeg。
 
+修改链接解析、下载路由、批量输入或历史查重时，可按[本地性能基准](docs/performance.md)复测相同输入的耗时和分配量。模块边界和扩展入口见[架构与扩展指南](docs/architecture.md)。
+
 ## 项目结构
 
 | 目录 | 职责 |
@@ -126,7 +128,7 @@ Agent 的独立验收命令为 `python -B agent/tests/test-agent.py`。它使用
 | [EasyGet.Tests/](EasyGet.Tests) | 分层测试、依赖约束和打包检查 |
 | [scripts/](scripts) | 桌面版构建、安装程序和正式发布脚本 |
 
-更多信息见[架构与扩展指南](docs/architecture.md)、[贡献指南](CONTRIBUTING.md)、[本地打包指南](docs/guides/packaging.md)和[更新日志](CHANGELOG.md)。
+更多信息见[贡献指南](CONTRIBUTING.md)、[本地打包指南](docs/guides/packaging.md)和[更新日志](CHANGELOG.md)。
 
 ## 许可证
 

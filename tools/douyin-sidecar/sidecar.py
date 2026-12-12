@@ -15,6 +15,7 @@ import json
 import os
 import re
 import runpy
+import stat
 import subprocess
 import sys
 import tempfile
@@ -27,6 +28,10 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 
+DOWNLOADER_MISSING = (
+    "douyin-downloader-promax root not found. Pass --downloader-root "
+    "or set DOUYIN_DOWNLOADER_PROMAX_ROOT."
+)
 KNOWN_NUMBER_MODES = ("post", "like", "mix", "music", "collect", "collectmix", "allmix")
 KNOWN_AUTHOR_DIRECTORY_MODES = ("nickname", "sec_uid", "nickname_uid", "user_sec_uid")
 MANIFEST_FILE_NAME = "download_manifest.jsonl"
@@ -267,37 +272,26 @@ def build_config(
     live_idle_timeout_seconds: int = 30,
 ) -> Dict[str, Any]:
     modes = normalize_modes(mode)
-    numbers = {name: 0 for name in KNOWN_NUMBER_MODES}
-    for selected_mode in modes:
-        if selected_mode in numbers:
-            numbers[selected_mode] = max(0, int(limit))
-    numbers["allmix"] = numbers.get("mix", 0)
-    increase = {
-        "post": False,
-        "like": False,
-        "mix": False,
-        "music": False,
-        "allmix": False,
-    }
-    if incremental:
-        for selected_mode in modes:
-            if selected_mode in ("post", "like", "mix", "music"):
-                increase[selected_mode] = True
-        increase["allmix"] = increase["mix"]
+    count = max(0, int(limit))
+    numbers = {name: count if name in modes else 0 for name in KNOWN_NUMBER_MODES}
+    increase = {name: bool(incremental and name in modes) for name in ("post", "like", "mix", "music")}
+    for options in (numbers, increase):
+        options["allmix"] = options["mix"]
 
     database_path = output_dir.expanduser().resolve() / SIDECAR_STATE_DIR_NAME / "dy_downloader.db"
-    normalized_start_time = normalize_date_filter(start_time, "--start-time")
-    normalized_end_time = normalize_date_filter(end_time, "--end-time")
+    filters = {
+        "start_time": normalize_date_filter(start_time, "--start-time"),
+        "end_time": normalize_date_filter(end_time, "--end-time"),
+    }
     normalized_filename_template = normalize_template(filename_template, "--filename-template")
     normalized_folder_template = normalize_template(folder_template, "--folder-template")
 
     enable_browser_fallback = bool(browser_fallback)
-    normalized_live_chunk_size = int(live_chunk_size or 65536)
-    if normalized_live_chunk_size <= 0:
-        normalized_live_chunk_size = 65536
-    normalized_live_idle_timeout = int(live_idle_timeout_seconds or 30)
-    if normalized_live_idle_timeout <= 0:
-        normalized_live_idle_timeout = 30
+
+    def positive(value: int, default: int) -> int:
+        number = int(value or default)
+        return number if number > 0 else default
+
     config = {
         "link": [url],
         "path": str(output_dir),
@@ -340,8 +334,8 @@ def build_config(
         },
         "live": {
             "max_duration_seconds": max(0, int(live_max_duration_seconds or 0)),
-            "chunk_size": normalized_live_chunk_size,
-            "idle_timeout_seconds": normalized_live_idle_timeout,
+            "chunk_size": positive(live_chunk_size, 65536),
+            "idle_timeout_seconds": positive(live_idle_timeout_seconds, 30),
         },
         "comments": {
             "enabled": bool(include_comments),
@@ -357,10 +351,7 @@ def build_config(
         },
         "cookies": parse_cookie(cookie),
     }
-    if normalized_start_time:
-        config["start_time"] = normalized_start_time
-    if normalized_end_time:
-        config["end_time"] = normalized_end_time
+    config.update({key: value for key, value in filters.items() if value})
     if download_pinned:
         config["download_pinned"] = True
     return config
@@ -368,36 +359,17 @@ def build_config(
 
 def build_config_from_args(args: argparse.Namespace, output_dir: Path) -> Tuple[Dict[str, Any], Dict[str, Any], List[str]]:
     cookie_text, cookie_source = resolve_cookie_source(args)
+    # Only forward downloader options. Runner settings and credential sources stay local.
+    options = (
+        "proxy", "mode", "limit", "quality", "include_cover", "include_avatar", "include_music",
+        "include_json", "include_comments", "comment_include_replies", "max_comments", "comment_page_size",
+        "enable_database", "incremental", "browser_fallback", "start_time", "end_time", "download_pinned",
+        "filename_template", "folder_template", "author_dir", "group_by_mode", "thread",
+        "live_max_duration_seconds", "live_chunk_size", "live_idle_timeout_seconds",
+    )
     config = build_config(
-        url=args.url or DISCOVERY_PLACEHOLDER_URL,
-        output_dir=output_dir,
-        cookie=cookie_text,
-        proxy=args.proxy,
-        mode=args.mode,
-        limit=args.limit,
-        quality=args.quality,
-        include_cover=args.include_cover,
-        include_avatar=args.include_avatar,
-        include_music=args.include_music,
-        include_json=args.include_json,
-        include_comments=args.include_comments,
-        comment_include_replies=args.comment_include_replies,
-        max_comments=args.max_comments,
-        comment_page_size=args.comment_page_size,
-        enable_database=args.enable_database,
-        incremental=args.incremental,
-        browser_fallback=args.browser_fallback,
-        start_time=args.start_time,
-        end_time=args.end_time,
-        download_pinned=args.download_pinned,
-        filename_template=args.filename_template,
-        folder_template=args.folder_template,
-        author_dir=args.author_dir,
-        group_by_mode=args.group_by_mode,
-        thread=args.thread,
-        live_max_duration_seconds=args.live_max_duration_seconds,
-        live_chunk_size=args.live_chunk_size,
-        live_idle_timeout_seconds=args.live_idle_timeout_seconds,
+        url=args.url or DISCOVERY_PLACEHOLDER_URL, output_dir=output_dir, cookie=cookie_text,
+        **{name: getattr(args, name) for name in options},
     )
     return config, cookie_source, cookie_redaction_secrets(cookie_text, config)
 
@@ -550,10 +522,12 @@ def make_success_event(
 
 
 def redact_config(config: Dict[str, Any]) -> Dict[str, Any]:
-    safe = json.loads(json.dumps(config, ensure_ascii=False))
+    safe = dict(config)
     cookies = safe.get("cookies")
     if isinstance(cookies, dict):
         safe["cookies"] = {key: ("***" if value else "") for key, value in cookies.items()}
+    if "@" in str(config.get("proxy") or ""):
+        safe["proxy"] = "***"
     return safe
 
 
@@ -592,20 +566,15 @@ def _candidate_roots_from(start: Path) -> Iterable[Path]:
             yield base.parent / "05_ThirdPartyRepos" / "GitRepositories" / "douyin-downloader-promax"
 
 
-def planned_command(python_exe: str, downloader_root: Optional[Path], config_path: Path, output_dir: Path) -> List[str]:
-    run_py = (downloader_root / "run.py") if downloader_root else Path("<douyin-downloader-promax>") / "run.py"
-    return [python_exe, str(run_py), "-c", str(config_path), "-p", str(output_dir)]
-
-
-def planned_discovery_command(
-    python_exe: str,
-    downloader_root: Optional[Path],
-    config_path: Path,
-    output_dir: Path,
-    args: argparse.Namespace,
+def planned_command(
+    python_exe: str, downloader_root: Optional[Path], config_path: Path,
+    output_dir: Path, args: Optional[argparse.Namespace] = None,
 ) -> List[str]:
-    command = planned_command(python_exe, downloader_root, config_path, output_dir)
-    if getattr(args, "hot_board", None) is not None:
+    run_py = (downloader_root or Path("<douyin-downloader-promax>")) / "run.py"
+    command = [python_exe, str(run_py), "-c", str(config_path), "-p", str(output_dir)]
+    if args is None or not is_discovery_request(args):
+        return command
+    if args.hot_board is not None:
         return [*command, "--hot-board", str(args.hot_board)]
     return [*command, "--search", args.search, "--search-max", str(args.search_max)]
 
@@ -650,39 +619,40 @@ def manifest_line_count(output_dir: Path) -> int:
         return 0
 
 
-def manifest_output_files(output_dir: Path, start_line: int) -> Tuple[List[str], List[Dict[str, Any]]]:
-    manifest = output_dir / MANIFEST_FILE_NAME
-    if not manifest.exists():
-        return [], []
-
-    output_files: List[str] = []
+def manifest_output_files(
+    output_dir: Path, start_line: int = 0, *, start_byte: int = 0,
+) -> Tuple[List[str], List[Dict[str, Any]]]:
+    """Read newly appended JSONL entries without rescanning a long prior history."""
+    root = output_dir.resolve()
+    manifest = root / MANIFEST_FILE_NAME
+    files: Dict[str, None] = {}
     entries: List[Dict[str, Any]] = []
     try:
-        with manifest.open("r", encoding="utf-8") as handle:
+        with manifest.open("rb") as handle:
+            if start_byte:
+                # An interrupted trailing record may have been completed after the
+                # bookmark. Never decode its suffix or claim it as a new item.
+                handle.seek(start_byte - 1)
+                if handle.read(1) not in (b"\n", b"\r"):
+                    handle.readline()
             for index, line in enumerate(handle):
-                if index < max(0, start_line):
+                if index < start_line:
                     continue
-                entry = parse_manifest_entry(line)
+                entry = parse_manifest_entry(line.decode("utf-8"))
                 if entry is None:
                     continue
                 entries.append(entry)
-                for raw_path in entry.get("file_paths") or []:
-                    path = Path(str(raw_path))
-                    if not path.is_absolute():
-                        path = output_dir / path
-                    resolved_path = path.resolve()
-                    if not is_path_inside(resolved_path, output_dir):
-                        continue
-                    if is_sidecar_state_path(resolved_path, output_dir):
-                        continue
-                    if not resolved_path.is_file():
-                        continue
-                    if not is_supported_output_file(resolved_path):
-                        continue
-                    output_files.append(str(resolved_path))
+                paths = entry.get("file_paths") or []
+                if not isinstance(paths, list):
+                    continue
+                for raw_path in paths:
+                    if isinstance(raw_path, str):
+                        path = _output_path(root, root / raw_path)
+                        if path:
+                            files[str(path)] = None
     except OSError:
         return [], []
-    return _dedupe(output_files), entries
+    return list(files), entries
 
 
 def parse_manifest_entry(line: str) -> Optional[Dict[str, Any]]:
@@ -820,43 +790,30 @@ def truncate_manifest_text(value: Any) -> Any:
     return text[:MAX_MANIFEST_TEXT_LENGTH]
 
 
-def is_path_inside(path: Path, directory: Path) -> bool:
+def _output_path(root: Path, path: Path, since: Optional[float] = None) -> Optional[Path]:
+    """Use the same containment, internal-state and file rules for scans and manifests."""
     try:
-        path.resolve().relative_to(directory.resolve())
-        return True
-    except ValueError:
-        return False
-
-
-def is_sidecar_state_path(path: Path, output_dir: Path) -> bool:
-    try:
-        relative_parts = path.resolve().relative_to(output_dir.resolve()).parts
-    except ValueError:
-        return False
-    return any(part == SIDECAR_STATE_DIR_NAME or part.startswith(f"{SIDECAR_STATE_DIR_NAME}-") for part in relative_parts)
+        resolved = path.resolve()
+        parts = resolved.relative_to(root).parts
+        if not is_supported_output_file(resolved):
+            return None
+        if any(part == SIDECAR_STATE_DIR_NAME or part.startswith(f"{SIDECAR_STATE_DIR_NAME}-") for part in parts):
+            return None
+        info = resolved.stat()
+        if stat.S_ISREG(info.st_mode) and (since is None or info.st_mtime + 1 >= since):
+            return resolved
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return None
 
 
 def scan_recent_output_files(output_dir: Path, since_timestamp: float) -> List[str]:
-    if not output_dir.exists():
-        return []
-
-    files: List[str] = []
-    for path in output_dir.rglob("*"):
-        if not path.is_file():
-            continue
-        if is_sidecar_state_path(path, output_dir):
-            continue
-        if path.name in {MANIFEST_FILE_NAME, "dy_downloader.db"}:
-            continue
-        if not is_supported_output_file(path):
-            continue
-        try:
-            if path.stat().st_mtime + 1 < since_timestamp:
-                continue
-        except OSError:
-            continue
-        files.append(str(path.resolve()))
-    return _dedupe(files)
+    root = output_dir.resolve()
+    files = (
+        str(resolved) for path in root.rglob("*") if is_supported_output_file(path)
+        if (resolved := _output_path(root, path, since_timestamp))
+    )
+    return list(dict.fromkeys(files))
 
 
 def is_supported_output_file(path: Path) -> bool:
@@ -872,14 +829,7 @@ def is_supported_output_file(path: Path) -> bool:
 
 
 def _dedupe(values: Sequence[str]) -> List[str]:
-    seen = set()
-    deduped: List[str] = []
-    for value in values:
-        if value in seen:
-            continue
-        seen.add(value)
-        deduped.append(value)
-    return deduped
+    return list(dict.fromkeys(values))
 
 
 def existing_output_files(output_files: Sequence[str]) -> List[str]:
@@ -909,7 +859,7 @@ def choose_primary_output_file(output_files: Sequence[str]) -> str:
             suffix_rank = len(PRIMARY_MEDIA_SUFFIXES)
         return (1 if is_secondary else 0, suffix_rank)
 
-    return sorted(output_files, key=rank)[0]
+    return min(output_files, key=rank)
 
 
 def file_size(path_text: str) -> int:
@@ -1190,55 +1140,22 @@ def discovery_plan(args: argparse.Namespace) -> Dict[str, Any]:
 
 
 def dry_run(args: argparse.Namespace) -> List[Dict[str, Any]]:
+    output_dir = Path(args.output_dir).expanduser().resolve()
+    config, cookie_source, _ = build_config_from_args(args, output_dir)
+    root = find_downloader_root(args.downloader_root)
+    python = resolve_downloader_python(args.python, root)
+    path = output_dir / SIDECAR_STATE_DIR_NAME / "config.json"
+    details = {
+        "downloader_root": str(root) if root else None,
+        "planned_command": planned_command(python, root, path, output_dir, args),
+        "config": redact_config(config),
+        "cookie_source": cookie_source,
+        "runner_options": compatibility_options(args),
+        "runner_mode": select_runner_mode(args),
+    }
     if is_discovery_request(args):
-        return dry_run_discovery(args)
-
-    output_dir = Path(args.output_dir).expanduser().resolve()
-    config, cookie_source, _ = build_config_from_args(args, output_dir)
-    downloader_root = find_downloader_root(args.downloader_root)
-    config_path = output_dir / SIDECAR_STATE_DIR_NAME / "config.json"
-    downloader_python = resolve_downloader_python(args.python, downloader_root)
-    command = planned_command(downloader_python, downloader_root, config_path, output_dir)
-    selected_runner_mode = select_runner_mode(args)
-
-    return [
-        make_log_event(
-            "dry_run",
-            details={
-                "downloader_root": str(downloader_root) if downloader_root else None,
-                "planned_command": command,
-                "config": redact_config(config),
-                "cookie_source": cookie_source,
-                "runner_options": compatibility_options(args),
-                "runner_mode": selected_runner_mode,
-            },
-        )
-    ]
-
-
-def dry_run_discovery(args: argparse.Namespace) -> List[Dict[str, Any]]:
-    output_dir = Path(args.output_dir).expanduser().resolve()
-    config, cookie_source, _ = build_config_from_args(args, output_dir)
-    downloader_root = find_downloader_root(args.downloader_root)
-    config_path = output_dir / SIDECAR_STATE_DIR_NAME / "config.json"
-    downloader_python = resolve_downloader_python(args.python, downloader_root)
-    command = planned_discovery_command(downloader_python, downloader_root, config_path, output_dir, args)
-    selected_runner_mode = select_runner_mode(args)
-
-    return [
-        make_log_event(
-            "dry_run",
-            details={
-                "downloader_root": str(downloader_root) if downloader_root else None,
-                "planned_command": command,
-                "discovery": discovery_plan(args),
-                "config": redact_config(config),
-                "cookie_source": cookie_source,
-                "runner_options": compatibility_options(args),
-                "runner_mode": selected_runner_mode,
-            },
-        )
-    ]
+        details["discovery"] = discovery_plan(args)
+    return [make_log_event("dry_run", details=details)]
 
 
 def self_test_imports(args: argparse.Namespace) -> Tuple[List[Dict[str, Any]], int]:
@@ -1246,10 +1163,7 @@ def self_test_imports(args: argparse.Namespace) -> Tuple[List[Dict[str, Any]], i
     if downloader_root is None:
         return [
             make_failed_event(
-                (
-                    "douyin-downloader-promax root not found. Pass --downloader-root "
-                    "or set DOUYIN_DOWNLOADER_PROMAX_ROOT."
-                ),
+                DOWNLOADER_MISSING,
                 details={
                     "step": "self_test_locate_downloader",
                     "imports_ok": False,
@@ -1369,160 +1283,100 @@ print(json.dumps({
     return results, str(payload.get("captured_output") or "")
 
 
-def run_discovery(args: argparse.Namespace) -> Tuple[List[Dict[str, Any]], int]:
-    output_dir = Path(args.output_dir).expanduser().resolve()
-    output_dir.mkdir(parents=True, exist_ok=True)
+@contextlib.contextmanager
+def _runner_config(config: Dict[str, Any], output: Path, keep: bool, discovery: bool):
+    """Keep sensitive settings out of the media tree even when debug output is requested."""
+    if keep:
+        name = "last-discovery-config.json" if discovery else "last-config.json"
+        debug_path = output / SIDECAR_STATE_DIR_NAME / name
+        safe = redact_config(config)
+        write_json_config(safe, debug_path)
+        if not config.get("cookies") and safe == config:
+            yield debug_path
+            return
+    with tempfile.TemporaryDirectory(prefix=".easyget-douyin-sidecar-") as temp_dir:
+        path = Path(temp_dir) / "config.json"
+        write_json_config(config, path)
+        yield path
 
+
+def run_real(args: argparse.Namespace) -> Tuple[List[Dict[str, Any]], int]:
+    output = Path(args.output_dir).expanduser().resolve()
+    output.mkdir(parents=True, exist_ok=True)
     try:
-        config, _, redaction_secrets = build_config_from_args(args, output_dir)
+        config, _, secrets = build_config_from_args(args, output)
     except ValueError as exc:
-        return [
-            make_failed_event(str(exc), details={"step": "parse_arguments"})
-        ], 2
+        return [make_failed_event(str(exc), details={"step": "parse_arguments"})], 2
 
-    downloader_root = find_downloader_root(args.downloader_root)
-    if downloader_root is None:
-        return [
-            make_failed_event(
-                (
-                    "douyin-downloader-promax root not found. Pass --downloader-root "
-                    "or set DOUYIN_DOWNLOADER_PROMAX_ROOT."
-                ),
-                details={"step": "locate_downloader", "discovery": discovery_plan(args)},
-            )
-        ], 2
+    discovery = is_discovery_request(args)
+    details = {"discovery": discovery_plan(args)} if discovery else {}
+    root = find_downloader_root(args.downloader_root)
+    if root is None:
+        return [make_failed_event(DOWNLOADER_MISSING, details={"step": "locate_downloader", **details})], 2
 
-    start_timestamp = time.time()
-    events = [
-        make_progress_event(
-            percent=5,
-            message="starting_discovery",
-            details={"downloader_root": str(downloader_root), "discovery": discovery_plan(args)},
-        )
-    ]
-
-    if args.keep_temp_config:
-        state_dir = output_dir / SIDECAR_STATE_DIR_NAME
-        state_dir.mkdir(parents=True, exist_ok=True)
-        config_path = state_dir / "last-discovery-config.json"
-        write_json_config(config, config_path)
-        completed, exit_code = _invoke_discovery(
-            args, downloader_root, config_path, output_dir, start_timestamp, redaction_secrets
-        )
-    else:
-        with tempfile.TemporaryDirectory(prefix=".easyget-douyin-sidecar-") as temp_dir:
-            config_path = Path(temp_dir) / "config.json"
-            write_json_config(config, config_path)
-            completed, exit_code = _invoke_discovery(
-                args, downloader_root, config_path, output_dir, start_timestamp, redaction_secrets
-            )
-
-    events.append(completed)
-    return events, exit_code
-
-
-def _invoke_discovery(
-    args: argparse.Namespace,
-    downloader_root: Path,
-    config_path: Path,
-    output_dir: Path,
-    start_timestamp: float,
-    redaction_secrets: Sequence[str],
-) -> Tuple[Dict[str, Any], int]:
-    runner_mode = select_runner_mode(args)
-    downloader_python = resolve_downloader_python(args.python, downloader_root)
-    command = planned_discovery_command(downloader_python, downloader_root, config_path, output_dir, args)
+    start_byte = 0 if discovery else file_size(str(output / MANIFEST_FILE_NAME))
+    started = time.time()
+    label = "Discovery" if discovery else "Downloader"
+    progress = make_progress_event(
+        percent=5, message=f"starting_{label.lower()}", details={"downloader_root": str(root), **details},
+    )
+    mode = select_runner_mode(args)
+    python = resolve_downloader_python(args.python, root)
     timeout = args.timeout if args.timeout and args.timeout > 0 else None
-
-    if runner_mode == "in-process":
-        completed = run_downloader_in_process_args(downloader_root, command[2:])
-        command = list(completed.args)
-    else:
+    with _runner_config(config, output, args.keep_temp_config, discovery) as path:
+        command = planned_command(python, root, path, output, args)
         try:
-            completed = subprocess.run(
-                command,
-                cwd=str(downloader_root),
-                env=downloader_subprocess_env(),
-                text=True,
-                capture_output=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout,
-                check=False,
-            )
+            if mode == "in-process":
+                completed = run_downloader_in_process_args(root, command[2:])
+                command = list(completed.args)
+            else:
+                completed = subprocess.run(
+                    command, cwd=str(root), env=downloader_subprocess_env(),
+                    text=True, capture_output=True, encoding="utf-8", errors="replace", timeout=timeout, check=False,
+                )
         except subprocess.TimeoutExpired as exc:
-            error = redact_text(tail_text(str(exc)), redaction_secrets)
-            return (
-                make_failed_event(
-                    f"Discovery timed out after {timeout} seconds. {error}",
-                    details={
-                        "step": "discovery_timeout",
-                        "planned_command": command,
-                        "runner_mode": runner_mode,
-                        "discovery": discovery_plan(args),
-                    },
-                ),
-                1,
+            step = "discovery_timeout" if discovery else "download_timeout"
+            error = redact_text(tail_text(str(exc)), secrets)
+            event = make_failed_event(
+                f"{label} timed out after {timeout} seconds. {error}",
+                details={**details, "step": step, "planned_command": command, "runner_mode": mode},
             )
+            return [progress, event], 1
 
-    combined_output = redact_text(
-        "\n".join(part for part in (completed.stdout, completed.stderr) if part),
-        redaction_secrets,
-    )
-    if completed.returncode != 0:
-        error = format_failure_output(combined_output) or f"Discovery exited with code {completed.returncode}"
-        return (
-            make_failed_event(
-                error,
-                details={
-                    "step": "discovery_failed",
-                    "return_code": completed.returncode,
-                    "planned_command": command,
-                    "runner_mode": runner_mode,
-                    "discovery": discovery_plan(args),
-                },
-            ),
-            completed.returncode or 1,
-        )
+        text = redact_text("\n".join(filter(None, (completed.stdout, completed.stderr))), secrets)
+        details.update(planned_command=command, runner_mode=mode, return_code=completed.returncode)
+        if discovery:
+            event = _discovery_summary(args, output, started, text, details)
+        else:
+            event = _download_summary(args.url, output, start_byte, started, config, text, details)
+        exit_code = completed.returncode or (0 if event["event"] == "success" else 1)
+        return [progress, event], exit_code
 
-    output_path = find_discovery_output_path(output_dir, discovery_type(args), start_timestamp)
-    if output_path is None:
-        details = {
-            "step": "discovery_no_output",
-            "return_code": completed.returncode,
-            "planned_command": command,
-            "runner_mode": runner_mode,
-            "discovery": discovery_plan(args),
-        }
-        output_tail = tail_text(combined_output)
-        if output_tail:
-            details["captured_output_tail"] = output_tail
-        return (
-            make_failed_event("Discovery completed with no JSONL output.", details=details),
-            1,
-        )
 
+def _failure(step: str, error: str, details: Dict[str, Any], tail: str = "") -> Dict[str, Any]:
+    context = {**details, "step": step}
+    if tail:
+        context["captured_output_tail"] = tail
+    return make_failed_event(error, details=context)
+
+
+def _discovery_summary(
+    args: argparse.Namespace, output: Path, started: float, text: str, details: Dict[str, Any],
+) -> Dict[str, Any]:
+    status = details["return_code"]
+    if status:
+        error = format_failure_output(text) or f"Discovery exited with code {status}"
+        return _failure("discovery_failed", error, details)
+
+    path = find_discovery_output_path(output, discovery_type(args), started)
+    if path is None:
+        return _failure("discovery_no_output", "Discovery completed with no JSONL output.", details, tail_text(text))
     try:
-        items = read_jsonl_items(output_path)
-    except ValueError as exc:
-        return (
-            make_failed_event(
-                str(exc),
-                details={
-                    "step": "discovery_read_output",
-                    "output_file_path": str(output_path),
-                    "planned_command": command,
-                    "runner_mode": runner_mode,
-                    "discovery": discovery_plan(args),
-                },
-            ),
-            1,
+        return make_discovery_result_event(
+            args, path, read_jsonl_items(path), details["planned_command"], details["runner_mode"], status,
         )
-
-    return (
-        make_discovery_result_event(args, output_path, items, command, runner_mode, completed.returncode),
-        0,
-    )
+    except ValueError as exc:
+        return _failure("discovery_read_output", str(exc), {**details, "output_file_path": str(path)})
 
 
 def find_discovery_output_path(output_dir: Path, mode: str, start_timestamp: float) -> Optional[Path]:
@@ -1531,57 +1385,60 @@ def find_discovery_output_path(output_dir: Path, mode: str, start_timestamp: flo
     if not subdir.is_dir():
         return None
 
-    candidates: List[Path] = []
+    root = output_dir.resolve()
+    latest = None
     for path in subdir.glob("*.jsonl"):
-        if not path.is_file():
-            continue
         try:
-            modified_at = path.stat().st_mtime
-        except OSError:
+            resolved = path.resolve()
+            resolved.relative_to(root)
+            info = resolved.stat()
+        except (OSError, RuntimeError, ValueError):
             continue
-        if modified_at >= start_timestamp - 1:
-            candidates.append(path)
+        if not stat.S_ISREG(info.st_mode) or info.st_mtime < start_timestamp - 1:
+            continue
+        candidate = (info.st_mtime, path.name, resolved)
+        if latest is None or candidate > latest:
+            latest = candidate
+    return latest[2] if latest else None
 
-    if not candidates:
-        return None
-    return sorted(candidates, key=lambda item: (item.stat().st_mtime, item.name), reverse=True)[0]
 
-
-def read_jsonl_items(path: Path) -> List[Any]:
-    items: List[Any] = []
+def read_jsonl_items(path: Path) -> Iterable[Any]:
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError as exc:
+        with path.open("r", encoding="utf-8") as source:
+            for number, line in enumerate(source, start=1):
+                if not line.strip():
+                    continue
+                try:
+                    yield json.loads(line)
+                except json.JSONDecodeError as exc:
+                    raise ValueError(f"Discovery output contains invalid JSON at line {number}: {path}") from exc
+    except (OSError, UnicodeError) as exc:
         raise ValueError(f"Discovery output could not be read: {path}") from exc
-
-    for line_number, line in enumerate(lines, start=1):
-        if not line.strip():
-            continue
-        try:
-            items.append(json.loads(line))
-        except json.JSONDecodeError as exc:
-            raise ValueError(f"Discovery output contains invalid JSON at line {line_number}: {path}") from exc
-    return items
 
 
 def make_discovery_result_event(
     args: argparse.Namespace,
     output_path: Path,
-    items: Sequence[Any],
+    items: Iterable[Any],
     command: Sequence[str],
     runner_mode: str,
     return_code: int,
 ) -> Dict[str, Any]:
     mode = discovery_type(args)
-    preview_items = [normalize_discovery_item(item, mode) for item in items[:MAX_DISCOVERY_EVENT_ITEMS]]
+    preview_items = []
+    item_count = 0
+    for item in items:
+        item_count += 1
+        if len(preview_items) < MAX_DISCOVERY_EVENT_ITEMS:
+            preview_items.append(normalize_discovery_item(item, mode))
     output_file_path = str(output_path.resolve())
     details: Dict[str, Any] = {
         "kind": "discovery",
         "discovery_type": mode,
         "output_file_path": output_file_path,
-        "item_count": len(items),
+        "item_count": item_count,
         "items": preview_items,
-        "items_truncated": len(items) > len(preview_items),
+        "items_truncated": item_count > len(preview_items),
         "planned_command": list(command),
         "runner_mode": runner_mode,
         "return_code": return_code,
@@ -1643,197 +1500,36 @@ def string_or_empty(value: Any) -> str:
     return "" if value is None else str(value)
 
 
-def run_real(args: argparse.Namespace) -> Tuple[List[Dict[str, Any]], int]:
-    output_dir = Path(args.output_dir).expanduser().resolve()
-    output_dir.mkdir(parents=True, exist_ok=True)
-
-    try:
-        config, _, redaction_secrets = build_config_from_args(args, output_dir)
-    except ValueError as exc:
-        return [
-            make_failed_event(str(exc), details={"step": "parse_arguments"})
-        ], 2
-
-    downloader_root = find_downloader_root(args.downloader_root)
-    if downloader_root is None:
-        return [
-            make_failed_event(
-                (
-                    "douyin-downloader-promax root not found. Pass --downloader-root "
-                    "or set DOUYIN_DOWNLOADER_PROMAX_ROOT."
-                ),
-                details={"step": "locate_downloader"},
-            )
-        ], 2
-
-    start_manifest_line = manifest_line_count(output_dir)
-    start_timestamp = time.time()
-
-    events = [
-        make_progress_event(
-            percent=5,
-            message="starting_downloader",
-            details={"downloader_root": str(downloader_root)},
-        )
-    ]
-
-    if args.keep_temp_config:
-        state_dir = output_dir / ".easyget-douyin-sidecar"
-        state_dir.mkdir(parents=True, exist_ok=True)
-        config_path = state_dir / "last-config.json"
-        write_json_config(config, config_path)
-        completed, exit_code = _invoke_downloader(
-            args,
-            downloader_root,
-            config_path,
-            output_dir,
-            start_manifest_line,
-            start_timestamp,
-            redaction_secrets,
-            config,
-        )
-    else:
-        with tempfile.TemporaryDirectory(prefix=".easyget-douyin-sidecar-") as temp_dir:
-            config_path = Path(temp_dir) / "config.json"
-            write_json_config(config, config_path)
-            completed, exit_code = _invoke_downloader(
-                args,
-                downloader_root,
-                config_path,
-                output_dir,
-                start_manifest_line,
-                start_timestamp,
-                redaction_secrets,
-                config,
-            )
-
-    events.append(completed)
-    return events, exit_code
-
-
-def _invoke_downloader(
-    args: argparse.Namespace,
-    downloader_root: Path,
-    config_path: Path,
-    output_dir: Path,
-    start_manifest_line: int,
-    start_timestamp: float,
-    redaction_secrets: Sequence[str],
-    config: Dict[str, Any],
-) -> Tuple[Dict[str, Any], int]:
-    runner_mode = select_runner_mode(args)
-    downloader_python = resolve_downloader_python(args.python, downloader_root)
-    command = planned_command(downloader_python, downloader_root, config_path, output_dir)
-    timeout = args.timeout if args.timeout and args.timeout > 0 else None
-
-    if runner_mode == "in-process":
-        completed = run_downloader_in_process(downloader_root, config_path, output_dir)
-        command = list(completed.args)
-    else:
-        try:
-            completed = subprocess.run(
-                command,
-                cwd=str(downloader_root),
-                env=downloader_subprocess_env(),
-                text=True,
-                capture_output=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            error = redact_text(tail_text(str(exc)), redaction_secrets)
-            return (
-                make_failed_event(
-                    f"Downloader timed out after {timeout} seconds. {error}",
-                    details={
-                        "step": "download_timeout",
-                        "planned_command": command,
-                        "runner_mode": runner_mode,
-                    },
-                ),
-                1,
-            )
-
-    combined_output = redact_text(
-        "\n".join(part for part in (completed.stdout, completed.stderr) if part),
-        redaction_secrets,
-    )
-    counts = parse_counts(combined_output)
-    output_files, manifest_entries = manifest_output_files(output_dir, start_manifest_line)
-    if not output_files:
-        output_files = scan_recent_output_files(output_dir, start_timestamp)
-    output_files = existing_output_files(output_files)
-
+def _download_summary(
+    url: str, output: Path, start_byte: int, started: float, config: Dict[str, Any],
+    text: str, details: Dict[str, Any],
+) -> Dict[str, Any]:
+    files, entries = manifest_output_files(output, start_byte=start_byte)
+    files = existing_output_files(files or scan_recent_output_files(output, started))
+    counts = parse_counts(text)
     if counts is None:
-        inferred_success = len(manifest_entries) if manifest_entries else (1 if output_files else 0)
-        counts = {
-            "total": inferred_success,
-            "success": inferred_success,
-            "failed": 0,
-            "skipped": 0,
-        }
+        inferred = len(entries) or int(bool(files))
+        counts = {"total": inferred, "success": inferred, "failed": 0, "skipped": 0}
 
-    if completed.returncode != 0:
-        error = format_failure_output(combined_output) or f"Downloader exited with code {completed.returncode}"
-        return (
-            make_failed_event(
-                error,
-                details={
-                    "step": "download_failed",
-                    "return_code": completed.returncode,
-                    "planned_command": command,
-                    "runner_mode": runner_mode,
-                    "counts": {
-                        **counts,
-                        "failed": max(1, counts["failed"]),
-                    },
-                    "output_files": output_files,
-                },
-            ),
-            completed.returncode or 1,
+    status = details["return_code"]
+    if status == 0 and files and counts["success"]:
+        return build_success_summary(
+            url=url, output_dir=output, output_files=files, manifest_entries=entries,
+            counts=counts, return_code=status, config=config,
         )
 
-    if not output_files or counts["success"] == 0:
-        output_tail = tail_text(combined_output)
-        classified_error = classify_no_output_failure(output_tail)
-        error = classified_error or "Downloader completed with no output files or successful downloads."
-        if output_tail and classified_error is None:
-            error = f"{error}\n{output_tail}"
-        details = {
-            "step": "download_no_outputs",
-            "return_code": completed.returncode,
-            "planned_command": command,
-            "runner_mode": runner_mode,
-            "counts": {
-                **counts,
-                "failed": max(1, counts["failed"]),
-            },
-            "output_files": output_files,
-        }
-        if output_tail:
-            details["captured_output_tail"] = output_tail
-        return (
-            make_failed_event(
-                error,
-                details=details,
-            ),
-            1,
-        )
+    details.update(output_files=files, counts={**counts, "failed": max(1, counts["failed"])})
+    if status:
+        error = format_failure_output(text) or f"Downloader exited with code {status}"
+        return _failure("download_failed", error, details)
 
-    return (
-        build_success_summary(
-            url=args.url,
-            output_dir=output_dir,
-            output_files=output_files,
-            manifest_entries=manifest_entries,
-            counts=counts,
-            return_code=completed.returncode,
-            config=config,
-        ),
-        0,
-    )
+    tail = tail_text(text)
+    error = classify_no_output_failure(tail)
+    if error is None:
+        error = "Downloader completed with no output files or successful downloads."
+        if tail:
+            error += f"\n{tail}"
+    return _failure("download_no_outputs", error, details, tail)
 
 
 def select_runner_mode(args: argparse.Namespace) -> str:
@@ -1849,14 +1545,6 @@ def downloader_subprocess_env() -> Dict[str, str]:
     env["PYTHONUTF8"] = "1"
     env.setdefault("PYTHONUNBUFFERED", "1")
     return env
-
-
-def run_downloader_in_process(
-    downloader_root: Path,
-    config_path: Path,
-    output_dir: Path,
-) -> subprocess.CompletedProcess:
-    return run_downloader_in_process_args(downloader_root, ["-c", str(config_path), "-p", str(output_dir)])
 
 
 def run_downloader_in_process_args(
@@ -1986,21 +1674,14 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         args.search = args.search.strip()
     if args.hot_board is not None and args.search is not None:
         parser.error("--hot-board and --search cannot be used together")
-    if args.hot_board is not None and args.hot_board < 0:
-        parser.error("--hot-board must be >= 0")
     if args.search is not None and not args.search:
         parser.error("--search keyword cannot be empty")
-    if args.search_max < 1:
-        parser.error("--search-max must be >= 1")
-    url_optional = args.hot_board is not None or args.search is not None or args.self_test_imports
-    if not args.url and not url_optional:
+    if not args.url and not (is_discovery_request(args) or args.self_test_imports):
         parser.error("--url is required unless --hot-board or --search is used")
-    if args.limit < 0:
-        parser.error("--limit must be >= 0")
-    if args.thread < 1:
-        parser.error("--thread must be >= 1")
-    if args.max_comments < 0:
-        parser.error("--max-comments must be >= 0")
+    for key, minimum in (("hot_board", 0), ("search_max", 1), ("limit", 0), ("thread", 1), ("max_comments", 0)):
+        value = getattr(args, key)
+        if value is not None and value < minimum:
+            parser.error(f"--{key.replace('_', '-')} must be >= {minimum}")
     if args.comment_page_size < 1 or args.comment_page_size > 20:
         parser.error("--comment-page-size must be between 1 and 20")
     return args
@@ -2035,34 +1716,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if explicit_secure_cookie_source_requested(args) and (args.emit_sample or args.self_test_imports):
             resolve_cookie_source(args)
         if args.emit_sample:
-            write_events(emit_sample(args), args.output_format)
-            return 0
-        if args.self_test_imports:
+            events, exit_code = emit_sample(args), 0
+        elif args.self_test_imports:
             events, exit_code = self_test_imports(args)
-            write_events(events, args.output_format)
-            return exit_code
-        if args.dry_run:
-            write_events(dry_run(args), args.output_format)
-            return 0
-        if is_discovery_request(args):
-            events, exit_code = run_discovery(args)
-            write_events(events, args.output_format)
-            return exit_code
-
-        events, exit_code = run_real(args)
+        elif args.dry_run:
+            events, exit_code = dry_run(args), 0
+        else:
+            events, exit_code = run_real(args)
         write_events(events, args.output_format)
         return exit_code
-    except CookieSourceError as exc:
-        output_format = "jsonl"
-        if "args" in locals():
-            output_format = args.output_format
-        write_events([make_failed_event(str(exc), details={"step": "resolve_cookie_source"})], output_format)
-        return 2
-    except TemplateValidationError as exc:
-        output_format = "jsonl"
-        if "args" in locals():
-            output_format = args.output_format
-        write_events([make_failed_event(str(exc), details={"step": "parse_arguments"})], output_format)
+    except (CookieSourceError, TemplateValidationError) as exc:
+        step = "resolve_cookie_source" if isinstance(exc, CookieSourceError) else "parse_arguments"
+        write_events([make_failed_event(str(exc), details={"step": step})], args.output_format)
         return 2
     except Exception as exc:
         fallback = make_failed_event(str(exc), details={"step": "sidecar_exception"})

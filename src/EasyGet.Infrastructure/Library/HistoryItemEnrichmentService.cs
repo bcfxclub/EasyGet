@@ -1,6 +1,3 @@
-using System.IO;
-using EasyGet.Models;
-
 namespace EasyGet.Services;
 
 /// <summary>
@@ -49,17 +46,14 @@ internal static class HistoryItemEnrichmentService
     {
         // Most history entries have no manifest. Avoid probing every attachment on disk
         // when no candidate could possibly supply a manifest summary.
-        var candidatePaths = EnumerateDouyinManifestCandidatePaths(item)
-            .Where(IsDouyinManifestPath)
-            .ToList();
-        if (candidatePaths.Count == 0)
+        if (!IsDouyinManifestPath(item.FilePath) && !item.AttachmentFilePaths.Any(IsDouyinManifestPath))
             return "";
 
         var anchorPaths = ResolveExistingNonManifestAnchorPaths(item);
         if (anchorPaths.Count == 0)
             return "";
 
-        foreach (var rawPath in candidatePaths)
+        foreach (var rawPath in item.EnumerateOutputFilePaths().Where(IsDouyinManifestPath))
         {
             try
             {
@@ -79,15 +73,6 @@ internal static class HistoryItemEnrichmentService
         }
 
         return "";
-    }
-
-    private static IEnumerable<string> EnumerateDouyinManifestCandidatePaths(DownloadHistory item)
-    {
-        if (!string.IsNullOrWhiteSpace(item.FilePath))
-            yield return item.FilePath;
-
-        foreach (var path in item.AttachmentFilePaths)
-            yield return path;
     }
 
     private static HashSet<string> ResolveExistingNonManifestAnchorPaths(DownloadHistory item)

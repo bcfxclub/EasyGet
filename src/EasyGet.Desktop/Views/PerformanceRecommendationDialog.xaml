@@ -1,5 +1,6 @@
 <Window x:Class="EasyGet.Views.PerformanceRecommendationDialog"
         xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:controls="clr-namespace:EasyGet.Controls"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="详细性能建议"
         Width="872"
@@ -15,45 +16,6 @@
         TextOptions.TextFormattingMode="Display"
         AutomationProperties.Name="详细性能建议弹窗">
     <Window.Resources>
-        <Style x:Key="DialogRiskPanel" TargetType="Border">
-            <Setter Property="MinHeight" Value="40"/>
-            <Setter Property="Padding" Value="12,7"/>
-            <Setter Property="Background" Value="{DynamicResource BgSurfaceHighBrush}"/>
-            <Setter Property="BorderBrush" Value="{StaticResource SuccessBrush}"/>
-            <Setter Property="BorderThickness" Value="1"/>
-            <Setter Property="CornerRadius" Value="9"/>
-            <Style.Triggers>
-                <Trigger Property="Tag" Value="Warning">
-                    <Setter Property="BorderBrush" Value="{StaticResource WarningBrush}"/>
-                </Trigger>
-                <Trigger Property="Tag" Value="Critical">
-                    <Setter Property="BorderBrush" Value="{StaticResource ErrorBrush}"/>
-                </Trigger>
-            </Style.Triggers>
-        </Style>
-        <Style x:Key="DialogRiskIndicator" TargetType="Ellipse">
-            <Setter Property="Fill" Value="{StaticResource SuccessBrush}"/>
-            <Style.Triggers>
-                <Trigger Property="Tag" Value="Warning">
-                    <Setter Property="Fill" Value="{StaticResource WarningBrush}"/>
-                </Trigger>
-                <Trigger Property="Tag" Value="Critical">
-                    <Setter Property="Fill" Value="{StaticResource ErrorBrush}"/>
-                </Trigger>
-            </Style.Triggers>
-        </Style>
-        <Style x:Key="DialogRiskText" TargetType="TextBlock" BasedOn="{StaticResource TextCaption}">
-            <Setter Property="Foreground" Value="{StaticResource SuccessBrush}"/>
-            <Setter Property="FontWeight" Value="SemiBold"/>
-            <Style.Triggers>
-                <Trigger Property="Tag" Value="Warning">
-                    <Setter Property="Foreground" Value="{StaticResource WarningBrush}"/>
-                </Trigger>
-                <Trigger Property="Tag" Value="Critical">
-                    <Setter Property="Foreground" Value="{StaticResource ErrorBrush}"/>
-                </Trigger>
-            </Style.Triggers>
-        </Style>
         <Style x:Key="PerformanceTableHeaderText" TargetType="TextBlock" BasedOn="{StaticResource TextCaption}">
             <Setter Property="Foreground" Value="{StaticResource TextSecondaryBrush}"/>
             <Setter Property="FontWeight" Value="SemiBold"/>
@@ -87,22 +49,13 @@
                 BorderThickness="1"
                 CornerRadius="20"
                 ClipToBounds="True">
-            <Grid>
-                <Grid.RowDefinitions>
-                    <RowDefinition Height="0"/>
-                    <RowDefinition Height="Auto"/>
-                    <RowDefinition Height="*"/>
-                    <RowDefinition Height="Auto"/>
-                </Grid.RowDefinitions>
+            <Grid controls:Tracks.Rows="0, Auto, *, Auto">
 
                 <Border Grid.Row="0" Background="Transparent"/>
 
                 <Border Grid.Row="1" Background="{DynamicResource BgSurfaceBrush}">
-                    <Grid Margin="20,17,20,14">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*"/>
-                            <ColumnDefinition Width="Auto"/>
-                        </Grid.ColumnDefinitions>
+                    <Grid Margin="20,17,20,14"
+                          controls:Tracks.Columns="*, Auto">
                         <StackPanel Margin="0,0,14,0"
                                     MouseLeftButtonDown="TitleBar_MouseLeftButtonDown">
                             <TextBlock Text="设备性能评估" Style="{StaticResource TextSection}"/>
@@ -125,26 +78,13 @@
                                 BorderBrush="{DynamicResource AccentBrush}"
                                 BorderThickness="1"
                                 CornerRadius="12">
-                            <Grid>
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*"/>
-                                    <ColumnDefinition Width="260"/>
-                                </Grid.ColumnDefinitions>
+                            <Grid controls:Tracks.Columns="*, 260">
                                 <StackPanel Grid.Column="0" Margin="0,0,16,0" VerticalAlignment="Center">
                                     <TextBlock Text="当前设备建议" Style="{StaticResource TextBodyStrong}"/>
                                     <TextBlock Text="{Binding PerformanceRecommendationText}" Margin="0,4,0,0"
                                                Style="{StaticResource TextCaption}" TextWrapping="Wrap"/>
                                 </StackPanel>
-                                <Border Grid.Column="1" Tag="{Binding PerformanceRiskLevel}"
-                                        Style="{StaticResource DialogRiskPanel}">
-                                    <Grid>
-                                        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
-                                        <Ellipse Width="8" Height="8" Margin="0,0,8,0" VerticalAlignment="Center"
-                                                 Tag="{Binding PerformanceRiskLevel}" Style="{StaticResource DialogRiskIndicator}"/>
-                                        <TextBlock Grid.Column="1" Text="{Binding PerformanceStatusText}" TextWrapping="Wrap"
-                                                   Tag="{Binding PerformanceRiskLevel}" Style="{StaticResource DialogRiskText}"/>
-                                    </Grid>
-                                </Border>
+                                <ContentControl Grid.Column="1" MinHeight="40" Padding="12,7" Style="{StaticResource PerformanceSummary}"/>
                             </Grid>
                         </Border>
 
@@ -154,13 +94,7 @@
                             <StackPanel>
                                 <Border Padding="13,10" Background="{DynamicResource BgSurfaceHighestBrush}"
                                         BorderBrush="{DynamicResource BorderSubtleBrush}" BorderThickness="0,0,0,1">
-                                    <Grid>
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition Width="1.18*"/>
-                                            <ColumnDefinition Width="1.18*"/>
-                                            <ColumnDefinition Width="1*"/>
-                                            <ColumnDefinition Width="1.18*"/>
-                                        </Grid.ColumnDefinitions>
+                                    <Grid controls:Tracks.Columns="1.18*, 1.18*, 1*, 1.18*">
                                         <TextBlock Grid.Column="0" Text="评估项" Margin="0,0,12,0" TextWrapping="Wrap" Style="{StaticResource PerformanceTableHeaderText}"/>
                                         <TextBlock Grid.Column="1" Text="本机 / 当前值" Margin="0,0,12,0" TextWrapping="Wrap" Style="{StaticResource PerformanceTableHeaderText}"/>
                                         <TextBlock Grid.Column="2" Text="建议基线" Margin="0,0,12,0" TextWrapping="Wrap" Style="{StaticResource PerformanceTableHeaderText}"/>
@@ -173,13 +107,7 @@
                                         <DataTemplate>
                                             <Border MinHeight="44" Padding="13,10" BorderBrush="{DynamicResource BorderSubtleBrush}"
                                                     BorderThickness="0,0,0,1">
-                                                <Grid>
-                                                    <Grid.ColumnDefinitions>
-                                                        <ColumnDefinition Width="1.18*"/>
-                                                        <ColumnDefinition Width="1.18*"/>
-                                                        <ColumnDefinition Width="1*"/>
-                                                        <ColumnDefinition Width="1.18*"/>
-                                                    </Grid.ColumnDefinitions>
+                                                <Grid controls:Tracks.Columns="1.18*, 1.18*, 1*, 1.18*">
                                                     <TextBlock Grid.Column="0" Text="{Binding Metric}" Margin="0,0,12,0"
                                                                TextWrapping="Wrap" Style="{StaticResource PerformanceTableMetricText}"/>
                                                     <TextBlock Grid.Column="1" Text="{Binding CurrentValue}" Margin="0,0,12,0"
@@ -208,8 +136,7 @@
 
                 <Border Grid.Row="3" Padding="20,14" Background="{DynamicResource BgPrimaryBrush}"
                         BorderBrush="{DynamicResource BorderSubtleBrush}" BorderThickness="0,1,0,0">
-                    <Grid>
-                        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                    <Grid controls:Tracks.Columns="*, Auto">
                         <TextBlock Margin="0,0,16,0" VerticalAlignment="Center" Style="{StaticResource TextCaption}"
                                    TextWrapping="Wrap"
                                    Text="推荐配置是稳妥基线，可结合实际吞吐继续手动调整。"/>

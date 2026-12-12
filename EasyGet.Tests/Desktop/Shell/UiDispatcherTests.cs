@@ -120,6 +120,25 @@ public sealed class UiDispatcherTests
         });
 
     [Fact]
+    public Task DownloadLogBurst_PublishesOneSnapshotPerDrainAndKeepsOnlyLatestLines()
+        => RunOnDispatcherThreadAsync(dispatcher => WithDownloadViewModel(dispatcher, viewModel =>
+        {
+            var events = 0;
+            viewModel.LogLines.CollectionChanged += (_, _) => events++;
+            for (int batch = 0; batch < 2; batch++)
+            {
+                for (int i = 0; i < 200; i++)
+                    viewModel.AppendLogLine($"line {batch * 200 + i}");
+                Drain(dispatcher);
+            }
+            Assert.Equal(200, viewModel.LogLines.Count);
+            Assert.Equal("line 200", viewModel.LogLines[0]);
+            Assert.Equal("line 399", viewModel.LogLines[^1]);
+            Assert.Equal(2, events);
+            Assert.Same(viewModel.LogText, viewModel.GetLogTextForCopy());
+        }));
+
+    [Fact]
     public Task ClearLog_DiscardsPendingLinesAndOnlyShowsNewMessages()
         => RunOnDispatcherThreadAsync(dispatcher => WithDownloadViewModel(dispatcher, viewModel =>
         {

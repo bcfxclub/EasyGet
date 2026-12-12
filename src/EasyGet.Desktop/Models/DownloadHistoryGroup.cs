@@ -1,6 +1,3 @@
-using CommunityToolkit.Mvvm.ComponentModel;
-using EasyGet.Services;
-
 namespace EasyGet.Models;
 
 /// <summary>

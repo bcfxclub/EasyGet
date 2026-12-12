@@ -1,32 +1,23 @@
+using System.Buffers;
 using System.IO.Compression;
-using System.IO;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
-using EasyGet.Models;
 using Microsoft.Data.Sqlite;
 
 namespace EasyGet.Services;
 
-public sealed class UserDataBackupPaths
+public sealed class UserDataBackupPaths(
+    string historyDatabasePath,
+    string settingsFilePath,
+    string safetyBackupDirectory,
+    string workingDirectory)
 {
-    public UserDataBackupPaths(
-        string historyDatabasePath,
-        string settingsFilePath,
-        string safetyBackupDirectory,
-        string workingDirectory)
-    {
-        HistoryDatabasePath = NormalizeFilePath(historyDatabasePath, nameof(historyDatabasePath));
-        SettingsFilePath = NormalizeFilePath(settingsFilePath, nameof(settingsFilePath));
-        SafetyBackupDirectory = NormalizeDirectoryPath(safetyBackupDirectory, nameof(safetyBackupDirectory));
-        WorkingDirectory = NormalizeDirectoryPath(workingDirectory, nameof(workingDirectory));
-    }
-
-    public string HistoryDatabasePath { get; }
-    public string SettingsFilePath { get; }
-    public string SafetyBackupDirectory { get; }
-    public string WorkingDirectory { get; }
+    public string HistoryDatabasePath { get; } = NormalizeFilePath(historyDatabasePath, nameof(historyDatabasePath));
+    public string SettingsFilePath { get; } = NormalizeFilePath(settingsFilePath, nameof(settingsFilePath));
+    public string SafetyBackupDirectory { get; } = NormalizeDirectoryPath(safetyBackupDirectory, nameof(safetyBackupDirectory));
+    public string WorkingDirectory { get; } = NormalizeDirectoryPath(workingDirectory, nameof(workingDirectory));
 
     public static UserDataBackupPaths FromConfigDirectory(
         string configDirectory,
@@ -77,7 +68,9 @@ public sealed record UserDataRestoreResult(
 /// Creates and restores a deliberately narrow user-data archive. Credentials and
 /// browser/login state are excluded by construction rather than redacted later.
 /// </summary>
-public sealed class UserDataBackupService
+public sealed class UserDataBackupService(
+    UserDataBackupPaths paths,
+    Func<DateTimeOffset>? utcNow = null)
 {
     public const int CurrentFormatVersion = 1;
     public const string ManifestEntryName = "manifest.json";
@@ -107,253 +100,155 @@ public sealed class UserDataBackupService
         JsonNamingPolicy.CamelCase.ConvertName(nameof(AppConfig.CollectionDirectories))
     ];
 
-    private readonly UserDataBackupPaths _paths;
-    private readonly Func<DateTimeOffset> _utcNow;
+    private readonly UserDataBackupPaths _paths = paths ?? throw new ArgumentNullException(nameof(paths));
+    private readonly Func<DateTimeOffset> _utcNow = utcNow ?? (() => DateTimeOffset.UtcNow);
 
-    public UserDataBackupService(
-        UserDataBackupPaths paths,
-        Func<DateTimeOffset>? utcNow = null)
+    private sealed class Workspace(string root, string operation) : IDisposable
     {
-        _paths = paths ?? throw new ArgumentNullException(nameof(paths));
-        _utcNow = utcNow ?? (() => DateTimeOffset.UtcNow);
+        private readonly string _path = Directory.CreateDirectory(Path.Combine(root, $"{operation}-{Guid.NewGuid():N}")).FullName;
+        public string Database => Path.Combine(_path, "history.db");
+        public void Dispose() => StorageFiles.TryDeleteDirectory(_path);
     }
 
     public async Task<UserDataBackupPreview> CreateBackupAsync(
-        string backupPath,
-        CancellationToken cancellationToken = default)
+        string backupPath, CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(backupPath);
-        var destinationPath = Path.GetFullPath(backupPath);
         if (!File.Exists(_paths.HistoryDatabasePath))
             throw new FileNotFoundException("The history database does not exist.", _paths.HistoryDatabasePath);
 
-        Directory.CreateDirectory(_paths.WorkingDirectory);
-        var stagingDirectory = CreateWorkingDirectory("create");
-        var destinationDirectory = Path.GetDirectoryName(destinationPath)
+        var destination = Path.GetFullPath(backupPath);
+        var parent = Path.GetDirectoryName(destination)
             ?? throw new ArgumentException("The backup path must include a directory.", nameof(backupPath));
-        Directory.CreateDirectory(destinationDirectory);
-        var temporaryArchivePath = Path.Combine(
-            destinationDirectory,
-            $".{Path.GetFileName(destinationPath)}.{Guid.NewGuid():N}.partial");
-
+        Directory.CreateDirectory(parent);
+        using var work = new Workspace(_paths.WorkingDirectory, "create");
+        var temp = Path.Combine(parent, $".{Path.GetFileName(destination)}.{Guid.NewGuid():N}.partial");
         try
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var historySnapshotPath = Path.Combine(stagingDirectory, "history.db");
-            await CreateSqliteSnapshotAsync(
-                _paths.HistoryDatabasePath,
-                historySnapshotPath,
-                cancellationToken);
-
-            var safeSettings = await CreateSafeSettingsSnapshotAsync(cancellationToken);
-            var createdUtc = _utcNow().ToUniversalTime();
-            var historyDescriptor = await DescribeFileAsync(historySnapshotPath, cancellationToken);
-            var settingsDescriptor = DescribeBytes(safeSettings);
-            var manifest = new BackupManifest
-            {
-                FormatVersion = CurrentFormatVersion,
-                Product = "EasyGet",
-                CreatedUtc = createdUtc,
-                History = historyDescriptor,
-                Settings = settingsDescriptor,
-                ExplicitlyExcludedData = ExcludedDataCategories
-            };
-
-            await CreateArchiveAsync(
-                temporaryArchivePath,
-                historySnapshotPath,
-                safeSettings,
-                manifest,
-                cancellationToken);
-
-            var validation = await ValidateBackupAsync(temporaryArchivePath, cancellationToken);
+            await CopyDatabaseAsync(_paths.HistoryDatabasePath, work.Database, SqliteOpenMode.ReadWriteCreate, cancellationToken);
+            var settings = await CreateSafeSettingsSnapshotAsync(cancellationToken);
+            await CreateArchiveAsync(temp, work.Database, settings, cancellationToken);
+            var validation = await ValidateBackupAsync(temp, cancellationToken);
             if (!validation.IsValid || validation.Preview is null)
-            {
-                throw new InvalidDataException(
-                    "The generated backup failed validation: " + string.Join("; ", validation.Errors));
-            }
+                throw new InvalidDataException("The generated backup failed validation: " + string.Join("; ", validation.Errors));
 
-            File.Move(temporaryArchivePath, destinationPath, overwrite: true);
+            cancellationToken.ThrowIfCancellationRequested();
+            File.Move(temp, destination, overwrite: true);
             return validation.Preview;
         }
         finally
         {
-            TryDeleteFile(temporaryArchivePath);
-            TryDeleteDirectory(stagingDirectory);
+            StorageFiles.TryDeleteFile(temp);
         }
     }
 
     public async Task<UserDataBackupValidationResult> ValidateBackupAsync(
-        string backupPath,
-        CancellationToken cancellationToken = default)
+        string backupPath, CancellationToken cancellationToken = default)
     {
-        ArgumentException.ThrowIfNullOrWhiteSpace(backupPath);
-        var fullPath = Path.GetFullPath(backupPath);
-        if (!File.Exists(fullPath))
-        {
-            return new UserDataBackupValidationResult(
-                false,
-                null,
-                ["The backup file does not exist."]);
-        }
-
-        Directory.CreateDirectory(_paths.WorkingDirectory);
-        var stagingDirectory = CreateWorkingDirectory("validate");
-        try
-        {
-            return await ValidateCoreAsync(fullPath, stagingDirectory, cancellationToken);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception ex) when (ex is IOException
-                                   or InvalidDataException
-                                   or JsonException
-                                   or SqliteException
-                                   or UnauthorizedAccessException
-                                   or CryptographicException)
-        {
-            return new UserDataBackupValidationResult(false, null, [ex.Message]);
-        }
-        finally
-        {
-            TryDeleteDirectory(stagingDirectory);
-        }
+        using var work = new Workspace(_paths.WorkingDirectory, "validate");
+        return (await StageAsync(backupPath, work.Database, cancellationToken)).Validation;
     }
 
     public async Task<UserDataBackupPreview> PreviewBackupAsync(
-        string backupPath,
-        CancellationToken cancellationToken = default)
+        string backupPath, CancellationToken cancellationToken = default)
+        => RequireValid(await ValidateBackupAsync(backupPath, cancellationToken));
+
+    private static UserDataBackupPreview RequireValid(UserDataBackupValidationResult result)
+        => result.IsValid && result.Preview is not null ? result.Preview
+            : throw new InvalidDataException("The backup is not valid: " + string.Join("; ", result.Errors));
+
+    public Task<UserDataRestoreResult> RestoreBackupAsync(
+        string backupPath, CancellationToken cancellationToken = default)
+        => RestoreWithConfigAsync(backupPath, new ConfigService(Path.GetDirectoryName(_paths.SettingsFilePath)!),
+            cancellationToken);
+
+    internal async Task<UserDataRestoreResult> RestoreWithConfigAsync(
+        string backupPath, ConfigService config, CancellationToken cancellationToken = default)
     {
-        var validation = await ValidateBackupAsync(backupPath, cancellationToken);
-        if (!validation.IsValid || validation.Preview is null)
+        if (!DownloadDirectories.AreEqual(config.ConfigDirectory, Path.GetDirectoryName(_paths.SettingsFilePath)))
+            throw new InvalidOperationException("备份与本机配置目录不匹配。");
+        // Restore the same bytes that passed validation. Never reopen a potentially replaced archive.
+        using var work = new Workspace(_paths.WorkingDirectory, "restore");
+        var staged = await StageAsync(backupPath, work.Database, cancellationToken);
+        var preview = RequireValid(staged.Validation);
+        string? safetyPath = null;
+        if (File.Exists(_paths.HistoryDatabasePath))
         {
-            throw new InvalidDataException(
-                "The backup is not valid: " + string.Join("; ", validation.Errors));
+            safetyPath = Path.Combine(_paths.SafetyBackupDirectory,
+                $"EasyGet-before-restore-{_utcNow():yyyyMMdd-HHmmss}-{Guid.NewGuid():N}.zip");
+            await CreateBackupAsync(safetyPath, cancellationToken);
         }
 
-        return validation.Preview;
+        await config.RestoreSettingsAsync(staged.Settings!, () => ReadSettingsAsync(cancellationToken),
+            merged => ReplaceUserDataAsync(work.Database, SerializeJsonObject(merged), cancellationToken),
+            cancellationToken);
+        return new UserDataRestoreResult(preview, safetyPath);
     }
 
-    public async Task<UserDataRestoreResult> RestoreBackupAsync(
-        string backupPath,
-        CancellationToken cancellationToken = default)
+    private static async Task<(UserDataBackupValidationResult Validation, JsonObject? Settings)> StageAsync(
+        string path, string stagedHistory, CancellationToken token)
     {
-        var fullBackupPath = Path.GetFullPath(backupPath);
-        var preview = await PreviewBackupAsync(fullBackupPath, cancellationToken);
-        Directory.CreateDirectory(_paths.WorkingDirectory);
-        var stagingDirectory = CreateWorkingDirectory("restore");
-        string? safetyBackupPath = null;
-
+        ArgumentException.ThrowIfNullOrWhiteSpace(path);
+        var errors = new List<string>();
         try
         {
-            var stagedHistoryPath = Path.Combine(stagingDirectory, "history.db");
-            var safeSettings = await ExtractRestorePayloadAsync(
-                fullBackupPath,
-                stagedHistoryPath,
-                cancellationToken);
-            var mergedSettings = await MergeWithCurrentSettingsAsync(safeSettings, cancellationToken);
-
-            if (File.Exists(_paths.HistoryDatabasePath))
+            if (!File.Exists(path))
+                throw new FileNotFoundException("The backup file does not exist.");
+            await using var input = StorageFiles.OpenRead(path);
+            using var archive = new ZipArchive(input, ZipArchiveMode.Read);
+            var entries = new Dictionary<string, ZipArchiveEntry>(StringComparer.Ordinal);
+            foreach (var entry in archive.Entries)
             {
-                Directory.CreateDirectory(_paths.SafetyBackupDirectory);
-                safetyBackupPath = Path.Combine(
-                    _paths.SafetyBackupDirectory,
-                    $"EasyGet-before-restore-{_utcNow():yyyyMMdd-HHmmss}-{Guid.NewGuid():N}.zip");
-                await CreateBackupAsync(safetyBackupPath, cancellationToken);
+                if (!entries.TryAdd(entry.FullName, entry))
+                    errors.Add($"Archive entry '{entry.FullName}' occurs more than once.");
+                if (entry.FullName is not (ManifestEntryName or HistoryEntryName or SettingsEntryName))
+                    errors.Add($"Archive contains unexpected entry '{entry.FullName}'.");
             }
+            foreach (var required in new[] { ManifestEntryName, HistoryEntryName, SettingsEntryName })
+                if (!entries.ContainsKey(required))
+                    errors.Add($"Archive is missing required entry '{required}'.");
+            if (errors.Count > 0)
+                return (new(false, null, errors), null);
 
-            await ReplaceUserDataAsync(stagedHistoryPath, mergedSettings, cancellationToken);
-            return new UserDataRestoreResult(preview, safetyBackupPath);
+            var history = entries[HistoryEntryName];
+            var settings = entries[SettingsEntryName];
+            var manifest = JsonSerializer.Deserialize<BackupManifest>(
+                await ReadEntryBytesAsync(entries[ManifestEntryName], MaxManifestBytes, token), JsonOptions)
+                ?? throw new InvalidDataException("The backup manifest is empty.");
+            ValidateEntrySize(history, MaxHistoryBytes, errors);
+            ValidateEntrySize(settings, MaxSettingsBytes, errors);
+            ValidateManifest(manifest, history, settings, errors);
+            if (errors.Count > 0)
+                return (new(false, null, errors), null);
+
+            var bytes = await ReadEntryBytesAsync(settings, MaxSettingsBytes, token);
+            if (!FixedTimeHashEquals(ComputeHash(bytes), manifest.Settings.Sha256))
+                errors.Add("The settings checksum does not match the manifest.");
+            var safe = JsonNode.Parse(bytes) as JsonObject
+                ?? throw new InvalidDataException("The safe settings entry must contain a JSON object.");
+            var names = ValidateSafeSettings(safe, errors);
+            if (errors.Count > 0)
+                return (new(false, null, errors), null);
+
+            await using (var source = history.Open())
+            await using (var target = StorageFiles.CreateNew(stagedHistory))
+            {
+                var actual = await CopyAndHashAsync(source, target, history.Length, token);
+                if (!FixedTimeHashEquals(actual.Sha256, manifest.History.Sha256))
+                    throw new InvalidDataException("The history database checksum does not match the manifest.");
+            }
+            var count = await ValidateHistoryDatabaseAsync(stagedHistory, token);
+            var preview = new UserDataBackupPreview(manifest.CreatedUtc, history.Length, count,
+                names, manifest.ExplicitlyExcludedData.ToArray());
+            return (new(true, preview, []), safe);
         }
-        finally
+        catch (Exception ex) when (ex is IOException or InvalidDataException or JsonException or SqliteException
+                                   or UnauthorizedAccessException or CryptographicException or ArgumentException)
         {
-            TryDeleteDirectory(stagingDirectory);
+            errors.Add(ex.Message);
+            return (new(false, null, errors), null);
         }
-    }
-
-    private async Task<UserDataBackupValidationResult> ValidateCoreAsync(
-        string archivePath,
-        string stagingDirectory,
-        CancellationToken cancellationToken)
-    {
-        var errors = new List<string>();
-        await using var archiveStream = new FileStream(
-            archivePath,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.Read,
-            81920,
-            FileOptions.Asynchronous | FileOptions.SequentialScan);
-        using var archive = new ZipArchive(archiveStream, ZipArchiveMode.Read, leaveOpen: false);
-
-        var entriesByName = archive.Entries
-            .GroupBy(entry => entry.FullName, StringComparer.Ordinal)
-            .ToDictionary(group => group.Key, group => group.ToArray(), StringComparer.Ordinal);
-        var allowedEntries = new HashSet<string>(
-            [ManifestEntryName, HistoryEntryName, SettingsEntryName],
-            StringComparer.Ordinal);
-
-        foreach (var duplicate in entriesByName.Where(pair => pair.Value.Length != 1))
-            errors.Add($"Archive entry '{duplicate.Key}' occurs more than once.");
-        foreach (var unexpected in entriesByName.Keys.Where(name => !allowedEntries.Contains(name)))
-            errors.Add($"Archive contains unexpected entry '{unexpected}'.");
-        foreach (var required in allowedEntries.Where(name => !entriesByName.ContainsKey(name)))
-            errors.Add($"Archive is missing required entry '{required}'.");
-        if (errors.Count > 0)
-            return new UserDataBackupValidationResult(false, null, errors);
-
-        var manifestEntry = entriesByName[ManifestEntryName][0];
-        var historyEntry = entriesByName[HistoryEntryName][0];
-        var settingsEntry = entriesByName[SettingsEntryName][0];
-        ValidateEntrySize(manifestEntry, MaxManifestBytes, errors);
-        ValidateEntrySize(historyEntry, MaxHistoryBytes, errors);
-        ValidateEntrySize(settingsEntry, MaxSettingsBytes, errors);
-        if (errors.Count > 0)
-            return new UserDataBackupValidationResult(false, null, errors);
-
-        BackupManifest? manifest;
-        await using (var manifestStream = manifestEntry.Open())
-        {
-            manifest = await JsonSerializer.DeserializeAsync<BackupManifest>(
-                manifestStream,
-                JsonOptions,
-                cancellationToken);
-        }
-
-        if (manifest is null)
-            errors.Add("The backup manifest is empty.");
-        else
-            ValidateManifest(manifest, historyEntry, settingsEntry, errors);
-        if (errors.Count > 0 || manifest is null)
-            return new UserDataBackupValidationResult(false, null, errors);
-
-        var stagedHistoryPath = Path.Combine(stagingDirectory, "history.db");
-        await ExtractEntryToFileAsync(historyEntry, stagedHistoryPath, cancellationToken);
-        var historyHash = await ComputeFileHashAsync(stagedHistoryPath, cancellationToken);
-        if (!FixedTimeHashEquals(historyHash, manifest.History.Sha256))
-            errors.Add("The history database checksum does not match the manifest.");
-
-        var safeSettings = await ReadEntryBytesAsync(settingsEntry, MaxSettingsBytes, cancellationToken);
-        var settingsHash = ComputeHash(safeSettings);
-        if (!FixedTimeHashEquals(settingsHash, manifest.Settings.Sha256))
-            errors.Add("The settings checksum does not match the manifest.");
-
-        var includedSettings = ValidateSafeSettings(safeSettings, errors);
-        long historyRecordCount = 0;
-        if (errors.Count == 0)
-            historyRecordCount = await ValidateHistoryDatabaseAsync(stagedHistoryPath, cancellationToken);
-        if (errors.Count > 0)
-            return new UserDataBackupValidationResult(false, null, errors);
-
-        var preview = new UserDataBackupPreview(
-            manifest.CreatedUtc,
-            manifest.History.Size,
-            historyRecordCount,
-            includedSettings,
-            manifest.ExplicitlyExcludedData.ToArray());
-        return new UserDataBackupValidationResult(true, preview, []);
     }
 
     private static void ValidateManifest(
@@ -408,65 +303,36 @@ public sealed class UserDataBackupService
             errors.Add($"Archive entry '{entry.FullName}' exceeds the supported size.");
     }
 
-    private async Task<byte[]> CreateSafeSettingsSnapshotAsync(CancellationToken cancellationToken)
+    private async Task<JsonObject> ReadSettingsAsync(CancellationToken token)
     {
-        if (!File.Exists(_paths.SettingsFilePath))
-            return SerializeJsonObject(new JsonObject());
-
-        var fileInfo = new FileInfo(_paths.SettingsFilePath);
-        if (fileInfo.Length > MaxSettingsBytes)
+        var path = _paths.SettingsFilePath;
+        if (!File.Exists(path) && Path.GetFileName(path).Equals("config.json", StringComparison.OrdinalIgnoreCase))
+            path = Path.Combine(Path.GetDirectoryName(path)!, "config.backup.json");
+        if (!File.Exists(path))
+            return new JsonObject();
+        await using var input = StorageFiles.OpenRead(path, FileShare.ReadWrite | FileShare.Delete);
+        if (input.Length > MaxSettingsBytes)
             throw new InvalidDataException("The settings file exceeds the supported backup size.");
-
-        await using var stream = new FileStream(
-            _paths.SettingsFilePath,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.ReadWrite | FileShare.Delete,
-            81920,
-            FileOptions.Asynchronous | FileOptions.SequentialScan);
-        var root = await JsonNode.ParseAsync(
-            stream,
-            documentOptions: default,
-            cancellationToken: cancellationToken) as JsonObject
+        return await JsonNode.ParseAsync(input, cancellationToken: token) as JsonObject
             ?? throw new InvalidDataException("The settings file must contain a JSON object.");
-        return SerializeJsonObject(CreateSafeSettingsObject(root));
     }
 
-    private static JsonObject CreateSafeSettingsObject(JsonObject source)
+    private async Task<byte[]> CreateSafeSettingsSnapshotAsync(CancellationToken token)
     {
-        var result = new JsonObject();
-        foreach (var canonicalName in AllowedSettings.OrderBy(name => name, StringComparer.Ordinal))
-        {
-            var sourceProperty = source.FirstOrDefault(pair =>
-                string.Equals(pair.Key, canonicalName, StringComparison.OrdinalIgnoreCase));
-            if (sourceProperty.Key is not null)
-                result[canonicalName] = sourceProperty.Value?.DeepClone();
-        }
+        var source = await ReadSettingsAsync(token);
+        var byName = new Dictionary<string, JsonNode?>(StringComparer.OrdinalIgnoreCase);
+        foreach (var property in source)
+            byName.TryAdd(property.Key, property.Value);
 
-        return result;
+        var safe = new JsonObject();
+        foreach (var name in AllowedSettings.Order(StringComparer.Ordinal))
+            if (byName.TryGetValue(name, out var value))
+                safe[name] = value?.DeepClone();
+        return SerializeJsonObject(safe);
     }
 
-    private static IReadOnlyList<string> ValidateSafeSettings(
-        byte[] settingsBytes,
-        ICollection<string> errors)
+    private static IReadOnlyList<string> ValidateSafeSettings(JsonObject root, ICollection<string> errors)
     {
-        JsonObject? root;
-        try
-        {
-            root = JsonNode.Parse(settingsBytes) as JsonObject;
-        }
-        catch (JsonException ex)
-        {
-            errors.Add($"The safe settings JSON is invalid: {ex.Message}");
-            return [];
-        }
-
-        if (root is null)
-        {
-            errors.Add("The safe settings entry must contain a JSON object.");
-            return [];
-        }
-
         var names = new List<string>();
         foreach (var property in root)
         {
@@ -515,70 +381,6 @@ public sealed class UserDataBackupService
         }
     }
 
-    private async Task<byte[]> ExtractRestorePayloadAsync(
-        string archivePath,
-        string stagedHistoryPath,
-        CancellationToken cancellationToken)
-    {
-        await using var archiveStream = new FileStream(
-            archivePath,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.Read,
-            81920,
-            FileOptions.Asynchronous | FileOptions.SequentialScan);
-        using var archive = new ZipArchive(archiveStream, ZipArchiveMode.Read, leaveOpen: false);
-        var historyEntry = archive.GetEntry(HistoryEntryName)
-            ?? throw new InvalidDataException("The backup history entry is missing.");
-        var settingsEntry = archive.GetEntry(SettingsEntryName)
-            ?? throw new InvalidDataException("The backup settings entry is missing.");
-        await ExtractEntryToFileAsync(historyEntry, stagedHistoryPath, cancellationToken);
-        return await ReadEntryBytesAsync(settingsEntry, MaxSettingsBytes, cancellationToken);
-    }
-
-    private async Task<byte[]> MergeWithCurrentSettingsAsync(
-        byte[] safeSettingsBytes,
-        CancellationToken cancellationToken)
-    {
-        var safeSettings = JsonNode.Parse(safeSettingsBytes) as JsonObject
-            ?? throw new InvalidDataException("The restored settings entry is invalid.");
-        JsonObject currentSettings = new();
-        if (File.Exists(_paths.SettingsFilePath))
-        {
-            try
-            {
-                await using var currentStream = new FileStream(
-                    _paths.SettingsFilePath,
-                    FileMode.Open,
-                    FileAccess.Read,
-                    FileShare.ReadWrite | FileShare.Delete,
-                    81920,
-                    FileOptions.Asynchronous | FileOptions.SequentialScan);
-                currentSettings = await JsonNode.ParseAsync(
-                    currentStream,
-                    documentOptions: default,
-                    cancellationToken: cancellationToken) as JsonObject ?? new JsonObject();
-            }
-            catch (JsonException)
-            {
-                currentSettings = new JsonObject();
-            }
-        }
-
-        foreach (var property in safeSettings)
-        {
-            var existingKeys = currentSettings
-                .Select(pair => pair.Key)
-                .Where(key => string.Equals(key, property.Key, StringComparison.OrdinalIgnoreCase))
-                .ToArray();
-            foreach (var key in existingKeys)
-                currentSettings.Remove(key);
-            currentSettings[property.Key] = property.Value?.DeepClone();
-        }
-
-        return SerializeJsonObject(currentSettings);
-    }
-
     private async Task ReplaceUserDataAsync(
         string stagedHistoryPath,
         byte[] mergedSettings,
@@ -595,24 +397,31 @@ public sealed class UserDataBackupService
         var operationId = Guid.NewGuid().ToString("N");
         var historyReplacement = Path.Combine(historyDirectory, $".history.restore-{operationId}.tmp");
         var settingsReplacement = Path.Combine(settingsDirectory, $".settings.restore-{operationId}.tmp");
-        File.Copy(stagedHistoryPath, historyReplacement, overwrite: false);
-        await File.WriteAllBytesAsync(settingsReplacement, mergedSettings, cancellationToken);
-
-        ReplacementState? historyState = null;
+        var existingHistory = File.Exists(_paths.HistoryDatabasePath);
         ReplacementState? settingsState = null;
         try
         {
+            if (!existingHistory)
+                File.Move(stagedHistoryPath, historyReplacement);
+            await File.WriteAllBytesAsync(settingsReplacement, mergedSettings, cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
-            historyState = ReplaceFile(historyReplacement, _paths.HistoryDatabasePath, operationId);
             settingsState = ReplaceFile(settingsReplacement, _paths.SettingsFilePath, operationId);
-            DeleteRollback(historyState);
+
+            // HistoryService normally keeps the database open. Replacing its file
+            // fails on Windows and can orphan a live WAL. SQLite's backup API
+            // replaces the contents transactionally, rolling back if the copy fails.
+            if (existingHistory)
+                await Task.Run(() => CopyDatabaseAsync(stagedHistoryPath, _paths.HistoryDatabasePath,
+                    SqliteOpenMode.ReadWrite, cancellationToken), cancellationToken);
+            else
+                File.Move(historyReplacement, _paths.HistoryDatabasePath);
+
             DeleteRollback(settingsState);
         }
         catch (Exception replacementError)
         {
             var rollbackErrors = new List<Exception>();
             TryRollback(settingsState, rollbackErrors);
-            TryRollback(historyState, rollbackErrors);
             if (rollbackErrors.Count > 0)
             {
                 throw new AggregateException(
@@ -624,8 +433,8 @@ public sealed class UserDataBackupService
         }
         finally
         {
-            TryDeleteFile(historyReplacement);
-            TryDeleteFile(settingsReplacement);
+            StorageFiles.TryDeleteFile(historyReplacement);
+            StorageFiles.TryDeleteFile(settingsReplacement);
         }
     }
 
@@ -656,7 +465,7 @@ public sealed class UserDataBackupService
         {
             if (!state.TargetExisted)
             {
-                TryDeleteFile(state.TargetPath);
+                File.Delete(state.TargetPath);
                 return;
             }
 
@@ -676,167 +485,102 @@ public sealed class UserDataBackupService
     private static void DeleteRollback(ReplacementState? state)
     {
         if (state?.RollbackPath is not null)
-            TryDeleteFile(state.RollbackPath);
+            StorageFiles.TryDeleteFile(state.RollbackPath);
     }
 
-    private static async Task CreateSqliteSnapshotAsync(
-        string sourcePath,
-        string destinationPath,
-        CancellationToken cancellationToken)
-    {
-        var sourceConnectionString = new SqliteConnectionStringBuilder
+    private static SqliteConnection Database(string path, SqliteOpenMode mode, int timeout = 30)
+        => new(new SqliteConnectionStringBuilder
         {
-            DataSource = sourcePath,
-            Mode = SqliteOpenMode.ReadOnly,
-            Pooling = false,
-            DefaultTimeout = 5
-        }.ToString();
-        var destinationConnectionString = new SqliteConnectionStringBuilder
-        {
-            DataSource = destinationPath,
-            Mode = SqliteOpenMode.ReadWriteCreate,
-            Pooling = false
-        }.ToString();
+            DataSource = path, Mode = mode, Pooling = false, DefaultTimeout = timeout
+        }.ToString());
 
-        await using var source = new SqliteConnection(sourceConnectionString);
-        await using var destination = new SqliteConnection(destinationConnectionString);
-        await source.OpenAsync(cancellationToken);
-        await destination.OpenAsync(cancellationToken);
-        cancellationToken.ThrowIfCancellationRequested();
+    private static async Task CopyDatabaseAsync(string sourcePath, string destinationPath, SqliteOpenMode mode, CancellationToken token)
+    {
+        await using var source = Database(sourcePath, SqliteOpenMode.ReadOnly, timeout: 5);
+        await using var destination = Database(destinationPath, mode, timeout: 5);
+        await source.OpenAsync(token);
+        await destination.OpenAsync(token);
+        token.ThrowIfCancellationRequested();
         source.BackupDatabase(destination);
     }
 
-    private static async Task<long> ValidateHistoryDatabaseAsync(
-        string databasePath,
-        CancellationToken cancellationToken)
+    private static async Task<long> ValidateHistoryDatabaseAsync(string databasePath, CancellationToken token)
     {
-        var connectionString = new SqliteConnectionStringBuilder
-        {
-            DataSource = databasePath,
-            Mode = SqliteOpenMode.ReadOnly,
-            Pooling = false
-        }.ToString();
-        await using var connection = new SqliteConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
-
-        await using (var check = connection.CreateCommand())
-        {
-            check.CommandText = "PRAGMA quick_check";
-            var result = (await check.ExecuteScalarAsync(cancellationToken))?.ToString();
-            if (!string.Equals(result, "ok", StringComparison.OrdinalIgnoreCase))
-                throw new InvalidDataException($"The history database integrity check failed: {result ?? "no result"}.");
-        }
-
-        await using var count = connection.CreateCommand();
-        count.CommandText = "SELECT COUNT(*) FROM download_history";
-        var value = await count.ExecuteScalarAsync(cancellationToken);
-        return Convert.ToInt64(value, System.Globalization.CultureInfo.InvariantCulture);
+        await using var connection = Database(databasePath, SqliteOpenMode.ReadOnly);
+        await connection.OpenAsync(token);
+        var db = new HistoryDatabase(connection);
+        token.ThrowIfCancellationRequested();
+        var result = db.Scalar("PRAGMA quick_check")?.ToString();
+        if (!string.Equals(result, "ok", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException($"The history database integrity check failed: {result ?? "no result"}.");
+        token.ThrowIfCancellationRequested();
+        return Convert.ToInt64(db.Scalar("SELECT COUNT(*) FROM download_history"), System.Globalization.CultureInfo.InvariantCulture);
     }
 
-    private static async Task CreateArchiveAsync(
-        string archivePath,
-        string historySnapshotPath,
-        byte[] safeSettings,
-        BackupManifest manifest,
-        CancellationToken cancellationToken)
+    private async Task CreateArchiveAsync(string path, string database, byte[] settings, CancellationToken token)
     {
-        await using var output = new FileStream(
-            archivePath,
-            FileMode.CreateNew,
-            FileAccess.Write,
-            FileShare.None,
-            81920,
-            FileOptions.Asynchronous | FileOptions.SequentialScan);
+        await using var output = StorageFiles.CreateNew(path);
         using var archive = new ZipArchive(output, ZipArchiveMode.Create, leaveOpen: true);
+        BackupFileDescriptor history;
+        await using (var source = StorageFiles.OpenRead(database))
+        await using (var target = archive.CreateEntry(HistoryEntryName).Open())
+            history = await CopyAndHashAsync(source, target, source.Length, token);
 
-        var historyEntry = archive.CreateEntry(HistoryEntryName, CompressionLevel.Optimal);
-        await using (var entryStream = historyEntry.Open())
-        await using (var historyStream = new FileStream(
-                         historySnapshotPath,
-                         FileMode.Open,
-                         FileAccess.Read,
-                         FileShare.Read,
-                         81920,
-                         FileOptions.Asynchronous | FileOptions.SequentialScan))
+        await using (var target = archive.CreateEntry(SettingsEntryName).Open())
+            await target.WriteAsync(settings, token);
+
+        var manifest = new BackupManifest
         {
-            await historyStream.CopyToAsync(entryStream, cancellationToken);
+            FormatVersion = CurrentFormatVersion,
+            Product = "EasyGet",
+            CreatedUtc = _utcNow().ToUniversalTime(),
+            History = history,
+            Settings = new BackupFileDescriptor { Size = settings.Length, Sha256 = ComputeHash(settings) },
+            ExplicitlyExcludedData = ExcludedDataCategories
+        };
+        await using var manifestStream = archive.CreateEntry(ManifestEntryName).Open();
+        await JsonSerializer.SerializeAsync(manifestStream, manifest, JsonOptions, token);
+    }
+
+    private static async Task<BackupFileDescriptor> CopyAndHashAsync(
+        Stream input, Stream output, long size, CancellationToken token)
+    {
+        if (size is <= 0 or > MaxHistoryBytes)
+            throw new InvalidDataException("The history database size is invalid.");
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        var buffer = ArrayPool<byte>.Shared.Rent(131072);
+        try
+        {
+            long written = 0;
+            int count;
+            while ((count = await input.ReadAsync(buffer, token)) > 0)
+            {
+                if (count > size - written)
+                    throw new InvalidDataException("The history database exceeds its declared size.");
+                hash.AppendData(buffer, 0, count);
+                await output.WriteAsync(buffer.AsMemory(0, count), token);
+                written += count;
+            }
+            if (written != size)
+                throw new InvalidDataException("The history database was truncated.");
+            return new BackupFileDescriptor { Size = written, Sha256 = Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant() };
         }
-
-        var settingsEntry = archive.CreateEntry(SettingsEntryName, CompressionLevel.Optimal);
-        await using (var entryStream = settingsEntry.Open())
-            await entryStream.WriteAsync(safeSettings, cancellationToken);
-
-        var manifestEntry = archive.CreateEntry(ManifestEntryName, CompressionLevel.Optimal);
-        await using (var entryStream = manifestEntry.Open())
-            await JsonSerializer.SerializeAsync(entryStream, manifest, JsonOptions, cancellationToken);
-    }
-
-    private static async Task ExtractEntryToFileAsync(
-        ZipArchiveEntry entry,
-        string destinationPath,
-        CancellationToken cancellationToken)
-    {
-        var directory = Path.GetDirectoryName(destinationPath);
-        if (!string.IsNullOrEmpty(directory))
-            Directory.CreateDirectory(directory);
-        await using var source = entry.Open();
-        await using var destination = new FileStream(
-            destinationPath,
-            FileMode.CreateNew,
-            FileAccess.Write,
-            FileShare.None,
-            81920,
-            FileOptions.Asynchronous | FileOptions.SequentialScan);
-        await source.CopyToAsync(destination, cancellationToken);
-    }
-
-    private static async Task<byte[]> ReadEntryBytesAsync(
-        ZipArchiveEntry entry,
-        long maximumBytes,
-        CancellationToken cancellationToken)
-    {
-        if (entry.Length > maximumBytes)
-            throw new InvalidDataException($"Archive entry '{entry.FullName}' is too large.");
-        await using var source = entry.Open();
-        using var destination = new MemoryStream((int)entry.Length);
-        await source.CopyToAsync(destination, cancellationToken);
-        if (destination.Length != entry.Length)
-            throw new InvalidDataException($"Archive entry '{entry.FullName}' was truncated.");
-        return destination.ToArray();
-    }
-
-    private static async Task<BackupFileDescriptor> DescribeFileAsync(
-        string path,
-        CancellationToken cancellationToken)
-    {
-        var info = new FileInfo(path);
-        return new BackupFileDescriptor
+        finally
         {
-            Size = info.Length,
-            Sha256 = await ComputeFileHashAsync(path, cancellationToken)
-        };
+            ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+        }
     }
 
-    private static BackupFileDescriptor DescribeBytes(byte[] bytes)
-        => new()
-        {
-            Size = bytes.LongLength,
-            Sha256 = ComputeHash(bytes)
-        };
-
-    private static async Task<string> ComputeFileHashAsync(
-        string path,
-        CancellationToken cancellationToken)
+    private static async Task<byte[]> ReadEntryBytesAsync(ZipArchiveEntry entry, long maximum, CancellationToken token)
     {
-        await using var stream = new FileStream(
-            path,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.Read,
-            81920,
-            FileOptions.Asynchronous | FileOptions.SequentialScan);
-        var hash = await SHA256.HashDataAsync(stream, cancellationToken);
-        return Convert.ToHexString(hash).ToLowerInvariant();
+        if (entry.Length <= 0 || entry.Length > maximum)
+            throw new InvalidDataException($"Archive entry '{entry.FullName}' has an invalid size.");
+        await using var input = entry.Open();
+        var bytes = new byte[checked((int)entry.Length)];
+        await input.ReadExactlyAsync(bytes, token);
+        if (input.ReadByte() != -1)
+            throw new InvalidDataException($"Archive entry '{entry.FullName}' exceeds its declared size.");
+        return bytes;
     }
 
     private static string ComputeHash(byte[] bytes)
@@ -856,13 +600,6 @@ public sealed class UserDataBackupService
 
     private static byte[] SerializeJsonObject(JsonObject value)
         => Encoding.UTF8.GetBytes(value.ToJsonString(JsonOptions) + Environment.NewLine);
-
-    private string CreateWorkingDirectory(string operation)
-    {
-        var path = Path.Combine(_paths.WorkingDirectory, $"{operation}-{Guid.NewGuid():N}");
-        Directory.CreateDirectory(path);
-        return path;
-    }
 
     private static HashSet<string> BuildAllowedSettings()
     {
@@ -921,10 +658,9 @@ public sealed class UserDataBackupService
 
     private static bool ContainsSensitiveKey(string key)
     {
-        var normalized = new string(key
+        var normalized = new string([.. key
             .Where(char.IsLetterOrDigit)
-            .Select(char.ToLowerInvariant)
-            .ToArray());
+            .Select(char.ToLowerInvariant)]);
         return normalized.Contains("cookie", StringComparison.Ordinal)
                || normalized.Contains("session", StringComparison.Ordinal)
                || normalized.Contains("telegram", StringComparison.Ordinal)
@@ -933,36 +669,6 @@ public sealed class UserDataBackupService
                || normalized.StartsWith("tgphone", StringComparison.Ordinal)
                || normalized.Contains("phonenumber", StringComparison.Ordinal)
                || normalized.Contains("proxyaddress", StringComparison.Ordinal);
-    }
-
-    private static void TryDeleteFile(string path)
-    {
-        try
-        {
-            if (File.Exists(path))
-                File.Delete(path);
-        }
-        catch (IOException)
-        {
-        }
-        catch (UnauthorizedAccessException)
-        {
-        }
-    }
-
-    private static void TryDeleteDirectory(string path)
-    {
-        try
-        {
-            if (Directory.Exists(path))
-                Directory.Delete(path, recursive: true);
-        }
-        catch (IOException)
-        {
-        }
-        catch (UnauthorizedAccessException)
-        {
-        }
     }
 
     private sealed class BackupManifest

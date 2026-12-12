@@ -1,5 +1,3 @@
-using System.IO;
-
 namespace EasyGet.Services;
 
 /// <summary>Validates sidecar outputs and preserves their first-seen order with linear path deduplication.</summary>

@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using EasyGet.Services;
 
 namespace EasyGet.Services.Cookies;
@@ -79,8 +78,9 @@ public sealed class CookieAcquisitionCoordinator
     private readonly string _temporaryDirectory;
     // An unattended caller may narrow the desktop policy, including after URL resolution.
     internal Func<string, bool>? AllowCredentials { get; init; }
-    private readonly ConcurrentDictionary<string, ManagedLoginRequest> _managedRequests =
-        new(StringComparer.Ordinal);
+    private readonly SharedRequests<IReadOnlyList<BrowserCookie>> _managedRequests = new(
+        StringComparer.Ordinal, cookies => cookies.Count > 0);
+    private readonly SharedRequests<BrowserEvidence> _detections = new(StringComparer.Ordinal);
 
     public CookieAcquisitionCoordinator(
         ConfigService config,
@@ -129,108 +129,77 @@ public sealed class CookieAcquisitionCoordinator
         if (!_config.Config.SmartCookieEnabled)
             return PlaceAnonymousAttempt(attempts, platform);
 
-        var healthRecords = _health.Snapshot();
-        var successfulProfiles = healthRecords
-            .Where(record => string.Equals(
-                                 record.PlatformId,
-                                 platform.StorageKey,
-                                 StringComparison.Ordinal)
-                             && record.Source == CookieSourceKind.Browser
-                             && record.LastSuccessUtc.HasValue
-                             && record.ConsecutiveFailures == 0
-                             && (!record.LastFailureUtc.HasValue
-                                 || record.LastSuccessUtc.Value >= record.LastFailureUtc.Value)
-                             && !string.IsNullOrWhiteSpace(record.SourceId))
-            .GroupBy(record => record.SourceId, StringComparer.Ordinal)
-            .ToDictionary(
-                group => group.Key,
-                group => group.Max(record => record.LastSuccessUtc!.Value),
-                StringComparer.Ordinal);
+        // Share only concurrent discovery for this platform. Always re-evaluate the
+        // current health snapshot, vault and access policy on every new attempt plan.
+        var key = platform.StorageKey;
+        var evidence = await _detections.RunAsync(key, token => DetectAsync(platform, token), cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
 
-        var unreadableProfiles = healthRecords
-            .Where(record => string.Equals(record.PlatformId, platform.StorageKey, StringComparison.Ordinal)
-                             && record.Source == CookieSourceKind.Browser
-                             && (record.LastFailureCategory is CookieFailureCategory.CookieDecryptFailed
-                                 or CookieFailureCategory.CookieStoreLocked)
-                             && record.LastFailureUtc.HasValue
-                             && (!record.LastSuccessUtc.HasValue
-                                 || record.LastSuccessUtc.Value < record.LastFailureUtc.Value))
-            .Select(record => record.SourceId)
-            .ToHashSet(StringComparer.Ordinal);
+        var successes = new Dictionary<string, DateTime>(StringComparer.Ordinal);
+        var unreadable = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var record in _health.Snapshot())
+        {
+            if (record.PlatformId != key || record.Source != CookieSourceKind.Browser
+                || string.IsNullOrWhiteSpace(record.SourceId))
+                continue;
 
+            if (record.LastSuccessUtc is { } success && record.ConsecutiveFailures == 0
+                && !(record.LastFailureUtc > success) && success >= successes.GetValueOrDefault(record.SourceId))
+                successes[record.SourceId] = success;
+
+            if (record.LastFailureCategory is CookieFailureCategory.CookieDecryptFailed or CookieFailureCategory.CookieStoreLocked
+                && record.LastFailureUtc is { } failure && !(record.LastSuccessUtc >= failure))
+                unreadable.Add(record.SourceId);
+        }
+
+        bool Detected(BrowserProfile profile) => evidence.Detected.Contains(profile.StableId);
+        DateTime Succeeded(BrowserProfile profile) => successes.GetValueOrDefault(profile.StableId);
+
+        var youtube = platform.Id == "youtube";
+        var ranked = youtube
+            ? evidence.Profiles.OrderByDescending(Succeeded).ThenByDescending(Detected)
+                .ThenBy(profile => unreadable.Contains(profile.StableId))
+            : evidence.Profiles.OrderByDescending(Detected).ThenByDescending(Succeeded);
+
+        // YouTube tries known working/logged-in profiles before anonymous access.
+        var preferred = new List<CookieAttempt>();
+        foreach (var profile in ranked.ThenByDescending(p => p.IsDefaultBrowser)
+                     .ThenByDescending(p => p.LastActivityUtc)
+                     .ThenBy(p => p.BrowserName, StringComparer.Ordinal)
+                     .ThenBy(p => p.DisplayName, StringComparer.Ordinal))
+        {
+            var target = youtube && (successes.ContainsKey(profile.StableId) || Detected(profile))
+                ? preferred : attempts;
+            target.Add(new CookieAttempt(CookieSourceKind.Browser, platform, profile));
+        }
+        PlaceAnonymousAttempt(attempts, platform);
+        if (preferred.Count > 0)
+            attempts.InsertRange(0, preferred);
+        return attempts;
+    }
+
+    private sealed record BrowserEvidence(IReadOnlyList<BrowserProfile> Profiles, HashSet<string> Detected);
+
+    private async Task<BrowserEvidence> DetectAsync(MediaPlatformDefinition platform, CancellationToken ct)
+    {
         var profiles = _profiles.Discover();
-        var isYouTube = platform.Id == "youtube";
-        BrowserProfile? detectedProfile = null;
-        var detectedYouTubeProfileIds = new HashSet<string>(StringComparer.Ordinal);
+        var detected = new HashSet<string>(StringComparer.Ordinal);
         if (profiles.Count > 0)
         {
             try
             {
-                var detection = await _browserLoginDetector.DetectAsync(
-                    profiles,
-                    [platform],
-                    cancellationToken);
-                detection.TryGetProfile(platform.StorageKey, out detectedProfile!);
-                if (isYouTube)
-                {
-                    detectedYouTubeProfileIds.UnionWith(
-                        detection.GetProfiles(platform.StorageKey).Select(profile => profile.StableId));
-                }
+                var login = await _browserLoginDetector.DetectAsync(profiles, [platform], ct);
+                if (platform.Id == "youtube")
+                    detected.UnionWith(login.GetProfiles(platform.StorageKey).Select(p => p.StableId));
+                else if (login.TryGetProfile(platform.StorageKey, out var profile))
+                    detected.Add(profile.StableId);
             }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            catch (Exception ex) when (!ct.IsCancellationRequested)
             {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine(
-                    $"[CookieCoordinator] Browser login detection failed: {ex.Message}");
+                System.Diagnostics.Debug.WriteLine($"[CookieCoordinator] Browser login detection failed: {ex.GetType().Name}");
             }
         }
-
-        bool HasDetectedLogin(BrowserProfile profile)
-            => isYouTube
-                ? detectedYouTubeProfileIds.Contains(profile.StableId)
-                : detectedProfile is not null
-                  && string.Equals(
-                      profile.StableId,
-                      detectedProfile.StableId,
-                      StringComparison.Ordinal);
-
-        var orderedProfiles = isYouTube
-            ? profiles
-                .OrderByDescending(profile => successfulProfiles.GetValueOrDefault(profile.StableId))
-                .ThenByDescending(HasDetectedLogin)
-                .ThenBy(profile => unreadableProfiles.Contains(profile.StableId))
-            : profiles
-                .OrderByDescending(HasDetectedLogin)
-                .ThenByDescending(profile => successfulProfiles.GetValueOrDefault(profile.StableId));
-        var browserAttempts = orderedProfiles
-            .ThenByDescending(profile => profile.IsDefaultBrowser)
-            .ThenByDescending(profile => profile.LastActivityUtc)
-            .ThenBy(profile => profile.BrowserName, StringComparer.Ordinal)
-            .ThenBy(profile => profile.DisplayName, StringComparer.Ordinal)
-            .Select(profile => new CookieAttempt(
-                CookieSourceKind.Browser,
-                platform,
-                profile))
-            .ToArray();
-
-        if (isYouTube)
-        {
-            // A working or locally detected login avoids an unnecessary anonymous bot challenge.
-            // Profiles without that evidence retain the anonymous-first fallback behavior.
-            var preferredAttempts = browserAttempts
-                .Where(attempt => successfulProfiles.ContainsKey(attempt.BrowserProfile!.StableId)
-                                  || HasDetectedLogin(attempt.BrowserProfile!))
-                .ToArray();
-            attempts.AddRange(browserAttempts.Except(preferredAttempts));
-            var fallbackAttempts = PlaceAnonymousAttempt(attempts, platform);
-            return preferredAttempts.Concat(fallbackAttempts).ToArray();
-        }
-
-        attempts.AddRange(browserAttempts);
-        return PlaceAnonymousAttempt(attempts, platform);
+        return new BrowserEvidence(profiles, detected);
     }
 
     private static List<CookieAttempt> PlaceAnonymousAttempt(
@@ -299,32 +268,10 @@ public sealed class CookieAcquisitionCoordinator
         {
             var storageKey = attempt.Platform.StorageKey;
             CookieStorageKey.ValidatePlatformId(storageKey);
-            var request = GetManagedRequest(storageKey, attempt.Platform);
-            IReadOnlyList<BrowserCookie> cookies;
-            try
-            {
-                cookies = await request.Task.WaitAsync(cancellationToken);
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch
-            {
-                RemoveManagedRequest(storageKey, request, cancel: true);
-                throw;
-            }
-            finally
-            {
-                if (request.ReleaseWaiterAndShouldCancel())
-                    RemoveManagedRequest(storageKey, request, cancel: true);
-            }
-
+            var cookies = await _managedRequests.RunAsync(storageKey,
+                token => _managedLogin.GetCookiesAsync(attempt.Platform, token), cancellationToken);
             if (cookies.Count == 0)
-            {
-                RemoveManagedRequest(storageKey, request);
                 return CookieArgumentLease.Empty;
-            }
 
             var fileLease = await CookieFileLease.CreateCookiesAsync(
                 cookies,
@@ -399,78 +346,37 @@ public sealed class CookieAcquisitionCoordinator
         var failure = CookieFailureClassifier.Classify(attempt.Platform.Id, lines);
         try
         {
-            await _health.RecordFailureAsync(
-                attempt.Platform.StorageKey,
-                attempt.Source,
-                attempt.BrowserProfile,
-                failure.Category,
-                cancellationToken);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            System.Diagnostics.Debug.WriteLine(
-                $"[CookieCoordinator] Failed to persist health metadata: {ex.Message}");
+            await TryPersistAsync(() => _health.RecordFailureAsync(attempt.Platform.StorageKey,
+                attempt.Source, attempt.BrowserProfile, failure.Category, cancellationToken), cancellationToken);
         }
         finally
         {
             if (attempt.Source == CookieSourceKind.ManagedSession)
-            {
-                RemoveManagedRequest(
-                    attempt.Platform.StorageKey,
-                    expected: null,
-                    cancel: true);
-            }
+                _managedRequests.Clear(attempt.Platform.StorageKey);
         }
-
         return failure;
     }
 
-    public async Task RecordSuccessAsync(
-        CookieAttempt attempt,
-        CancellationToken cancellationToken)
+    public async Task RecordSuccessAsync(CookieAttempt attempt, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(attempt);
-        if (attempt.Source == CookieSourceKind.LegacyScoped
-            && !string.IsNullOrWhiteSpace(_config.Config.CookieContent))
-        {
-            try
-            {
-                await _config.CompleteLegacyCookieMigrationAsync(
-                    attempt.Platform.StorageKey,
-                    _vault,
-                    cancellationToken);
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                System.Diagnostics.Debug.WriteLine(
-                    $"[CookieCoordinator] Failed to migrate legacy Cookie config: {ex.Message}");
-            }
-        }
+        if (attempt.Source == CookieSourceKind.LegacyScoped && !string.IsNullOrWhiteSpace(_config.Config.CookieContent))
+            await TryPersistAsync(() => _config.CompleteLegacyCookieMigrationAsync(
+                attempt.Platform.StorageKey, _vault, cancellationToken), cancellationToken);
+        await TryPersistAsync(() => _health.RecordSuccessAsync(attempt.Platform.StorageKey,
+            attempt.Source, attempt.BrowserProfile, cancellationToken), cancellationToken);
+    }
 
+    // Health reporting and migration must not turn a successful media transfer into a failure.
+    private static async Task TryPersistAsync(Func<Task> persist, CancellationToken ct)
+    {
         try
         {
-            await _health.RecordSuccessAsync(
-                attempt.Platform.StorageKey,
-                attempt.Source,
-                attempt.BrowserProfile,
-                cancellationToken);
+            await persist();
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        catch (Exception ex) when (!ct.IsCancellationRequested)
         {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            System.Diagnostics.Debug.WriteLine(
-                $"[CookieCoordinator] Failed to persist health metadata: {ex.Message}");
+            System.Diagnostics.Debug.WriteLine($"[CookieCoordinator] Failed to persist metadata: {ex.GetType().Name}");
         }
     }
 
@@ -481,108 +387,10 @@ public sealed class CookieAcquisitionCoordinator
         ArgumentNullException.ThrowIfNull(platform);
         CookieStorageKey.ValidatePlatformId(platform.StorageKey);
         cancellationToken.ThrowIfCancellationRequested();
-        RemoveManagedRequest(platform.StorageKey, expected: null, cancel: true);
+        _managedRequests.Clear(platform.StorageKey);
+        _detections.Clear(platform.StorageKey);
         await _managedLogin.ClearAsync(platform.StorageKey, cancellationToken);
         await _vault.DeleteAsync(platform.StorageKey, cancellationToken);
         await _health.ClearPlatformAsync(platform.StorageKey, cancellationToken);
-    }
-
-    private ManagedLoginRequest GetManagedRequest(
-        string platformId,
-        MediaPlatformDefinition platform)
-    {
-        while (true)
-        {
-            var request = _managedRequests.GetOrAdd(
-                platformId,
-                _ => new ManagedLoginRequest(token =>
-                    _managedLogin.GetCookiesAsync(platform, token)));
-            if (request.TryAddWaiter())
-                return request;
-
-            RemoveManagedRequest(platformId, request, cancel: true);
-        }
-    }
-
-    private void RemoveManagedRequest(
-        string platformId,
-        ManagedLoginRequest? expected,
-        bool cancel = false)
-    {
-        if (!_managedRequests.TryGetValue(platformId, out var current)
-            || (expected is not null && !ReferenceEquals(current, expected)))
-        {
-            return;
-        }
-
-        if (((ICollection<KeyValuePair<string, ManagedLoginRequest>>)_managedRequests)
-            .Remove(new KeyValuePair<string, ManagedLoginRequest>(platformId, current)))
-        {
-            if (cancel)
-                current.Cancel();
-        }
-    }
-
-    private sealed class ManagedLoginRequest
-    {
-        private readonly object _gate = new();
-        private readonly CancellationTokenSource _cancellation = new();
-        private readonly Lazy<Task<IReadOnlyList<BrowserCookie>>> _task;
-        private int _waiterCount;
-        private bool _acceptingWaiters = true;
-
-        public ManagedLoginRequest(
-            Func<CancellationToken, Task<IReadOnlyList<BrowserCookie>>> requestFactory)
-        {
-            ArgumentNullException.ThrowIfNull(requestFactory);
-            _task = new Lazy<Task<IReadOnlyList<BrowserCookie>>>(
-                () => requestFactory(_cancellation.Token),
-                LazyThreadSafetyMode.ExecutionAndPublication);
-        }
-
-        public Task<IReadOnlyList<BrowserCookie>> Task => _task.Value;
-
-        public bool TryAddWaiter()
-        {
-            lock (_gate)
-            {
-                if (!_acceptingWaiters)
-                    return false;
-
-                _waiterCount++;
-                return true;
-            }
-        }
-
-        public bool ReleaseWaiterAndShouldCancel()
-        {
-            lock (_gate)
-            {
-                if (_waiterCount <= 0)
-                    throw new InvalidOperationException("Managed login waiter count is unbalanced.");
-
-                _waiterCount--;
-                if (_waiterCount != 0
-                    || !_task.IsValueCreated
-                    || _task.Value.IsCompleted)
-                {
-                    return false;
-                }
-
-                _acceptingWaiters = false;
-                return true;
-            }
-        }
-
-        public void Cancel()
-        {
-            try
-            {
-                _cancellation.Cancel();
-            }
-            catch (ObjectDisposedException)
-            {
-            }
-        }
     }
 }

@@ -250,6 +250,62 @@ public sealed class CollectionRefreshServiceTests
     }
 
     [Fact]
+    public async Task RefreshAsync_LastWaiterCancellationAllowsImmediateNewRequest()
+    {
+        var subscription = Subscription();
+        var store = new FakeCollectionRefreshStore(subscription);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var count = 0;
+        var client = new FakeCollectionPlaylistClient
+        {
+            FetchHandler = async (_, token) =>
+            {
+                if (Interlocked.Increment(ref count) == 1)
+                {
+                    started.TrySetResult();
+                    try { await Task.Delay(Timeout.InfiniteTimeSpan, token); }
+                    finally { if (token.IsCancellationRequested) cancelled.TrySetResult(); }
+                }
+                return PlaylistFetchResult.Success(new PlaylistInfo());
+            }
+        };
+        var service = new CollectionRefreshService(client, store);
+        using var source = new CancellationTokenSource();
+        var first = service.RefreshAsync(subscription.Id, source.Token);
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        source.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first);
+        var retry = await service.RefreshAsync(subscription.Id).WaitAsync(TimeSpan.FromSeconds(2));
+
+        await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Assert.True(retry.IsSuccess);
+        Assert.Equal(2, client.FetchCalls);
+        Assert.Equal(1, store.ApplyCalls);
+        Assert.Equal(0, store.FailureCalls);
+    }
+
+    [Fact]
+    public async Task RefreshAsync_DifferentKeysSharingOneUrlUseOneMetadataRequest()
+    {
+        var first = Entry("first", "");
+        var second = Entry("second", "", 2);
+        second.Url = first.Url;
+        var subscription = Subscription();
+        var client = new FakeCollectionPlaylistClient
+        {
+            FetchHandler = (_, _) => Task.FromResult(PlaylistFetchResult.Success(new PlaylistInfo { Entries = [first, second] })),
+            MetadataHandler = (_, _) => Task.FromResult<VideoInfo?>(new VideoInfo { Title = "One title" })
+        };
+        var service = new CollectionRefreshService(client, new FakeCollectionRefreshStore(subscription));
+        var result = await service.RefreshAsync(subscription.Id);
+
+        Assert.Equal(first.Url, Assert.Single(client.MetadataUrls));
+        Assert.Equal([first.StableKey, second.StableKey], result.NewItems.Select(item => item.EntryKey));
+        Assert.All(result.NewItems, item => Assert.Equal("One title", item.Title));
+    }
+
+    [Fact]
     public async Task RefreshAsync_BoundsConcurrentMetadataResolution()
     {
         var subscription = Subscription();

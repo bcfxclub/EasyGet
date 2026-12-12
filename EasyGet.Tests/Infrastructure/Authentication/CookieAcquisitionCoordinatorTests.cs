@@ -4,8 +4,72 @@ using Xunit;
 
 namespace EasyGet.Tests;
 
-public sealed class CookieAcquisitionCoordinatorTests
+public sealed class CookieAcquisitionCoordinatorTests(Xunit.Abstractions.ITestOutputHelper output)
 {
+    [Fact]
+    public async Task ConcurrentPlans_ShareOnlyInflightDetectionForSamePlatform()
+    {
+        var detector = new GatedDetector();
+        var profile = new BrowserProfile("chrome", "Chrome", "Fake", @"C:\Fake", DateTime.UtcNow);
+        await using var fixture = await CoordinatorFixture.CreateAsync(profiles: [profile], browserLoginDetector: detector);
+        using var cancelled = new CancellationTokenSource();
+        var requests = Enumerable.Range(0, 64)
+            .Select(i => fixture.Coordinator.BuildAttemptsAsync($"https://youtu.be/video{i}", i == 0 ? cancelled.Token : default))
+            .ToArray();
+        var calls = detector.Calls;
+        cancelled.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => requests[0].WaitAsync(TimeSpan.FromSeconds(3)));
+        var other = fixture.Coordinator.BuildAttemptsAsync("https://x.com/user/status/2", default);
+        detector.Complete();
+        var results = await Task.WhenAll(requests.Skip(1).Append(other));
+        Assert.All(results, list => Assert.Contains(list, a => a.BrowserProfile == profile));
+        output.WriteLine($"64 overlapping YouTube plans: {calls} detector calls");
+        Assert.Equal(1, calls);
+        Assert.Equal(2, detector.Calls);
+        await fixture.Coordinator.BuildAttemptsAsync("https://youtu.be/refresh", default);
+        Assert.Equal(3, detector.Calls);
+    }
+
+    [Fact]
+    public async Task RepeatedPlans_AllDetectedProfilesKeepPriorityAndHealthIsReevaluated()
+    {
+        var profiles = Enumerable.Range(0, 16)
+            .Select(i => new BrowserProfile("chrome", "Chrome", $"Fake {i}", $@"C:\Fake\{i}", DateTime.UnixEpoch))
+            .ToArray();
+        var detector = new StaticBrowserCookieLoginDetector("youtube", profiles[0], profiles);
+        var health = new CookieHealthStore(Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N"))) { SessionOnly = true };
+        await using var fixture = await CoordinatorFixture.CreateAsync(profiles: profiles, browserLoginDetector: detector, healthStore: health);
+        Task<IReadOnlyList<CookieAttempt>> Plan() => fixture.Coordinator.BuildAttemptsAsync("https://youtu.be/demo", default);
+        var first = await Plan();
+        Assert.Equal(profiles[0], first[0].BrowserProfile);
+        await fixture.Coordinator.RecordSuccessAsync(first[8], default);
+        for (var i = 0; i < 32; i++)
+            await Plan();
+        var startBytes = GC.GetAllocatedBytesForCurrentThread();
+        var timer = System.Diagnostics.Stopwatch.StartNew();
+        for (var i = 0; i < 1000; i++)
+            await Plan();
+        timer.Stop();
+        output.WriteLine($"1000 plans, 16 synthetic profiles: {timer.Elapsed.TotalMilliseconds:F1} ms, {GC.GetAllocatedBytesForCurrentThread() - startBytes:N0} calling-thread bytes");
+        var refreshed = await Plan();
+        Assert.Equal(first[8].BrowserProfile, refreshed[0].BrowserProfile);
+        Assert.Equal(CookieSourceKind.Anonymous, refreshed[^1].Source);
+    }
+
+    private sealed class GatedDetector : IBrowserCookieLoginDetector
+    {
+        private readonly TaskCompletionSource _gate = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public int Calls;
+        public void Complete() => _gate.TrySetResult();
+        public async Task<BrowserCookieLoginDetection> DetectAsync(
+            IReadOnlyList<BrowserProfile> profiles, IReadOnlyList<MediaPlatformDefinition> platforms, CancellationToken token)
+        {
+            Interlocked.Increment(ref Calls);
+            await _gate.Task.WaitAsync(token);
+            return BrowserCookieLoginDetection.Empty;
+        }
+    }
+
     [Fact]
     public async Task BuildAttemptsAsync_UsesAnonymousThenScopedManualAndBrowsersWithoutOpeningManagedLogin()
     {

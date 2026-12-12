@@ -1,6 +1,5 @@
 using System.Diagnostics;
-using System.IO;
-using EasyGet.Models;
+using System.Runtime.CompilerServices;
 using EasyGet.Services.Cookies;
 
 namespace EasyGet.Services;
@@ -17,23 +16,12 @@ public class YtDlpService : ICollectionPlaylistClient, IMediaDownloadProvider
     internal bool StopOnAccessFailure { get; init; }
 
     public YtDlpService(ConfigService configService, EnvironmentService envService)
-        : this(
-            configService,
-            envService,
-            CreateDefaultCookieCoordinator(configService),
-            new YangshipinDownloadService(configService))
+        : this(configService, envService, CreateDefaultCookieCoordinator(configService))
     {
     }
 
-    public YtDlpService(
-        ConfigService configService,
-        EnvironmentService envService,
-        CookieAcquisitionCoordinator cookieCoordinator)
-        : this(
-            configService,
-            envService,
-            cookieCoordinator,
-            new YangshipinDownloadService(configService))
+    public YtDlpService(ConfigService configService, EnvironmentService envService, CookieAcquisitionCoordinator cookieCoordinator)
+        : this(configService, envService, cookieCoordinator, new YangshipinDownloadService(configService))
     {
     }
 
@@ -56,23 +44,104 @@ public class YtDlpService : ICollectionPlaylistClient, IMediaDownloadProvider
         _imageNotes = imageNotes ?? new XiaohongshuImageDownloadService(configService);
     }
 
-    private static CookieAcquisitionCoordinator CreateDefaultCookieCoordinator(ConfigService configService)
+    internal static CookieAcquisitionCoordinator CreateDefaultCookieCoordinator(
+        ConfigService config, Func<string, bool>? allowCredentials = null)
     {
-        ArgumentNullException.ThrowIfNull(configService);
-        return new CookieAcquisitionCoordinator(
-            configService,
-            new PlatformCookieVault(configService.ConfigDirectory),
+        ArgumentNullException.ThrowIfNull(config);
+        var temporary = Path.Combine(config.ConfigDirectory, "temp", "cookies");
+        if (allowCredentials != null)
+            CookieFileLease.CleanupStaleFiles(temporary, DateTime.UtcNow, TimeSpan.FromDays(1));
+
+        return new CookieAcquisitionCoordinator(config, new PlatformCookieVault(config.ConfigDirectory),
             new BrowserProfileDiscoveryService(),
-            new CookieHealthStore(configService.ConfigDirectory),
-            new EmptyManagedLoginSessionService(),
-            CookieFileLease.DefaultTemporaryDirectory);
+            new CookieHealthStore(config.ConfigDirectory) { SessionOnly = allowCredentials != null },
+            new EmptyManagedLoginSessionService(), temporary)
+        {
+            AllowCredentials = allowCredentials
+        };
     }
 
-    private string GetYtDlpPath()
+    private string Executable => string.IsNullOrWhiteSpace(_envService.Status.YtDlpPath)
+        ? "yt-dlp" : _envService.Status.YtDlpPath;
+
+    // The lease spans the whole consumer operation. Only moving to the next item
+    // means the attempt failed. Return/break disposes it without retrying.
+    private async IAsyncEnumerable<CookieAttempt> AttemptsAsync(string url, Attempts state,
+        [EnumeratorCancellation] CancellationToken ct, Action<string>? log = null)
     {
-        return !string.IsNullOrWhiteSpace(_envService.Status.YtDlpPath)
-            ? _envService.Status.YtDlpPath
-            : "yt-dlp";
+        var attempts = await _cookieCoordinator.BuildAttemptsAsync(url, ct);
+        for (var index = 0; index < attempts.Count; index++)
+        {
+            ct.ThrowIfCancellationRequested();
+            var attempt = attempts[index];
+            CookieArgumentLease? lease = null;
+            state.Begin();
+            try
+            {
+                lease = await _cookieCoordinator.AcquireArgumentsAsync(attempt, url, ct);
+            }
+            catch (Exception ex) when (!ct.IsCancellationRequested)
+            {
+                state.AcquisitionError = SensitiveText.Redact($"无法获取站点凭据：{ex.Message}");
+                state.Last.Add($"ERROR: {state.AcquisitionError}");
+            }
+
+            if (lease != null)
+            {
+                await using (lease)
+                {
+                    state.Arguments = lease.Arguments;
+                    yield return attempt;
+                }
+            }
+
+            state.Collect(index + 1, attempt.Source);
+            var failure = await _cookieCoordinator.ClassifyAndRecordFailureAsync(attempt, state.Last, ct);
+            if (!failure.ShouldTryNextCookieSource)
+                break;
+            if (lease != null && index + 1 < attempts.Count)
+                log?.Invoke("[yt-dlp] retrying with next cookie strategy...");
+        }
+    }
+
+    private sealed class Attempts
+    {
+        public IReadOnlyList<string> Arguments { get; set; } = [];
+        public List<string> Last { get; } = [];
+        public List<string> All { get; } = [];
+        public List<string> Diagnostics { get; } = [];
+        public string? AcquisitionError { get; set; }
+        public int ExitCode { get; set; } = -1;
+        public bool Started { get; private set; }
+
+        public void Begin()
+        {
+            Started = true;
+            Last.Clear();
+            AcquisitionError = null;
+            Arguments = [];
+            ExitCode = -1;
+        }
+
+        public void Collect(int index, CookieSourceKind source)
+        {
+            All.AddRange(Last);
+            var result = AcquisitionError == null ? $"yt-dlp 退出码 {ExitCode}" : "凭据获取失败";
+            Diagnostics.Add($"尝试 {index}（{source}）：{result}");
+            Diagnostics.AddRange(Last);
+        }
+
+        public string Reason(string url) => YtDlpDiagnostics.BuildDownloadFailureMessageForAttempts(url, All, Last, ExitCode);
+    }
+
+    private async Task<ProcessOutput> ProbeAsync(List<string> args, Attempts state, CancellationToken ct)
+    {
+        var result = await MediaProcessRunner.RunProcessAsync(Executable, args, ct: ct);
+        ct.ThrowIfCancellationRequested();
+        state.ExitCode = result.ExitCode;
+        foreach (var line in YtDlpMetadataParser.EnumerateProcessLines(result.StandardError))
+            state.Last.Add(YtDlpDiagnostics.RedactCookieArgumentValues(line, state.Arguments));
+        return result;
     }
 
     public async Task<VideoInfo?> GetVideoInfoAsync(string url, CancellationToken ct = default)
@@ -84,97 +153,40 @@ public class YtDlpService : ICollectionPlaylistClient, IMediaDownloadProvider
         if (DownloadRouteResolver.TryCreateLocalVideoInfo(url, out var localInfo))
             return localInfo;
 
-        var allStderr = new List<string>();
-        IReadOnlyList<string> lastStderr = [];
-        var attemptDiagnostics = new List<string>();
-        var lastExitCode = -1;
-        var attemptNumber = 0;
-
+        var state = new Attempts();
         try
         {
             url = await _douyinUrlResolver.ResolveAsync(url, ct);
-            var attempts = await _cookieCoordinator.BuildAttemptsAsync(url, ct);
-            foreach (var attempt in attempts)
+            await foreach (var attempt in AttemptsAsync(url, state, ct))
             {
-                ct.ThrowIfCancellationRequested();
-                attemptNumber++;
-                CookieArgumentLease cookieArguments;
-                try
-                {
-                    cookieArguments = await _cookieCoordinator.AcquireArgumentsAsync(
-                        attempt,
-                        url,
-                        ct);
-                }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested)
-                {
-                    throw;
-                }
-                catch (Exception ex)
-                {
-                    lastStderr = [SensitiveText.Redact($"ERROR: 无法获取站点凭据：{ex.Message}")];
-                    allStderr.AddRange(lastStderr);
-                    attemptDiagnostics.Add($"尝试 {attemptNumber}（{attempt.Source}）：凭据获取失败");
-                    attemptDiagnostics.AddRange(lastStderr);
-                    var acquisitionFailure = await _cookieCoordinator.ClassifyAndRecordFailureAsync(
-                        attempt,
-                        lastStderr,
-                        ct);
-                    if (acquisitionFailure.ShouldTryNextCookieSource)
-                        continue;
-                    break;
-                }
-
-                await using var cookieArgumentLease = cookieArguments;
-                var args = new YtDlpArgumentBuilder(_configService.Config)
-                    .BuildVideoInfoArgs(url, cookieArguments.Arguments);
-
-                var result = await MediaProcessRunner.RunProcessAsync(GetYtDlpPath(), args, ct: ct);
-                ct.ThrowIfCancellationRequested();
-                lastExitCode = result.ExitCode;
-                var stderr = YtDlpMetadataParser.EnumerateProcessLines(result.StandardError)
-                    .Select(line => YtDlpDiagnostics.RedactCookieArgumentValues(line, cookieArguments.Arguments))
-                    .ToList();
-                if (result.ExitCode == 0
-                    && YtDlpMetadataParser.ParseVideoInfoOutput(result.StandardOutput, url) is { } info)
+                var args = new YtDlpArgumentBuilder(_configService.Config).BuildVideoInfoArgs(url, state.Arguments);
+                var result = await ProbeAsync(args, state, ct);
+                if (result.ExitCode == 0 && YtDlpMetadataParser.ParseVideoInfoOutput(result.StandardOutput, url) is { } info)
                 {
                     await _cookieCoordinator.RecordSuccessAsync(attempt, ct);
                     return info;
                 }
 
                 if (result.ExitCode == 0)
-                    stderr.Add("ERROR: yt-dlp 未返回完整、有效的视频信息。");
-                else if (stderr.Count == 0)
-                    stderr.Add($"ERROR: yt-dlp 解析失败（退出码 {result.ExitCode}）。");
-
-                lastStderr = stderr;
-                allStderr.AddRange(stderr);
-                attemptDiagnostics.Add($"尝试 {attemptNumber}（{attempt.Source}）：yt-dlp 退出码 {result.ExitCode}");
-                attemptDiagnostics.AddRange(stderr);
-                var failure = await _cookieCoordinator.ClassifyAndRecordFailureAsync(
-                    attempt,
-                    stderr,
-                    ct);
-                if (!failure.ShouldTryNextCookieSource)
-                    break;
+                    state.Last.Add("ERROR: yt-dlp 未返回完整、有效的视频信息。");
+                else if (state.Last.Count == 0)
+                    state.Last.Add($"ERROR: yt-dlp 解析失败（退出码 {result.ExitCode}）。");
             }
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        catch (Exception ex) when (!ct.IsCancellationRequested)
         {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            lastStderr = [SensitiveText.Redact($"ERROR: {ex.Message}")];
-            allStderr.AddRange(lastStderr);
-            attemptDiagnostics.AddRange(lastStderr);
-            Debug.WriteLine($"[YtDlpService] GetVideoInfo failed: {lastStderr[0]}");
+            var error = SensitiveText.Redact($"ERROR: {ex.Message}");
+            state.Last.Clear();
+            state.Last.Add(error);
+            state.All.Add(error);
+            state.Diagnostics.Add(error);
+            Debug.WriteLine($"[YtDlpService] GetVideoInfo failed: {error}");
         }
 
         // A second unattended request must not repeat a rate limit or a login challenge.
         if (StopOnAccessFailure)
         {
-            var failure = CookieFailureClassifier.Classify(MediaPlatformResolver.Resolve(url).Id, lastStderr);
+            var failure = CookieFailureClassifier.Classify(MediaPlatformResolver.Resolve(url).Id, state.Last);
             if (failure.Category == CookieFailureCategory.RateLimited || failure.ShouldTryNextCookieSource)
                 throw new VideoInfoFetchException(
                     failure.Category == CookieFailureCategory.RateLimited ? "HTTP 429" : "需要登录");
@@ -188,21 +200,12 @@ public class YtDlpService : ICollectionPlaylistClient, IMediaDownloadProvider
         {
             try
             {
-                var fallback = _imageNotes;
-                var info = await fallback.GetImageNoteInfoAsync(url, ct);
-                if (info != null)
+                if (await _imageNotes.GetImageNoteInfoAsync(url, ct) is { } info)
                     return info;
             }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception ex)
+            catch (Exception ex) when (!ct.IsCancellationRequested)
             {
                 var message = SensitiveText.Redact($"ERROR: 图文解析失败：{ex.Message}");
-                allStderr.Add(message);
-                lastStderr = [message];
-                attemptDiagnostics.Add(message);
                 Debug.WriteLine($"[YtDlpService] Xiaohongshu image fallback failed: {message}");
             }
         }
@@ -213,8 +216,7 @@ public class YtDlpService : ICollectionPlaylistClient, IMediaDownloadProvider
         if (MediaPlatformResolver.Resolve(url).Id != "youtube")
             return null;
 
-        var reason = YtDlpDiagnostics.BuildDownloadFailureMessageForAttempts(url, allStderr, lastStderr, lastExitCode);
-        throw new VideoInfoFetchException(reason, attemptDiagnostics);
+        throw new VideoInfoFetchException(state.Reason(url), state.Diagnostics);
     }
 
     public async Task<List<string>> GetPlaylistUrlsAsync(string url, CancellationToken ct = default)
@@ -239,83 +241,36 @@ public class YtDlpService : ICollectionPlaylistClient, IMediaDownloadProvider
         if (string.IsNullOrWhiteSpace(url))
             return PlaylistFetchResult.Failure(empty, "合集链接不能为空。");
 
-        PlaylistFetchResult? lastFailure = null;
-        PlaylistFetchResult? bestParsedFailure = null;
-
+        var state = new Attempts();
+        PlaylistFetchResult? last = null;
+        PlaylistFetchResult? best = null;
         try
         {
-            var attempts = await _cookieCoordinator.BuildAttemptsAsync(url, ct);
-            foreach (var attempt in attempts)
+            await foreach (var attempt in AttemptsAsync(url, state, ct))
             {
-                CookieArgumentLease cookieArguments;
-                try
-                {
-                    cookieArguments = await _cookieCoordinator.AcquireArgumentsAsync(
-                        attempt,
-                        url,
-                        ct);
-                }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested)
-                {
-                    throw;
-                }
-                catch (Exception ex)
-                {
-                    lastFailure = PlaylistFetchResult.Failure(
-                        empty,
-                        SensitiveText.Redact($"无法获取站点凭据：{ex.Message}"));
-                    var acquisitionFailure = await _cookieCoordinator.ClassifyAndRecordFailureAsync(
-                        attempt,
-                        [$"ERROR: {ex.Message}"],
-                        ct);
-                    if (acquisitionFailure.ShouldTryNextCookieSource)
-                        continue;
-                    break;
-                }
-
-                await using var cookieArgumentLease = cookieArguments;
-                var args = new YtDlpArgumentBuilder(_configService.Config)
-                    .BuildPlaylistInfoArgs(url, cookieArguments.Arguments);
-
-                var result = await MediaProcessRunner.RunProcessAsync(GetYtDlpPath(), args, ct: ct);
-                var fetchResult = YtDlpMetadataParser.ParsePlaylistFetchOutput(
-                    result.StandardOutput,
-                    YtDlpDiagnostics.RedactCookieArgumentValues(result.StandardError, cookieArguments.Arguments),
-                    result.ExitCode,
-                    url);
-                if (fetchResult.IsSuccess)
+                var args = new YtDlpArgumentBuilder(_configService.Config).BuildPlaylistInfoArgs(url, state.Arguments);
+                var result = await ProbeAsync(args, state, ct);
+                last = YtDlpMetadataParser.ParsePlaylistFetchOutput(
+                    result.StandardOutput, string.Join("\n", state.Last), result.ExitCode, url);
+                if (last.IsSuccess)
                 {
                     await _cookieCoordinator.RecordSuccessAsync(attempt, ct);
-                    return fetchResult;
+                    return last;
                 }
-
-                lastFailure = fetchResult;
-                if (fetchResult.Info.Urls.Count > (bestParsedFailure?.Info.Urls.Count ?? 0))
-                    bestParsedFailure = fetchResult;
-
-                var failure = await _cookieCoordinator.ClassifyAndRecordFailureAsync(
-                    attempt,
-                    YtDlpMetadataParser.EnumerateProcessLines(result.StandardError),
-                    ct);
-                if (!failure.ShouldTryNextCookieSource)
-                    break;
+                if (last.Info.Urls.Count > (best?.Info.Urls.Count ?? 0))
+                    best = last;
             }
         }
-        catch (OperationCanceledException) when (ct.IsCancellationRequested)
-        {
-            throw;
-        }
-        catch (Exception ex)
+        catch (Exception ex) when (!ct.IsCancellationRequested)
         {
             var message = SensitiveText.Redact(ex.Message);
             Debug.WriteLine($"[YtDlpService] FetchPlaylistInfo failed: {message}");
-            return bestParsedFailure
-                ?? PlaylistFetchResult.Failure(empty, message);
+            return best ?? PlaylistFetchResult.Failure(empty, message);
         }
 
-        return bestParsedFailure
-            ?? lastFailure
-            ?? PlaylistFetchResult.Failure(empty, "未能获取合集信息。");
+        if (state.AcquisitionError is { } error)
+            last = PlaylistFetchResult.Failure(empty, error);
+        return best ?? last ?? PlaylistFetchResult.Failure(empty, "未能获取合集信息。");
     }
 
     public async Task DownloadAsync(
@@ -336,21 +291,27 @@ public class YtDlpService : ICollectionPlaylistClient, IMediaDownloadProvider
 
         task.Status = DownloadStatus.Downloading;
 
-        IReadOnlyList<CookieAttempt> attempts;
-        var downloadUrl = task.Url;
+        var state = new Attempts();
         try
         {
             if (DouyinUrlParser.Parse(task.Url).RequiresExpansion)
                 logCallback?.Invoke("[yt-dlp] 正在解析抖音分享链接...");
-            downloadUrl = await _douyinUrlResolver.ResolveAsync(task.Url, ct);
-            attempts = await _cookieCoordinator.BuildAttemptsAsync(downloadUrl, ct);
+            var downloadUrl = await _douyinUrlResolver.ResolveAsync(task.Url, ct);
+            await foreach (var attempt in AttemptsAsync(downloadUrl, state, ct, logCallback))
+            {
+                var result = await DownloadAttemptAsync(task, downloadUrl, attempt, state, progress, logCallback, ct);
+                if (result == DownloadOutcome.Completed)
+                    return;
+                if (result == DownloadOutcome.TerminalFailure)
+                    break;
+            }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             task.MarkCancelledUnlessPaused();
             throw;
         }
-        catch (Exception ex)
+        catch (Exception ex) when (!state.Started)
         {
             task.Status = DownloadStatus.Failed;
             task.ErrorMessage = SensitiveText.Redact(ex.Message);
@@ -358,174 +319,110 @@ public class YtDlpService : ICollectionPlaylistClient, IMediaDownloadProvider
             return;
         }
 
-        List<string> lastStderr = [];
-        var allStderr = new List<string>();
-        int lastExitCode = -1;
-
-        for (var i = 0; i < attempts.Count; i++)
-        {
-            var attempt = attempts[i];
-            CookieArgumentLease cookieArguments;
-            try
-            {
-                cookieArguments = await _cookieCoordinator.AcquireArgumentsAsync(
-                    attempt,
-                    downloadUrl,
-                    ct);
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                task.MarkCancelledUnlessPaused();
-                throw;
-            }
-            catch (Exception ex)
-            {
-                var errorLine = $"ERROR: {ex.Message}";
-                lastStderr = [errorLine];
-                allStderr.Add(errorLine);
-                var acquisitionFailure = await _cookieCoordinator.ClassifyAndRecordFailureAsync(
-                    attempt,
-                    lastStderr,
-                    ct);
-                if (i < attempts.Count - 1 && acquisitionFailure.ShouldTryNextCookieSource)
-                    continue;
-                break;
-            }
-
-            await using var cookieArgumentLease = cookieArguments;
-            var aria2cPath = _configService.Config.UseAria2c ? _envService.GetAria2cPath() : null;
-            if (_configService.Config.UseAria2c && string.IsNullOrWhiteSpace(aria2cPath))
-                logCallback?.Invoke("[yt-dlp] aria2c 已启用但未找到 aria2c.exe，已回退到 yt-dlp 内置下载器。");
-
-            var args = new YtDlpArgumentBuilder(_configService.Config)
-                .BuildDownloadArgs(task, cookieArguments.Arguments, aria2cPath, downloadUrl, _envService.Status.FfmpegPath);
-            var strategyTag = attempt.Source switch
-            {
-                CookieSourceKind.Anonymous => "匿名访问",
-                CookieSourceKind.LegacyScoped => "平台手动 Cookie",
-                CookieSourceKind.Browser => $"浏览器 {attempt.BrowserProfile?.BrowserName}",
-                CookieSourceKind.ManagedSession => "托管登录",
-                _ => "未知策略"
-            };
-
-            logCallback?.Invoke($"[yt-dlp] start ({strategyTag}): {SensitiveText.Redact(task.Url)}");
-
-            var stderrLines = new List<string>();
-            string? capturedOutputPath = null;
-            var finalPathReported = false;
-            ProcessOutput processOutput;
-
-            try
-            {
-                processOutput = await MediaProcessRunner.RunDownloadProcessAsync(
-                    GetYtDlpPath(),
-                    args,
-                    noOutputTimeout: null,
-                    line =>
-                    {
-                        var handling = YtDlpOutputParser.ClassifyDownloadOutputLine(line);
-                        if (handling.IsFinalPath)
-                        {
-                            finalPathReported = true;
-                            capturedOutputPath = handling.OutputPath;
-                        }
-                        else if (!finalPathReported && !string.IsNullOrWhiteSpace(handling.OutputPath))
-                            capturedOutputPath = handling.OutputPath;
-
-                        if (handling.Progress is not null)
-                            progress?.Report(handling.Progress);
-
-                        if (handling.ShouldLog)
-                            logCallback?.Invoke(YtDlpDiagnostics.RedactCookieArgumentValues(
-                                line,
-                                cookieArguments.Arguments));
-                    },
-                    line =>
-                    {
-                        stderrLines.Add(YtDlpDiagnostics.RedactCookieArgumentValues(line, cookieArguments.Arguments));
-                        logCallback?.Invoke($"[stderr] {stderrLines[^1]}");
-                    },
-                    ct);
-            }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested)
-            {
-                task.MarkCancelledUnlessPaused();
-                throw;
-            }
-            catch (TimeoutException ex)
-            {
-                var message = SensitiveText.Redact($"ERROR: {ex.Message}");
-                stderrLines.Add(message);
-                lastStderr = stderrLines;
-                allStderr.AddRange(stderrLines);
-                lastExitCode = -1;
-                logCallback?.Invoke($"[yt-dlp] {ex.Message}");
-                break;
-            }
-
-            ct.ThrowIfCancellationRequested();
-            if (processOutput.ExitCode == 0)
-            {
-                var outputFile = YtDlpOutputResolver.ResolveOutputFile(capturedOutputPath, task, finalPathReported);
-                var fileSize = File.Exists(outputFile) ? new FileInfo(outputFile).Length : 0;
-                if (fileSize == 0)
-                {
-                    const string missingOutput = "ERROR: 未找到输出文件或输出文件为空";
-                    stderrLines.Add(missingOutput);
-                    lastStderr = stderrLines;
-                    allStderr.AddRange(stderrLines);
-                    lastExitCode = processOutput.ExitCode;
-                    logCallback?.Invoke($"[yt-dlp] {missingOutput}");
-                    break;
-                }
-
-                await _cookieCoordinator.RecordSuccessAsync(attempt, ct);
-                task.OutputFilePath = outputFile!;
-                task.FileSize = fileSize;
-                task.DownloadedSize = fileSize;
-                task.Progress = 100;
-                task.Status = DownloadStatus.Completed;
-                logCallback?.Invoke($"[yt-dlp] completed: {task.Title}");
-                return;
-            }
-
-            lastStderr = stderrLines;
-            allStderr.AddRange(stderrLines);
-            lastExitCode = processOutput.ExitCode;
-
-            var failure = await _cookieCoordinator.ClassifyAndRecordFailureAsync(
-                attempt,
-                stderrLines,
-                ct);
-            var canRetryWithNextCookieStrategy =
-                i < attempts.Count - 1
-                && failure.ShouldTryNextCookieSource;
-
-            if (canRetryWithNextCookieStrategy)
-            {
-                logCallback?.Invoke("[yt-dlp] retrying with next cookie strategy...");
-                continue;
-            }
-
-            break;
-        }
-
         if (IsXiaohongshuUrl(task.Url))
         {
             logCallback?.Invoke("[yt-dlp] Xiaohongshu extractor failed; trying image fallback...");
-            var fallback = _imageNotes;
-            if (await fallback.TryDownloadAsync(task, progress, logCallback, ct))
+            if (await _imageNotes.TryDownloadAsync(task, progress, logCallback, ct))
                 return;
         }
 
         task.Status = DownloadStatus.Failed;
-        task.ErrorMessage = YtDlpDiagnostics.BuildDownloadFailureMessageForAttempts(
-            task.Url,
-            allStderr,
-            lastStderr,
-            lastExitCode);
+        task.ErrorMessage = state.Reason(task.Url);
+        logCallback?.Invoke($"[yt-dlp] failed (exit code: {state.ExitCode})");
+    }
 
-        logCallback?.Invoke($"[yt-dlp] failed (exit code: {lastExitCode})");
+    private enum DownloadOutcome { Completed, ClassifyFailure, TerminalFailure }
+
+    private async Task<DownloadOutcome> DownloadAttemptAsync(DownloadTask task, string downloadUrl, CookieAttempt attempt,
+        Attempts state, IProgress<DownloadProgress>? progress, Action<string>? logCallback, CancellationToken ct)
+    {
+        var aria2cPath = _configService.Config.UseAria2c ? _envService.GetAria2cPath() : null;
+        if (_configService.Config.UseAria2c && string.IsNullOrWhiteSpace(aria2cPath))
+            logCallback?.Invoke("[yt-dlp] aria2c 已启用但未找到 aria2c.exe，已回退到 yt-dlp 内置下载器。");
+
+        var args = new YtDlpArgumentBuilder(_configService.Config)
+            .BuildDownloadArgs(task, state.Arguments, aria2cPath, downloadUrl, _envService.Status.FfmpegPath);
+        var strategyTag = attempt.Source switch
+        {
+            CookieSourceKind.Anonymous => "匿名访问",
+            CookieSourceKind.LegacyScoped => "平台手动 Cookie",
+            CookieSourceKind.Browser => $"浏览器 {attempt.BrowserProfile?.BrowserName}",
+            CookieSourceKind.ManagedSession => "托管登录",
+            _ => "未知策略"
+        };
+
+        logCallback?.Invoke($"[yt-dlp] start ({strategyTag}): {SensitiveText.Redact(task.Url)}");
+
+        var stderrLines = state.Last;
+        string? capturedOutputPath = null;
+        var finalPathReported = false;
+        ProcessOutput processOutput;
+
+        try
+        {
+            processOutput = await MediaProcessRunner.RunDownloadProcessAsync(
+                Executable,
+                args,
+                noOutputTimeout: null,
+                line =>
+                {
+                    var handling = YtDlpOutputParser.ClassifyDownloadOutputLine(line);
+                    if (handling.IsFinalPath)
+                    {
+                        finalPathReported = true;
+                        capturedOutputPath = handling.OutputPath;
+                    }
+                    else if (!finalPathReported && !string.IsNullOrWhiteSpace(handling.OutputPath))
+                        capturedOutputPath = handling.OutputPath;
+
+                    if (handling.Progress is not null)
+                        progress?.Report(handling.Progress);
+
+                    if (handling.ShouldLog)
+                        logCallback?.Invoke(YtDlpDiagnostics.RedactCookieArgumentValues(
+                            line,
+                            state.Arguments));
+                },
+                line =>
+                {
+                    stderrLines.Add(YtDlpDiagnostics.RedactCookieArgumentValues(line, state.Arguments));
+                    logCallback?.Invoke($"[stderr] {stderrLines[^1]}");
+                },
+                ct);
+        }
+        catch (TimeoutException ex)
+        {
+            stderrLines.Add(SensitiveText.Redact($"ERROR: {ex.Message}"));
+            state.All.AddRange(stderrLines);
+            logCallback?.Invoke($"[yt-dlp] {ex.Message}");
+            return DownloadOutcome.TerminalFailure;
+        }
+
+        state.ExitCode = processOutput.ExitCode;
+        ct.ThrowIfCancellationRequested();
+        if (processOutput.ExitCode == 0)
+        {
+            var outputFile = YtDlpOutputResolver.ResolveOutputFile(capturedOutputPath, task, finalPathReported);
+            var fileSize = File.Exists(outputFile) ? new FileInfo(outputFile).Length : 0;
+            if (fileSize == 0)
+            {
+                const string missingOutput = "ERROR: 未找到输出文件或输出文件为空";
+                stderrLines.Add(missingOutput);
+                state.All.AddRange(stderrLines);
+                logCallback?.Invoke($"[yt-dlp] {missingOutput}");
+                return DownloadOutcome.TerminalFailure;
+            }
+
+            await _cookieCoordinator.RecordSuccessAsync(attempt, ct);
+            task.OutputFilePath = outputFile!;
+            task.FileSize = fileSize;
+            task.DownloadedSize = fileSize;
+            task.Progress = 100;
+            task.Status = DownloadStatus.Completed;
+            logCallback?.Invoke($"[yt-dlp] completed: {task.Title}");
+            return DownloadOutcome.Completed;
+        }
+        return DownloadOutcome.ClassifyFailure;
     }
 
     public static bool IsXiaohongshuUrl(string url)

@@ -1,5 +1,3 @@
-using EasyGet.Services;
-
 namespace EasyGet.ViewModels;
 
 /// <summary>Converts a hardware recommendation and the user's selected limits into the settings display.</summary>

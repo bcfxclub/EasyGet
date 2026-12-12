@@ -233,8 +233,7 @@ public class LayoutContractTests
             .Where(grid => grid.Elements().Any(child =>
                 interactiveTypes.Contains(child.Name.LocalName)
                 && child.Attribute("HorizontalAlignment")?.Value == "Right"))
-            .Where(grid => !grid.Elements().Any(child =>
-                child.Name.LocalName == "Grid.ColumnDefinitions"))
+            .Where(grid => grid.Columns().Length < 2)
             .Select(Describe)
             .ToList();
 
@@ -294,7 +293,7 @@ public class LayoutContractTests
         var grid = pasteButton.Parent;
 
         Assert.NotNull(grid);
-        Assert.Contains(grid!.Elements(), element => element.Name.LocalName == "Grid.ColumnDefinitions");
+        Assert.Equal(["*", "Auto"], grid!.Columns());
         Assert.Equal("1", pasteButton.Attribute("Grid.Column")?.Value);
         Assert.Contains(grid.Elements(), element =>
             element.Name.LocalName == "TextBlock"
@@ -320,10 +319,7 @@ public class LayoutContractTests
         Assert.Same(filterRow.Parent, progressRow.Parent);
         Assert.Equal("0", filterRow.Attribute("Grid.Row")?.Value);
         Assert.Equal("1", progressRow.Attribute("Grid.Row")?.Value);
-        Assert.Equal(2, filterRow.Parent!.Elements()
-            .First(element => element.Name.LocalName == "Grid.RowDefinitions")
-            .Elements()
-            .Count(element => element.Name.LocalName == "RowDefinition"));
+        Assert.Equal(["Auto", "Auto"], filterRow.Parent!.Rows());
     }
 
     [Fact]
@@ -393,9 +389,7 @@ public class LayoutContractTests
         Assert.Same(status.Parent, progress.Parent);
         Assert.Equal("Center", status.Attribute("VerticalAlignment")?.Value);
         Assert.Equal("Center", progress.Attribute("VerticalAlignment")?.Value);
-        Assert.Contains(status.Descendants(), element =>
-            element.Name.LocalName == "Style"
-            && element.Attribute("BasedOn")?.Value == "{StaticResource TextCaption}");
+        Assert.Equal("{StaticResource TextCaption}", status.Attribute("Style")?.Value);
         Assert.Equal("{StaticResource TextCaption}", progress.Attribute("Style")?.Value);
         Assert.Equal("Tabular", progress.Attribute("Typography.NumeralAlignment")?.Value);
     }
@@ -412,11 +406,7 @@ public class LayoutContractTests
             && element.Attributes().Any(attribute =>
                 attribute.Name.LocalName == "Name"
                 && attribute.Value == "NormalActions"));
-        var actionColumns = actions.Elements()
-            .First(element => element.Name.LocalName == "Grid.ColumnDefinitions")
-            .Elements()
-            .Select(element => element.Attribute("Width")?.Value)
-            .ToList();
+        var actionColumns = actions.Columns();
 
         Assert.Equal("Wrap", title.Attribute("TextWrapping")?.Value);
         Assert.Equal("CharacterEllipsis", title.Attribute("TextTrimming")?.Value);
@@ -473,6 +463,16 @@ public class LayoutContractTests
         var value = style.Elements().FirstOrDefault(element =>
             element.Name.LocalName == "Setter"
             && element.Attribute("Property")?.Value == property)?.Attribute("Value")?.Value;
+        if (value is null && style.Attribute("BasedOn")?.Value is { } baseStyle)
+        {
+            Assert.StartsWith("{StaticResource ", baseStyle);
+            XNamespace xaml = "http://schemas.microsoft.com/winfx/2006/xaml";
+            var reference = baseStyle["{StaticResource ".Length..^1];
+            var parent = style.Document!.Root!.Elements().First(node =>
+                node.Name.LocalName == "Style"
+                && (node.Attribute(xaml + "Key")?.Value ?? node.Attribute("TargetType")?.Value) == reference);
+            return GetNumericSetter(parent, property);
+        }
         var number = ParseNumber(value);
         if (number is not null || value is null || style.Document is null)
             return number;

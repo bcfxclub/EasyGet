@@ -1,4 +1,3 @@
-using System.IO;
 using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -74,72 +73,50 @@ public sealed class SupportBundleService
         cancellationToken.ThrowIfCancellationRequested();
         Directory.CreateDirectory(_outputDirectory);
 
-        var warnings = new List<string>();
-        var candidates = DiscoverLogCandidates(warnings)
-            .OrderByDescending(candidate => candidate.LastWriteTimeUtc)
-            .ThenBy(candidate => candidate.FileName, StringComparer.OrdinalIgnoreCase)
-            .Take(MaxLogFiles)
-            .ToList();
-        var collectedLogs = new List<CollectedLog>();
-
-        foreach (var candidate in candidates)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            try
-            {
-                var readResult = await ReadLogTailAsync(candidate.Path, cancellationToken);
-                var redacted = RedactSensitiveText(readResult.Content, _userProfileDirectory);
-                collectedLogs.Add(new CollectedLog(
-                    candidate.FileName,
-                    candidate.LastWriteTimeUtc,
-                    candidate.Length,
-                    redacted,
-                    readResult.WasTruncated,
-                    candidate.IsCrashLog));
-            }
-            catch (Exception ex) when (ex is IOException
-                                       or UnauthorizedAccessException
-                                       or NotSupportedException
-                                       or System.Security.SecurityException)
-            {
-                warnings.Add($"{candidate.FileName}: skipped ({ex.GetType().Name})");
-            }
-        }
-
         var createdAt = _utcNow();
         var finalPath = GetAvailableBundlePath(createdAt);
         var temporaryPath = finalPath + $".tmp-{Guid.NewGuid():N}";
-
         try
         {
-            await using (var file = new FileStream(
-                             temporaryPath,
-                             FileMode.CreateNew,
-                             FileAccess.ReadWrite,
-                             FileShare.None,
-                             81920,
-                             useAsync: true))
-            using (var archive = new ZipArchive(file, ZipArchiveMode.Create, leaveOpen: false))
+            await using (var file = StorageFiles.CreateNew(temporaryPath))
+            using (var archive = new ZipArchive(file, ZipArchiveMode.Create))
             {
-                WriteTextEntry(
-                    archive,
-                    "summary.txt",
-                    BuildSummary(
-                        applicationVersion,
-                        environmentVersions,
-                        createdAt,
-                        collectedLogs.Count,
-                        warnings.Count));
-                WriteTextEntry(archive, "logs/index.txt", BuildLogIndex(collectedLogs, warnings));
-
-                for (var index = 0; index < collectedLogs.Count; index++)
+                var warnings = new List<string>();
+                var index = new StringBuilder();
+                var crashSummary = new StringBuilder();
+                var count = 0;
+                foreach (var candidate in DiscoverLogCandidates(warnings))
                 {
-                    var log = collectedLogs[index];
-                    var entryName = $"logs/{index + 1:D2}-{SanitizeEntryFileName(log.FileName)}";
-                    WriteTextEntry(archive, entryName, log.Content);
-                }
+                    cancellationToken.ThrowIfCancellationRequested();
+                    LogReadResult read;
+                    try
+                    {
+                        read = await ReadLogTailAsync(candidate.Path, cancellationToken);
+                    }
+                    catch (Exception ex) when (IsLogAccessError(ex))
+                    {
+                        warnings.Add($"{candidate.FileName}: skipped ({ex.GetType().Name})");
+                        continue;
+                    }
 
-                WriteTextEntry(archive, "crash-summary.txt", BuildCrashSummary(collectedLogs));
+                    // Only retain one redacted log at a time, plus the bounded crash excerpts.
+                    var content = RedactSensitiveText(read.Content, _userProfileDirectory);
+                    var name = $"logs/{++count:D2}-{SanitizeEntryFileName(candidate.FileName)}";
+                    WriteTextEntry(archive, name, content);
+                    index.AppendLine($"{candidate.FileName} | modifiedUtc={candidate.LastWriteTimeUtc:O} | bytes={candidate.Length} | truncated={read.WasTruncated}");
+                    if (candidate.IsCrashLog)
+                        AppendCrashSummary(crashSummary, candidate.FileName, content);
+                }
+                foreach (var warning in warnings)
+                    index.AppendLine($"warning | {warning}");
+                if (index.Length == 0)
+                    index.AppendLine("No readable log files were found.");
+                if (crashSummary.Length == 0)
+                    crashSummary.AppendLine("No recent crash logs were found.");
+                WriteTextEntry(archive, "summary.txt",
+                    BuildSummary(applicationVersion, environmentVersions, createdAt, count, warnings.Count));
+                WriteTextEntry(archive, "logs/index.txt", index.ToString());
+                WriteTextEntry(archive, "crash-summary.txt", crashSummary.ToString());
             }
 
             File.Move(temporaryPath, finalPath);
@@ -147,7 +124,7 @@ public sealed class SupportBundleService
         }
         catch
         {
-            TryDelete(temporaryPath);
+            StorageFiles.TryDeleteFile(temporaryPath);
             throw;
         }
     }
@@ -182,64 +159,45 @@ public sealed class SupportBundleService
         return redacted;
     }
 
-    private IReadOnlyList<LogCandidate> DiscoverLogCandidates(ICollection<string> warnings)
-    {
-        var paths = new HashSet<string>(GetPathComparer());
-        var sources = new List<string> { Path.Combine(_configDirectory, "logs") };
-        sources.AddRange(_logSources);
+    private static bool IsLogAccessError(Exception error)
+        => error is IOException or UnauthorizedAccessException or NotSupportedException or System.Security.SecurityException;
 
-        foreach (var source in sources.Distinct(GetPathComparer()))
+    private IEnumerable<LogCandidate> DiscoverLogCandidates(ICollection<string> warnings)
+    {
+        var seen = new HashSet<string>(GetPathComparer());
+        var candidates = new List<LogCandidate>();
+        var sources = _logSources.Prepend(Path.Combine(_configDirectory, "logs")).Distinct(GetPathComparer());
+        foreach (var source in sources)
         {
             try
             {
-                if (File.Exists(source))
+                var files = Directory.Exists(source) ? Directory.EnumerateFiles(source)
+                    : File.Exists(source) ? [source] : [];
+                foreach (var path in files)
                 {
-                    if (IsAllowedLogFile(source))
-                        paths.Add(Path.GetFullPath(source));
-                    continue;
-                }
-
-                if (!Directory.Exists(source))
-                    continue;
-
-                foreach (var file in Directory.GetFiles(source, "*", SearchOption.TopDirectoryOnly))
-                {
-                    if (IsAllowedLogFile(file))
-                        paths.Add(Path.GetFullPath(file));
+                    if (!IsAllowedLogFile(path) || !seen.Add(path))
+                        continue;
+                    var file = new FileInfo(path);
+                    try
+                    {
+                        candidates.Add(new LogCandidate(path, file.Name, file.LastWriteTimeUtc, file.Length,
+                            file.Name.Contains("crash", StringComparison.OrdinalIgnoreCase)));
+                    }
+                    catch (Exception ex) when (IsLogAccessError(ex))
+                    {
+                        warnings.Add($"{file.Name}: unavailable ({ex.GetType().Name})");
+                    }
                 }
             }
-            catch (Exception ex) when (ex is IOException
-                                       or UnauthorizedAccessException
-                                       or NotSupportedException
-                                       or System.Security.SecurityException)
+            catch (Exception ex) when (IsLogAccessError(ex))
             {
                 warnings.Add($"{GetSafeSourceName(source)}: unavailable ({ex.GetType().Name})");
             }
         }
 
-        var candidates = new List<LogCandidate>();
-        foreach (var path in paths)
-        {
-            try
-            {
-                var file = new FileInfo(path);
-                candidates.Add(new LogCandidate(
-                    path,
-                    file.Name,
-                    file.LastWriteTimeUtc,
-                    Math.Max(0, file.Length),
-                    file.Name.Contains("crash", StringComparison.OrdinalIgnoreCase)));
-            }
-            catch (Exception ex) when (ex is IOException
-                                       or UnauthorizedAccessException
-                                       or NotSupportedException
-                                       or System.Security.SecurityException)
-            {
-                warnings.Add($"{Path.GetFileName(path)}: unavailable ({ex.GetType().Name})");
-            }
-        }
-
-        return candidates;
+        return candidates.OrderByDescending(candidate => candidate.LastWriteTimeUtc)
+            .ThenBy(candidate => candidate.FileName, StringComparer.OrdinalIgnoreCase)
+            .Take(MaxLogFiles);
     }
 
     private string BuildSummary(
@@ -287,81 +245,49 @@ public sealed class SupportBundleService
         return builder.ToString();
     }
 
-    private static string BuildLogIndex(
-        IReadOnlyList<CollectedLog> logs,
-        IReadOnlyList<string> warnings)
+    private static void AppendCrashSummary(StringBuilder builder, string name, string content)
     {
-        var builder = new StringBuilder();
-        foreach (var log in logs)
+        using var lines = new StringReader(content);
+        var excerpt = new StringBuilder();
+        for (var count = 0; count < 8 && lines.ReadLine() is { } line;)
         {
-            builder.Append(log.FileName)
-                .Append(" | modifiedUtc=")
-                .Append(log.LastWriteTimeUtc.ToUniversalTime().ToString("O"))
-                .Append(" | bytes=")
-                .Append(log.OriginalLength)
-                .Append(" | truncated=")
-                .AppendLine(log.WasTruncated.ToString());
-        }
-
-        foreach (var warning in warnings)
-            builder.Append("warning | ").AppendLine(warning);
-
-        if (builder.Length == 0)
-            builder.AppendLine("No readable log files were found.");
-        return builder.ToString();
-    }
-
-    private static string BuildCrashSummary(IReadOnlyList<CollectedLog> logs)
-    {
-        var crashes = logs.Where(log => log.IsCrashLog).ToList();
-        if (crashes.Count == 0)
-            return "No recent crash logs were found." + Environment.NewLine;
-
-        var builder = new StringBuilder();
-        foreach (var crash in crashes)
-        {
-            builder.Append("## ").AppendLine(crash.FileName);
-            var excerpt = string.Join(
-                Environment.NewLine,
-                crash.Content.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
-                    .Select(line => line.Trim())
-                    .Where(line => line.Length > 0)
-                    .Take(8));
+            if (string.IsNullOrWhiteSpace(line))
+                continue;
+            if (count++ > 0)
+                excerpt.AppendLine();
+            excerpt.Append(line.Trim());
             if (excerpt.Length > MaxCrashSummaryCharacters)
-                excerpt = excerpt[..MaxCrashSummaryCharacters] + "...";
-            builder.AppendLine(excerpt).AppendLine();
+            {
+                excerpt.Length = MaxCrashSummaryCharacters;
+                excerpt.Append("...");
+                break;
+            }
         }
-
-        return builder.ToString();
+        builder.Append("## ").AppendLine(name).AppendLine(excerpt.ToString()).AppendLine();
     }
 
     private static async Task<LogReadResult> ReadLogTailAsync(
         string path,
         CancellationToken cancellationToken)
     {
-        await using var stream = new FileStream(
-            path,
-            FileMode.Open,
-            FileAccess.Read,
-            FileShare.ReadWrite | FileShare.Delete,
-            81920,
-            useAsync: true);
+        await using var stream = StorageFiles.OpenRead(path, FileShare.ReadWrite | FileShare.Delete);
         var wasTruncated = stream.Length > MaxLogBytesPerFile;
         if (wasTruncated)
             stream.Seek(-MaxLogBytesPerFile, SeekOrigin.End);
 
         var length = (int)Math.Min(stream.Length, MaxLogBytesPerFile);
-        var buffer = new byte[length];
-        var offset = 0;
-        while (offset < buffer.Length)
+        var buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(length);
+        string content;
+        try
         {
-            var read = await stream.ReadAsync(buffer.AsMemory(offset), cancellationToken);
-            if (read == 0)
-                break;
-            offset += read;
+            var count = length == 0 ? 0 : await stream.ReadAtLeastAsync(buffer.AsMemory(0, length), length,
+                throwOnEndOfStream: false, cancellationToken);
+            content = Encoding.UTF8.GetString(buffer, 0, count);
         }
-
-        var content = Encoding.UTF8.GetString(buffer, 0, offset);
+        finally
+        {
+            System.Buffers.ArrayPool<byte>.Shared.Return(buffer, clearArray: true);
+        }
         if (wasTruncated)
             content = $"[truncated to the most recent {MaxLogBytesPerFile} bytes]{Environment.NewLine}{content}";
         return new LogReadResult(content, wasTruncated);
@@ -398,9 +324,7 @@ public sealed class SupportBundleService
     private static string SanitizeEntryFileName(string fileName)
     {
         var invalid = Path.GetInvalidFileNameChars().ToHashSet();
-        var sanitized = new string(fileName
-            .Select(character => invalid.Contains(character) ? '_' : character)
-            .ToArray());
+        var sanitized = new string([.. fileName.Select(character => invalid.Contains(character) ? '_' : character)]);
         return string.IsNullOrWhiteSpace(sanitized) ? "log.txt" : sanitized;
     }
 
@@ -425,31 +349,11 @@ public sealed class SupportBundleService
     private static StringComparer GetPathComparer()
         => OperatingSystem.IsWindows() ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal;
 
-    private static void TryDelete(string path)
-    {
-        try
-        {
-            if (File.Exists(path))
-                File.Delete(path);
-        }
-        catch
-        {
-        }
-    }
-
     private sealed record LogCandidate(
         string Path,
         string FileName,
         DateTime LastWriteTimeUtc,
         long Length,
-        bool IsCrashLog);
-
-    private sealed record CollectedLog(
-        string FileName,
-        DateTime LastWriteTimeUtc,
-        long OriginalLength,
-        string Content,
-        bool WasTruncated,
         bool IsCrashLog);
 
     private sealed record LogReadResult(string Content, bool WasTruncated);

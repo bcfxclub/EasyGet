@@ -17,8 +17,10 @@ internal static class MediaFileClassifier
         ".mp3", ".m4a", ".wav", ".flac", ".aac", ".opus", ".ogg"
     };
 
-    internal static IEnumerable<string> DownloadExtensions =>
-        PreviewVideoExtensions.Concat(ThumbnailOnlyVideoExtensions).Concat(AudioExtensions);
+    internal static IReadOnlyList<string> DownloadExtensions { get; } =
+        [.. PreviewVideoExtensions, .. ThumbnailOnlyVideoExtensions, .. AudioExtensions];
+
+    internal static bool IsAudioExtension(string extension) => AudioExtensions.Contains(extension);
 
     private static readonly HashSet<string> PreviewImageExtensions = new(StringComparer.OrdinalIgnoreCase)
     {

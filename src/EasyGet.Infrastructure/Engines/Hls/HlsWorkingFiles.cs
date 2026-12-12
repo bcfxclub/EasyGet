@@ -1,5 +1,3 @@
-using System.IO;
-
 namespace EasyGet.Services;
 
 /// <summary>一次 HLS 下载独占的临时文件。清理范围不包含最终输出。</summary>
@@ -27,8 +25,8 @@ internal sealed class HlsWorkingFiles : IDisposable
 
     public void Dispose()
     {
-        TryDeleteTemporaryFile(TransportStreamPath);
-        TryDeleteTemporaryFile(MuxedOutputPath);
+        StorageFiles.TryDeleteFile(TransportStreamPath);
+        StorageFiles.TryDeleteFile(MuxedOutputPath);
         try
         {
             if (Directory.Exists(SegmentDirectory))
@@ -37,20 +35,6 @@ internal sealed class HlsWorkingFiles : IDisposable
         catch (Exception ex)
         {
             _log?.Invoke($"[m3u8] 清理临时目录失败: {ex.Message}");
-        }
-    }
-
-    internal static void TryDeleteTemporaryFile(string path)
-    {
-        try
-        {
-            if (File.Exists(path))
-                File.Delete(path);
-        }
-        catch (Exception ex) when (ex is IOException
-                                   or UnauthorizedAccessException
-                                   or System.Security.SecurityException)
-        {
         }
     }
 }

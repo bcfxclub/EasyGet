@@ -1,5 +1,3 @@
-using EasyGet.Models;
-
 namespace EasyGet.Services;
 
 internal sealed record DouyinSidecarDiscoveryRequest(

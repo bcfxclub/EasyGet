@@ -1,24 +1,13 @@
-using System.Collections.ObjectModel;
+using System.Collections.Concurrent;
 using System.ComponentModel;
-using System.IO;
-using CommunityToolkit.Mvvm.ComponentModel;
-using CommunityToolkit.Mvvm.Input;
-using EasyGet.Models;
-using EasyGet.Services;
 
 namespace EasyGet.ViewModels;
 
-public partial class CollectionUpdateItemViewModel : ObservableObject
+public partial class CollectionUpdateItemViewModel(CollectionSubscriptionItem item, bool isSelected = true) : ObservableObject
 {
-    public CollectionUpdateItemViewModel(CollectionSubscriptionItem item, bool isSelected = true)
-    {
-        Item = item;
-        _isSelected = isSelected;
-    }
+    public CollectionSubscriptionItem Item { get; } = item;
 
-    public CollectionSubscriptionItem Item { get; }
-
-    [ObservableProperty] private bool _isSelected;
+    [ObservableProperty] private bool _isSelected = isSelected;
 
     public string Title => string.IsNullOrWhiteSpace(Item.Title) ? Item.Url : Item.Title;
     public string Url => Item.Url;
@@ -28,6 +17,7 @@ public partial class CollectionUpdateItemViewModel : ObservableObject
 
 public partial class CollectionUpdatesViewModel : ObservableObject, IDisposable
 {
+    private const int ClaimBatchSize = 128;
     private readonly CollectionRefreshService _refreshService;
     private readonly DownloadQueue _downloadManager;
     private readonly DownloadPreflightService _preflightService;
@@ -39,7 +29,12 @@ public partial class CollectionUpdatesViewModel : ObservableObject, IDisposable
     private readonly Func<long, Task<bool>> _deleteSubscription;
     private readonly SemaphoreSlim _operationGate = new(1, 1);
     private readonly object _initializeLock = new();
-    private readonly Dictionary<(long SubscriptionId, string EntryKey), bool> _selectionStates = [];
+    private readonly HashSet<(long SubscriptionId, string EntryKey)> _unchecked = [];
+    private readonly ConcurrentQueue<FinishedEntry> _finished = new();
+    private readonly CoalescedUiRefresh _applyFinished;
+    private Dictionary<(long SubscriptionId, string EntryKey), CollectionSubscriptionItem> _tracked = [];
+    private bool _selectingAll;
+    private volatile bool _disposed;
     private TaskCompletionSource? _initializeCompletion;
     private bool _reloadRequested;
     private long _selectionRequestVersion;
@@ -97,15 +92,20 @@ public partial class CollectionUpdatesViewModel : ObservableObject, IDisposable
                                     updates));
         _updateSubscription = updateSubscription ?? historyService.UpdateCollectionSubscriptionAsync;
         _deleteSubscription = deleteSubscription ?? historyService.DeleteCollectionSubscriptionAsync;
-        PendingItems.CollectionChanged += (_, _) => RefreshSelectionState();
+        _applyFinished = new CoalescedUiRefresh(ApplyFinishedItems);
+        PendingItems.CollectionChanged += (_, _) =>
+        {
+            SelectedCount = PendingItems.Count(item => item.IsSelected);
+            RefreshSelectionState();
+        };
         _downloadManager.TaskFinished += OnDownloadTaskFinished;
     }
 
-    public ObservableCollection<CollectionSubscription> Subscriptions { get; } = [];
-    public ObservableCollection<CollectionUpdateItemViewModel> PendingItems { get; } = [];
+    public SnapshotCollection<CollectionSubscription> Subscriptions { get; } = [];
+    public SnapshotCollection<CollectionUpdateItemViewModel> PendingItems { get; } = [];
 
-    public int PendingCount => Subscriptions.Sum(subscription => subscription.PendingNewCount);
-    public int SelectedCount => PendingItems.Count(item => item.IsSelected);
+    public int PendingCount { get; private set; }
+    public int SelectedCount { get; private set; }
     public bool HasSubscriptions => Subscriptions.Count > 0;
     public bool HasPendingItems => PendingItems.Count > 0;
     public bool HasSelectedItems => SelectedCount > 0;
@@ -180,18 +180,32 @@ public partial class CollectionUpdatesViewModel : ObservableObject, IDisposable
     {
         var selectedId = SelectedSubscription?.Id;
         var subscriptions = await _loadSubscriptions();
-        Subscriptions.Clear();
-        foreach (var subscription in subscriptions
-                     .OrderByDescending(item => item.PendingNewCount)
-                     .ThenBy(item => item.Title, StringComparer.CurrentCultureIgnoreCase))
+        if (_disposed)
+            return;
+
+        var tracked = new Dictionary<(long, string), CollectionSubscriptionItem>();
+        var pending = 0;
+        foreach (var subscription in subscriptions)
         {
-            Subscriptions.Add(subscription);
+            foreach (var item in subscription.Items)
+            {
+                if (item.IsPending)
+                    pending++;
+                if (item.IsPending || !string.IsNullOrEmpty(item.TaskId))
+                    tracked.TryAdd((subscription.Id, item.EntryKey), item);
+            }
         }
 
-        PruneSelectionStates();
-        SelectedSubscription = Subscriptions.FirstOrDefault(item => item.Id == selectedId)
-                               ?? Subscriptions.FirstOrDefault();
-        NotifySubscriptionStateChanged();
+        _tracked = tracked;
+        _unchecked.RemoveWhere(key => !tracked.TryGetValue(key, out var item) || !item.IsPending);
+        PendingCount = pending;
+        Subscriptions.ReplaceWith(subscriptions.OrderByDescending(item => item.PendingNewCount)
+            .ThenBy(item => item.Title, StringComparer.CurrentCultureIgnoreCase));
+        var selected = Subscriptions.FirstOrDefault(item => item.Id == selectedId) ?? Subscriptions.FirstOrDefault();
+        if (ReferenceEquals(selected, SelectedSubscription))
+            RebuildPendingItems(selected);
+        else
+            SelectedSubscription = selected;
     }
 
     public async Task SelectSubscriptionAsync(long subscriptionId)
@@ -212,73 +226,56 @@ public partial class CollectionUpdatesViewModel : ObservableObject, IDisposable
     {
         foreach (var item in PendingItems)
             item.PropertyChanged -= OnPendingItemPropertyChanged;
-        PendingItems.Clear();
-
-        if (value is not null)
-        {
-            foreach (var item in value.Items
-                         .Where(item => item.IsPresent
-                                        && item.State is CollectionSubscriptionItemState.New
-                                            or CollectionSubscriptionItemState.Failed)
-                         .OrderBy(item => item.Position)
-                         .ThenBy(item => item.LocalSequence))
+        PendingItems.ReplaceWith(value is null ? [] : value.Items.Where(item => item.IsPending)
+            .OrderBy(item => item.Position).ThenBy(item => item.LocalSequence)
+            .Select(item =>
             {
-                var key = (value.Id, item.EntryKey);
-                var isSelected = !_selectionStates.TryGetValue(key, out var savedSelection)
-                                 || savedSelection;
-                _selectionStates[key] = isSelected;
-                var viewModel = new CollectionUpdateItemViewModel(item, isSelected);
-                viewModel.PropertyChanged += OnPendingItemPropertyChanged;
-                PendingItems.Add(viewModel);
-            }
-        }
+                var selected = !_unchecked.Contains((value.Id, item.EntryKey));
+                var row = new CollectionUpdateItemViewModel(item, selected);
+                row.PropertyChanged += OnPendingItemPropertyChanged;
+                return row;
+            }));
 
         NotifySubscriptionStateChanged();
     }
 
+    private readonly record struct FinishedEntry(long SubscriptionId, string EntryKey, string TaskId,
+        CollectionSubscriptionItemState State);
+
     private void OnDownloadTaskFinished(DownloadTask task)
     {
-        if (task.CollectionSubscriptionId <= 0
-            || string.IsNullOrWhiteSpace(task.CollectionEntryKey))
-        {
-            return;
-        }
-
-        var state = task.Status switch
-        {
-            DownloadStatus.Completed => CollectionSubscriptionItemState.Downloaded,
-            DownloadStatus.Failed => CollectionSubscriptionItemState.Failed,
-            DownloadStatus.Cancelled => CollectionSubscriptionItemState.New,
-            _ => (CollectionSubscriptionItemState?)null
-        };
-        if (state is null)
+        if (_disposed || task.CollectionSubscriptionId <= 0 || string.IsNullOrWhiteSpace(task.CollectionEntryKey)
+            || QueueSubscriptions.Outcome(task.Status) is not { } outcome)
             return;
 
-        void Apply()
-        {
-            var subscription = Subscriptions.FirstOrDefault(candidate =>
-                candidate.Id == task.CollectionSubscriptionId);
-            var item = subscription?.Items.FirstOrDefault(candidate =>
-                string.Equals(candidate.EntryKey, task.CollectionEntryKey, StringComparison.Ordinal));
-            if (item is null
-                || !string.Equals(item.TaskId, task.Id, StringComparison.Ordinal))
-            {
-                return;
-            }
+        // Capture identity before dispatch. A retry may mutate the task before the UI callback runs.
+        _finished.Enqueue(new(task.CollectionSubscriptionId, task.CollectionEntryKey, task.Id, outcome));
+        _applyFinished.Request();
+    }
 
-            item.State = state.Value;
+    private void ApplyFinishedItems()
+    {
+        var rebuild = false;
+        var changed = false;
+        while (!_disposed && _finished.TryDequeue(out var result))
+        {
+            if (!_tracked.TryGetValue((result.SubscriptionId, result.EntryKey), out var item)
+                || !string.Equals(item.TaskId, result.TaskId, StringComparison.Ordinal))
+                continue;
+
+            var wasPending = item.IsPending;
+            item.State = result.State;
             item.TaskId = "";
-            if (SelectedSubscription?.Id == subscription!.Id)
-                RebuildPendingItems(subscription);
-            else
-                NotifySubscriptionStateChanged();
+            if (wasPending != item.IsPending)
+                PendingCount += item.IsPending ? 1 : -1;
+            changed |= wasPending || item.IsPending;
+            rebuild |= SelectedSubscription?.Id == result.SubscriptionId && (wasPending || item.IsPending);
         }
 
-        var dispatcher = System.Windows.Application.Current?.Dispatcher;
-        if (dispatcher is null || dispatcher.CheckAccess())
-            Apply();
-        else
-            dispatcher.BeginInvoke((Action)Apply);
+        if (rebuild)
+            RebuildPendingItems(SelectedSubscription);
+        else if (changed)
+            NotifySubscriptionStateChanged();
     }
 
     private void OnPendingItemPropertyChanged(object? sender, PropertyChangedEventArgs e)
@@ -289,96 +286,88 @@ public partial class CollectionUpdatesViewModel : ObservableObject, IDisposable
             return;
         }
 
-        _selectionStates[(item.Item.SubscriptionId, item.Item.EntryKey)] = item.IsSelected;
-        RefreshSelectionState();
+        var key = (item.Item.SubscriptionId, item.Item.EntryKey);
+        if (item.IsSelected)
+            _unchecked.Remove(key);
+        else
+            _unchecked.Add(key);
+        SelectedCount += item.IsSelected ? 1 : -1;
+        if (!_selectingAll)
+            RefreshSelectionState();
     }
 
     [RelayCommand]
-    private Task RefreshSelected()
-        => SelectedSubscription is null
-            ? Task.CompletedTask
-            : RunOperationAsync("合集刷新失败", async () =>
-            {
-                var subscriptionId = SelectedSubscription.Id;
-                IsRefreshing = true;
-                try
-                {
-                    var outcome = await _refreshService.RefreshAsync(subscriptionId);
-                    await InitializeAsync();
-                    SelectedSubscription = Subscriptions.FirstOrDefault(item =>
-                        item.Id == outcome.SubscriptionId);
-                    RequestShowNotification?.Invoke(
-                        outcome.IsSuccess
-                            ? outcome.NewItems.Count == 0
-                                ? "合集已是最新"
-                                : $"发现 {outcome.NewItems.Count} 个新视频"
-                            : $"合集刷新失败：{outcome.ErrorMessage}",
-                        outcome.IsSuccess);
-                }
-                finally
-                {
-                    IsRefreshing = false;
-                }
-            });
+    private Task RefreshSelected() => RunSelectedAsync("合集刷新失败", async subscription =>
+    {
+        IsRefreshing = true;
+        try
+        {
+            var outcome = await _refreshService.RefreshAsync(subscription.Id);
+            await SelectSubscriptionAsync(outcome.SubscriptionId);
+            var message = !outcome.IsSuccess ? $"合集刷新失败：{outcome.ErrorMessage}"
+                : outcome.NewItems.Count == 0 ? "合集已是最新" : $"发现 {outcome.NewItems.Count} 个新视频";
+            RequestShowNotification?.Invoke(message, outcome.IsSuccess);
+        }
+        finally
+        {
+            IsRefreshing = false;
+        }
+    });
 
     [RelayCommand]
-    private void SelectAll()
+    private void SelectAll() => SetSelection(true);
+
+    [RelayCommand]
+    private void ClearSelection() => SetSelection(false);
+
+    private void SetSelection(bool selected)
     {
-        foreach (var item in PendingItems)
-            item.IsSelected = true;
+        _selectingAll = true;
+        try
+        {
+            foreach (var item in PendingItems)
+                item.IsSelected = selected;
+        }
+        finally
+        {
+            _selectingAll = false;
+            RefreshSelectionState();
+        }
     }
 
     [RelayCommand]
-    private void ClearSelection()
+    private Task DownloadAll() => DownloadAsync(onlySelected: false);
+
+    [RelayCommand]
+    private Task DownloadSelected() => DownloadAsync(onlySelected: true);
+
+    private Task DownloadAsync(bool onlySelected)
+        => RunOperationAsync("下载合集更新失败", () =>
+            EnqueueAsync(PendingItems.Where(item => !onlySelected || item.IsSelected).ToArray()));
+
+    private Task RunSelectedAsync(string failure, Func<CollectionSubscription, Task> operation)
+        => SelectedSubscription is { } subscription
+            ? RunOperationAsync(failure, () => operation(subscription))
+            : Task.CompletedTask;
+
+    [RelayCommand]
+    private Task IgnoreSelected() => RunSelectedAsync("忽略合集更新失败", async subscription =>
     {
-        foreach (var item in PendingItems)
-            item.IsSelected = false;
-    }
+        var updates = PendingItems.Where(row => row.IsSelected).Select(row =>
+            CollectionSubscriptionItemStateUpdate.Transition(
+                row.Item.EntryKey, CollectionSubscriptionItemState.Ignored, row.Item.TaskId)).ToArray();
+        if (updates.Length == 0)
+            return;
+
+        var count = await _updateItemStates(subscription.Id, updates);
+        await InitializeAsync();
+        var skipped = updates.Length == count ? "" : $"，{updates.Length - count} 个条目状态已变化";
+        RequestShowNotification?.Invoke($"已忽略 {count} 个更新{skipped}", count > 0);
+    });
 
     [RelayCommand]
-    private Task DownloadAll()
-        => RunOperationAsync(
-            "下载合集更新失败",
-            () => EnqueueAsync(PendingItems.ToArray()));
-
-    [RelayCommand]
-    private Task DownloadSelected()
-        => RunOperationAsync(
-            "下载合集更新失败",
-            () => EnqueueAsync(PendingItems.Where(item => item.IsSelected).ToArray()));
-
-    [RelayCommand]
-    private Task IgnoreSelected()
-        => SelectedSubscription is null
-            ? Task.CompletedTask
-            : RunOperationAsync("忽略合集更新失败", async () =>
-            {
-                var subscriptionId = SelectedSubscription.Id;
-                var selected = PendingItems.Where(item => item.IsSelected).ToArray();
-                if (selected.Length == 0)
-                    return;
-
-                await _updateItemStates(
-                    subscriptionId,
-                    selected.Select(item => new CollectionSubscriptionItemStateUpdate
-                    {
-                        EntryKey = item.Item.EntryKey,
-                        State = CollectionSubscriptionItemState.Ignored,
-                        TaskId = ""
-                    }).ToArray());
-                await InitializeAsync();
-                RequestShowNotification?.Invoke($"已忽略 {selected.Length} 个更新", true);
-            });
-
-    [RelayCommand]
-    private Task RelinkDirectory()
-        => SelectedSubscription is null
-            ? Task.CompletedTask
-            : RunOperationAsync("更新合集下载目录失败", RelinkDirectoryCoreAsync);
-
-    private async Task RelinkDirectoryCoreAsync()
+    private Task RelinkDirectory() => RunSelectedAsync("更新合集下载目录失败", async subscription =>
     {
-        var subscription = SelectedSubscription!;
         var selected = _selectDirectory(subscription.OutputDirectory);
         if (string.IsNullOrWhiteSpace(selected))
             return;
@@ -407,26 +396,18 @@ public partial class CollectionUpdatesViewModel : ObservableObject, IDisposable
             NotifySubscriptionStateChanged();
             throw;
         }
-    }
+    });
 
     [RelayCommand]
-    private Task DeleteSubscription()
-        => SelectedSubscription is null
-            ? Task.CompletedTask
-            : RunOperationAsync("停止跟踪合集失败", async () =>
-            {
-                var subscription = SelectedSubscription;
-                if (ConfirmFunc?.Invoke(
-                        $"确定停止跟踪“{subscription.Title}”吗？已下载文件和历史记录会保留。",
-                        "停止跟踪合集") != true)
-                {
-                    return;
-                }
+    private Task DeleteSubscription() => RunSelectedAsync("停止跟踪合集失败", async subscription =>
+    {
+        if (ConfirmFunc?.Invoke($"确定停止跟踪“{subscription.Title}”吗？已下载文件和历史记录会保留。", "停止跟踪合集") != true)
+            return;
 
-                await _deleteSubscription(subscription.Id);
-                await InitializeAsync();
-                RequestShowNotification?.Invoke("已停止跟踪该合集", true);
-            });
+        await _deleteSubscription(subscription.Id);
+        await InitializeAsync();
+        RequestShowNotification?.Invoke("已停止跟踪该合集", true);
+    });
 
     private async Task EnqueueAsync(IReadOnlyCollection<CollectionUpdateItemViewModel> items)
     {
@@ -455,118 +436,84 @@ public partial class CollectionUpdatesViewModel : ObservableObject, IDisposable
             return;
         }
 
+        var itemCount = subscription.Items.Count(item => item.IsPresent);
+        var byKey = _downloadManager.Tasks.Where(task => task.CollectionSubscriptionId == subscription.Id)
+            .ToLookup(task => task.CollectionEntryKey, StringComparer.Ordinal);
+        var activeUrls = _downloadManager.Tasks.Where(IsActiveDownloadTask)
+            .Select(task => task.Url).ToHashSet(StringComparer.OrdinalIgnoreCase);
         var queued = 0;
         var alreadyActive = 0;
         var duplicateUrlSkipped = 0;
         var stateConflicts = 0;
-        foreach (var itemViewModel in items)
+        var pending = new List<QueueRequest>();
+        foreach (var row in items)
         {
-            var item = itemViewModel.Item;
+            var item = row.Item;
             if (string.IsNullOrWhiteSpace(item.Url))
                 continue;
 
-            var itemIndex = item.LocalSequence > 0 ? item.LocalSequence : item.Position;
-            var itemCount = subscription.Items.Count(candidate => candidate.IsPresent);
-            var resolvedTitle = item.Title.Trim();
-            var matchingTasks = _downloadManager.Tasks.Where(task =>
-                    task.CollectionSubscriptionId == subscription.Id
-                    && string.Equals(
-                        task.CollectionEntryKey,
-                        item.EntryKey,
-                        StringComparison.Ordinal))
-                .ToArray();
-            var activeTask = FindPreferredMatchingTask(
-                matchingTasks,
-                item.TaskId,
-                IsActiveDownloadTask);
-            if (activeTask is not null)
+            var matches = byKey[item.EntryKey];
+            var active = FindPreferredMatchingTask(matches, item.TaskId, IsActiveDownloadTask);
+            if (active is null && !activeUrls.Add(item.Url))
             {
-                if (!await TryMarkItemQueuedAsync(
-                        subscription.Id,
-                        item.EntryKey,
-                        item.TaskId,
-                        activeTask.Id))
-                {
-                    stateConflicts++;
-                    continue;
-                }
-
-                item.TaskId = activeTask.Id;
-                alreadyActive++;
-                continue;
-            }
-
-            var unrelatedActiveTask = _downloadManager.Tasks.LastOrDefault(task =>
-                IsActiveDownloadTask(task)
-                && string.Equals(task.Url, item.Url, StringComparison.OrdinalIgnoreCase));
-            if (unrelatedActiveTask is not null)
-            {
-                // Correlating an already-running task requires an atomic queue + database update,
-                // which the current stores cannot provide. Keep this item pending instead.
+                // An unrelated active task cannot be linked atomically. Keep this entry pending.
                 duplicateUrlSkipped++;
                 continue;
             }
 
-            var retryTask = FindPreferredMatchingTask(
-                matchingTasks,
-                item.TaskId,
-                task => task.Status is DownloadStatus.Failed or DownloadStatus.Cancelled);
-            var task = retryTask ?? new DownloadTask();
-            if (!await TryMarkItemQueuedAsync(
-                    subscription.Id,
-                    item.EntryKey,
-                    item.TaskId,
-                    task.Id))
-            {
-                stateConflicts++;
-                continue;
-            }
+            var retry = active is null ? FindPreferredMatchingTask(matches, item.TaskId,
+                task => task.Status is DownloadStatus.Failed or DownloadStatus.Cancelled) : null;
+            // Existing tasks have their own active identity. Reserve those individually.
+            if (active is not null || retry is not null)
+                await SubmitAsync();
+            pending.Add(new QueueRequest(item, active ?? retry ?? new DownloadTask(), active is not null, retry is not null));
+            if (active is not null || retry is not null || pending.Count == ClaimBatchSize)
+                await SubmitAsync();
+        }
+        await SubmitAsync();
 
-            item.TaskId = task.Id;
-            ApplyCurrentTaskSettings(
-                task,
-                subscription,
-                item,
-                preflight.OutputDirectory,
-                itemIndex,
-                itemCount,
-                resolvedTitle);
-            try
+        async Task SubmitAsync()
+        {
+            if (pending.Count == 0)
+                return;
+            var requests = pending.ToArray();
+            pending.Clear();
+            var accepted = await ClaimAsync(subscription.Id, requests);
+            stateConflicts += requests.Length - accepted.Length;
+            for (var index = 0; index < accepted.Length; index++)
             {
-                if (retryTask is not null)
+                var request = accepted[index];
+                var task = request.Task;
+                request.Item.TaskId = task.Id;
+                if (request.AlreadyActive)
                 {
-                    await _downloadManager.RetryAsync(task.Id);
-                }
-                else
-                {
-                    await _downloadManager.EnqueueAsync(
-                        task,
-                        string.IsNullOrWhiteSpace(resolvedTitle)
-                            ? null
-                            : new VideoInfo
-                            {
-                                Url = item.Url,
-                                Title = task.Title,
-                                Platform = subscription.Platform
-                            });
-                }
-
-                queued++;
-            }
-            catch
-            {
-                var rollbackTaskId = retryTask?.Id ?? "";
-                await _updateItemStates(
-                    subscription.Id,
-                    [new CollectionSubscriptionItemStateUpdate
+                    // The running task may have finished while the claim was waiting for the store.
+                    if (QueueSubscriptions.Outcome(task.Status) is { } outcome)
                     {
-                        EntryKey = item.EntryKey,
-                        State = CollectionSubscriptionItemState.Failed,
-                        TaskId = rollbackTaskId,
-                        ExpectedTaskId = task.Id
-                    }]);
-                item.TaskId = rollbackTaskId;
-                throw;
+                        await _updateItemStates(subscription.Id, [CollectionSubscriptionItemStateUpdate.Transition(
+                            request.Item.EntryKey, outcome, task.Id)]);
+                    }
+                    alreadyActive++;
+                    continue;
+                }
+                try
+                {
+                    var info = ApplyCurrentTaskSettings(task, subscription, request.Item, preflight.OutputDirectory, itemCount);
+                    if (request.Retry)
+                        await _downloadManager.RestartAsync(task, retry: true);
+                    else
+                        await _downloadManager.EnqueueAsync(task, info);
+                    queued++;
+                }
+                catch
+                {
+                    // The queue owns earlier requests. Release only this request and those not yet started.
+                    var rollback = accepted.Skip(index).Select((remaining, offset) =>
+                        remaining.Rollback(failed: offset == 0)).ToArray();
+                    await _updateItemStates(subscription.Id, rollback);
+                    request.Item.TaskId = rollback[0].TaskId!;
+                    throw;
+                }
             }
         }
 
@@ -590,26 +537,45 @@ public partial class CollectionUpdatesViewModel : ObservableObject, IDisposable
             queued > 0 || alreadyActive > 0);
     }
 
-    private async Task<bool> TryMarkItemQueuedAsync(
-        long subscriptionId,
-        string entryKey,
-        string expectedTaskId,
-        string taskId)
+    private sealed record QueueRequest(CollectionSubscriptionItem Item, DownloadTask Task, bool AlreadyActive, bool Retry)
     {
-        var affected = await _updateItemStates(
-            subscriptionId,
-            [new CollectionSubscriptionItemStateUpdate
-            {
-                EntryKey = entryKey,
-                State = CollectionSubscriptionItemState.Queued,
-                TaskId = taskId,
-                ExpectedTaskId = expectedTaskId
-            }]);
-        return affected == 1;
+        private readonly string _previousTask = Item.TaskId;
+        private readonly CollectionSubscriptionItemState _previousState = Item.State;
+
+        public CollectionSubscriptionItemStateUpdate Claim() => CollectionSubscriptionItemStateUpdate.Transition(
+            Item.EntryKey, CollectionSubscriptionItemState.Queued, _previousTask, Task.Id);
+
+        public CollectionSubscriptionItemStateUpdate Rollback(bool failed) => CollectionSubscriptionItemStateUpdate.Transition(
+            Item.EntryKey, failed ? CollectionSubscriptionItemState.Failed : _previousState, Task.Id,
+            failed ? (Retry ? Task.Id : "") : _previousTask);
+    }
+
+    private async Task<QueueRequest[]> ClaimAsync(long subscriptionId, QueueRequest[] requests)
+    {
+        var affected = await _updateItemStates(subscriptionId, requests.Select(item => item.Claim()).ToArray());
+        if (affected == requests.Length)
+            return requests;
+        if (affected == 0)
+            return [];
+
+        // A partial compare-and-swap only reports a count. All requests in a multi-item
+        // batch have fresh task IDs, so a readback identifies exactly the successful claims.
+        try
+        {
+            var subscription = (await _loadSubscriptions()).FirstOrDefault(s => s.Id == subscriptionId);
+            var claimed = subscription?.Items.Where(item => item.State == CollectionSubscriptionItemState.Queued)
+                .Select(item => (item.EntryKey, item.TaskId)).ToHashSet();
+            return [.. requests.Where(request => claimed?.Contains((request.Item.EntryKey, request.Task.Id)) == true)];
+        }
+        catch
+        {
+            await _updateItemStates(subscriptionId, requests.Select(item => item.Rollback(false)).ToArray());
+            throw;
+        }
     }
 
     private static DownloadTask? FindPreferredMatchingTask(
-        IReadOnlyList<DownloadTask> tasks,
+        IEnumerable<DownloadTask> tasks,
         string preferredTaskId,
         Func<DownloadTask, bool> predicate)
         => tasks.FirstOrDefault(task =>
@@ -625,15 +591,11 @@ public partial class CollectionUpdatesViewModel : ObservableObject, IDisposable
             or DownloadStatus.Paused
             or DownloadStatus.Scheduled;
 
-    private static void ApplyCurrentTaskSettings(
-        DownloadTask task,
-        CollectionSubscription subscription,
-        CollectionSubscriptionItem item,
-        string outputDirectory,
-        int itemIndex,
-        int itemCount,
-        string resolvedTitle)
+    private static VideoInfo? ApplyCurrentTaskSettings(DownloadTask task, CollectionSubscription subscription,
+        CollectionSubscriptionItem item, string outputDirectory, int itemCount)
     {
+        var itemIndex = item.LocalSequence > 0 ? item.LocalSequence : item.Position;
+        var resolvedTitle = item.Title.Trim();
         task.Url = item.Url;
         task.Title = string.IsNullOrWhiteSpace(resolvedTitle)
             ? ""
@@ -656,6 +618,8 @@ public partial class CollectionUpdatesViewModel : ObservableObject, IDisposable
         task.CollectionSubscriptionId = subscription.Id;
         task.CollectionEntryKey = item.EntryKey;
         task.ScheduledStartTimeUtc = null;
+        return resolvedTitle.Length == 0 ? null
+            : new VideoInfo { Url = item.Url, Title = task.Title, Platform = subscription.Platform };
     }
 
     private async Task RunOperationAsync(string failureMessage, Func<Task> operation)
@@ -677,20 +641,6 @@ public partial class CollectionUpdatesViewModel : ObservableObject, IDisposable
             IsOperating = false;
             _operationGate.Release();
         }
-    }
-
-    private void PruneSelectionStates()
-    {
-        var pendingKeys = Subscriptions
-            .SelectMany(subscription => subscription.Items
-                .Where(item => item.IsPresent
-                               && item.State is CollectionSubscriptionItemState.New
-                                   or CollectionSubscriptionItemState.Failed)
-                .Select(item => (subscription.Id, item.EntryKey)))
-            .ToHashSet();
-
-        foreach (var key in _selectionStates.Keys.Where(key => !pendingKeys.Contains(key)).ToArray())
-            _selectionStates.Remove(key);
     }
 
     private void RefreshSelectionState()
@@ -726,5 +676,11 @@ public partial class CollectionUpdatesViewModel : ObservableObject, IDisposable
     }
 
     public void Dispose()
-        => _downloadManager.TaskFinished -= OnDownloadTaskFinished;
+    {
+        _disposed = true;
+        _downloadManager.TaskFinished -= OnDownloadTaskFinished;
+        foreach (var row in PendingItems)
+            row.PropertyChanged -= OnPendingItemPropertyChanged;
+        _finished.Clear();
+    }
 }

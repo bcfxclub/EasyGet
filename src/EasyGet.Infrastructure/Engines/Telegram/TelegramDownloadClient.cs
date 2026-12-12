@@ -1,4 +1,3 @@
-using System.IO;
 using TL;
 
 namespace EasyGet.Services;
@@ -92,7 +91,9 @@ internal sealed class TelegramDownloadClient(WTelegram.Client client, TelegramDo
             IsAborted = true;
             // Cancellation and application shutdown can race. WTelegram.Dispose
             // is not idempotent, so both callers must await the same teardown.
-            return _abortTask ??= client.DisposeAsync().AsTask();
+            // IDisposable may synchronously join this task during WPF shutdown.
+            // Start teardown off the dispatcher to prevent context capture.
+            return _abortTask ??= Task.Run(() => client.DisposeAsync().AsTask());
         }
     }
 }

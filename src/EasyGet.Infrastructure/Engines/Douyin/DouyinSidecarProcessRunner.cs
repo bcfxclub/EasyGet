@@ -1,8 +1,6 @@
 using System.Diagnostics;
 using System.Globalization;
-using System.IO;
 using System.Runtime.CompilerServices;
-using System.Text;
 
 namespace EasyGet.Services;
 
@@ -21,41 +19,21 @@ internal interface IDouyinSidecarProcessRunner
         => throw new NotSupportedException("Douyin sidecar runner does not support self-test requests.");
 }
 
-internal sealed class DouyinSidecarProcessRunner : IDouyinSidecarProcessRunner
+internal sealed class DouyinSidecarProcessRunner(
+    string pythonExecutablePath = "python",
+    string? scriptPath = null) : IDouyinSidecarProcessRunner
 {
-    private readonly string _pythonExecutablePath;
-    private readonly string _scriptPath;
+    private readonly string _pythonExecutablePath = pythonExecutablePath;
+    private readonly string _scriptPath = scriptPath ?? ResolveDefaultSidecarPath(AppContext.BaseDirectory);
 
-    public DouyinSidecarProcessRunner(
-        string pythonExecutablePath = "python",
-        string? scriptPath = null)
-    {
-        _pythonExecutablePath = pythonExecutablePath;
-        _scriptPath = scriptPath ?? ResolveDefaultSidecarPath(AppContext.BaseDirectory);
-    }
+    public IAsyncEnumerable<string> RunAsync(DouyinSidecarRequest request, CancellationToken cancellationToken)
+        => RunProcessAsync(CreateProcessStartInfo(request), request.Cookie, cancellationToken);
 
-    public async IAsyncEnumerable<string> RunAsync(
-        DouyinSidecarRequest request,
-        [EnumeratorCancellation] CancellationToken cancellationToken)
-    {
-        await foreach (var line in RunProcessAsync(CreateProcessStartInfo(request), request.Cookie, cancellationToken))
-            yield return line;
-    }
+    public IAsyncEnumerable<string> RunDiscoveryAsync(DouyinSidecarDiscoveryRequest request, CancellationToken cancellationToken)
+        => RunProcessAsync(CreateDiscoveryProcessStartInfo(request), request.Cookie, cancellationToken);
 
-    public async IAsyncEnumerable<string> RunDiscoveryAsync(
-        DouyinSidecarDiscoveryRequest request,
-        [EnumeratorCancellation] CancellationToken cancellationToken)
-    {
-        await foreach (var line in RunProcessAsync(CreateDiscoveryProcessStartInfo(request), request.Cookie, cancellationToken))
-            yield return line;
-    }
-
-    public async IAsyncEnumerable<string> RunSelfTestAsync(
-        [EnumeratorCancellation] CancellationToken cancellationToken)
-    {
-        await foreach (var line in RunProcessAsync(CreateSelfTestProcessStartInfo(), cookie: "", cancellationToken))
-            yield return line;
-    }
+    public IAsyncEnumerable<string> RunSelfTestAsync(CancellationToken cancellationToken)
+        => RunProcessAsync(CreateSelfTestProcessStartInfo(), cookie: "", cancellationToken);
 
     private async IAsyncEnumerable<string> RunProcessAsync(
         ProcessStartInfo processStartInfo,
@@ -67,21 +45,27 @@ internal sealed class DouyinSidecarProcessRunner : IDouyinSidecarProcessRunner
 
         using var process = Process.Start(processStartInfo)
             ?? throw new InvalidOperationException($"Failed to start Douyin sidecar: {_pythonExecutablePath}");
-        using var cancellationRegistration = cancellationToken.Register(() => TryKill(process));
+        using var cancellationRegistration = cancellationToken.Register(() => MediaProcessRunner.TryKill(process));
+        var stderr = process.StandardError.ReadToEndAsync(cancellationToken);
+        string error;
+        try
+        {
+            while (await process.StandardOutput.ReadLineAsync(cancellationToken) is { } line)
+                yield return line;
 
-        var stderr = new StringBuilder();
-        var stderrTask = ReadLinesAsync(process.StandardError, line => stderr.AppendLine(line), cancellationToken);
-
-        while (await process.StandardOutput.ReadLineAsync(cancellationToken) is { } line)
-            yield return line;
-
-        await process.WaitForExitAsync(cancellationToken);
-        await stderrTask;
+            await process.WaitForExitAsync(cancellationToken);
+            error = await stderr;
+        }
+        finally
+        {
+            // Self-test and discovery may return on the final event before the child exits.
+            MediaProcessRunner.TryKill(process);
+        }
 
         if (process.ExitCode != 0)
         {
             var stderrText = DouyinSpecialDownloadService.RedactSensitiveText(
-                stderr.ToString().Trim(),
+                error.Trim(),
                 cookie);
             throw new InvalidOperationException(
                 !string.IsNullOrWhiteSpace(stderrText)
@@ -159,19 +143,7 @@ internal sealed class DouyinSidecarProcessRunner : IDouyinSidecarProcessRunner
     private ProcessStartInfo CreateBaseProcessStartInfo()
     {
         var runsAsExecutable = IsExecutableSidecar(_scriptPath);
-        var psi = new ProcessStartInfo
-        {
-            FileName = runsAsExecutable ? _scriptPath : _pythonExecutablePath,
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            CreateNoWindow = true,
-            StandardOutputEncoding = Encoding.UTF8,
-            StandardErrorEncoding = Encoding.UTF8
-        };
-
-        psi.Environment["PYTHONIOENCODING"] = "utf-8";
-        psi.Environment["PYTHONUTF8"] = "1";
+        var psi = MediaProcessRunner.CreateProcessStartInfo(runsAsExecutable ? _scriptPath : _pythonExecutablePath, []);
         psi.Environment.Remove(DouyinSpecialDownloadService.DouyinCookieEnvironmentVariableName);
 
         if (!runsAsExecutable)
@@ -236,37 +208,5 @@ internal sealed class DouyinSidecarProcessRunner : IDouyinSidecarProcessRunner
     {
         if (enabled)
             psi.ArgumentList.Add(name);
-    }
-
-    private static async Task ReadLinesAsync(
-        StreamReader reader,
-        Action<string> lineReceived,
-        CancellationToken cancellationToken)
-    {
-        try
-        {
-            while (await reader.ReadLineAsync(cancellationToken) is { } line)
-                lineReceived(line);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-        }
-        catch (Exception ex) when (ex is IOException or ObjectDisposedException or InvalidOperationException)
-        {
-            Debug.WriteLine($"[DouyinSidecar] stderr read failed: {ex.Message}");
-        }
-    }
-
-    private static void TryKill(Process process)
-    {
-        try
-        {
-            if (!process.HasExited)
-                process.Kill(entireProcessTree: true);
-        }
-        catch
-        {
-            // Best effort process cleanup.
-        }
     }
 }

@@ -1,4 +1,3 @@
-using System.IO;
 using EasyGet.Models;
 using EasyGet.Services.Cookies;
 
@@ -47,11 +46,12 @@ internal sealed class AgentTools : IDisposable
 
         var sources = _request.Urls.Select((url, index) => new Source(index + 1, url.Trim()))
             .DistinctBy(source => source.Url, StringComparer.Ordinal).ToArray();
+        var results = sources.Select(Describe).ToArray();
         if (_request.Command == "plan")
-            return Summarize(sources.Select(Describe).ToArray());
+            return Summarize(results);
 
         if (_request.Playlist || _request.Command == "playlist" ||
-            sources.Any(source => Describe(source).Engine is "yt-dlp" or "m3u8"))
+            results.Any(item => item.Engine == "yt-dlp" || item.Engine == "m3u8" && _request.Command == "download"))
             _status = await _session.CheckToolsAsync(false, token);
 
         if (_request.Playlist || _request.Command == "playlist")
@@ -67,13 +67,14 @@ internal sealed class AgentTools : IDisposable
             if (_request.Indices?.Any(index => index > entries.Count) == true)
                 return AgentResponse.Failed(AgentError.Invalid);
 
-            sources = ExpandPlaylist(entries).ToArray();
+            sources = [.. ExpandPlaylist(entries)];
             if (_request.Command == "playlist")
-                return Summarize(sources.Select(source => Describe(source) with
+                return Summarize([.. sources.Select(source => Describe(source) with
                 {
                     Title = SafeTitle(source.Title),
                     AttachmentCount = entries[source.Index - 1].Resources.Count
-                }).ToArray());
+                })]);
+            results = [.. sources.Select(Describe)];
         }
 
         string? output = null;
@@ -89,7 +90,6 @@ internal sealed class AgentTools : IDisposable
         }
 
         // Keep the original indices even if tasks finish out of order or a batch times out.
-        var results = sources.Select(Describe).ToArray();
         var parallelism = Math.Clamp(_config.MaxConcurrentDownloads, 1, AppConfig.MaxConcurrentDownloadLimit);
         await Parallel.ForEachAsync(Enumerable.Range(0, sources.Length),
             new ParallelOptions { MaxDegreeOfParallelism = parallelism }, async (i, _) =>
@@ -138,7 +138,8 @@ internal sealed class AgentTools : IDisposable
             _ when YangshipinUrlParser.IsYangshipinVideoUrl(source.Url) => "yangshipin",
             _ => "yt-dlp"
         };
-        var platform = engine == "yt-dlp" ? MediaPlatformResolver.Resolve(source.Url).Id : engine;
+        var platform = engine == "yt-dlp"
+            ? MediaPlatformResolver.FindByHost(new Uri(source.Url).Host)?.Id ?? "generic" : engine;
         var access = engine switch
         {
             "telegram" when !_request.Anonymous && !_request.Playlist && _request.Command != "playlist" => "telegram_session",
@@ -215,7 +216,7 @@ internal sealed class AgentTools : IDisposable
         if (item.Engine == "yt-dlp" && !_status.FfmpegFound &&
             (task.Format is "mp3" or "m4a" || task.SourceFormatSelector.EndsWith("+ba", StringComparison.Ordinal)))
             return item with { Error = AgentError.MissingTool };
-        if (info is { FileSize: > 0 } && !_preflight.Check(output, info.FileSize).CanProceed)
+        if (info is { FileSize: > 0 } && !_preflight.CheckSpace(output, info.FileSize).CanProceed)
             return item with { Error = StorageError() };
 
         try

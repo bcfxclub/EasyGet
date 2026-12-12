@@ -1,7 +1,3 @@
-using System.IO;
-using EasyGet.Models;
-using EasyGet.Services;
-
 namespace EasyGet.ViewModels;
 
 internal sealed record ConfirmedBatchItem(
@@ -29,31 +25,18 @@ internal sealed class BatchTaskFactory(
     {
         // History does not persist collection indexes, so manual appends stay unnumbered
         // instead of guessing a next index from the number of completed history rows.
-        var collectionItemIndex = preserveCollectionIndexes
-            ? item.CollectionItemIndex
-            : !appendToFolder
-                ? index + 1
-                : 0;
-        var collectionItemCount = batch is null
-            ? 0
-            : preserveCollectionIndexes
-                ? item.CollectionItemCount
-                : !appendToFolder
-                    ? itemCount
-                    : 0;
         var task = preparedTask ?? new DownloadTask();
         task.Url = item.Url;
         task.Title = item.Title.Trim();
         task.Format = format;
         task.Quality = quality;
         task.Subtitle = trackingSubscription?.Subtitle ?? "none";
-        task.OutputDirectory = outputDirectory;
-        task.BatchId = batch?.Id ?? "";
-        task.BatchName = batch?.Name ?? "";
-        task.BatchDirectory = batch?.Directory ?? "";
-        task.CollectionTitle = batch?.CollectionTitle ?? "";
-        task.CollectionItemIndex = batch is null ? 0 : collectionItemIndex;
-        task.CollectionItemCount = collectionItemCount;
+        SetDestination(task);
+        if (batch != null)
+        {
+            task.CollectionItemIndex = preserveCollectionIndexes ? item.CollectionItemIndex : appendToFolder ? 0 : index + 1;
+            task.CollectionItemCount = preserveCollectionIndexes ? item.CollectionItemCount : appendToFolder ? 0 : itemCount;
+        }
         task.CollectionSubscriptionId = trackingSubscription?.Id ?? 0;
         task.CollectionEntryKey = trackingSubscription is null
             ? ""
@@ -71,7 +54,7 @@ internal sealed class BatchTaskFactory(
         var resourceTitle = string.IsNullOrWhiteSpace(resource.Title)
             ? GetResourceFileName(resource.Url)
             : resource.Title.Trim();
-        var resourceExtension = HttpResourceDownloadService.ResolveExtension(
+        var resourceExtension = HttpResourceType.ResolveExtension(
             resource.Url,
             resource.Extension,
             resource.MimeType);
@@ -81,15 +64,11 @@ internal sealed class BatchTaskFactory(
             Title = resourceTitle,
             Format = resourceExtension,
             Quality = "best",
-            OutputDirectory = outputDirectory,
-            BatchId = batch?.Id ?? "",
-            BatchName = batch?.Name ?? "",
-            BatchDirectory = batch?.Directory ?? "",
-            CollectionTitle = batch?.CollectionTitle ?? "",
             ResourceExtension = resourceExtension,
             ResourceMimeType = resource.MimeType,
             IsNonVideoResource = true
         };
+        SetDestination(resourceTask);
         return (resourceTask, new VideoInfo
         {
             Url = resource.Url,
@@ -99,6 +78,15 @@ internal sealed class BatchTaskFactory(
             Extension = resourceExtension,
             MimeType = resource.MimeType
         });
+    }
+
+    private void SetDestination(DownloadTask task)
+    {
+        task.OutputDirectory = outputDirectory;
+        task.BatchId = batch?.Id ?? "";
+        task.BatchName = batch?.Name ?? "";
+        task.BatchDirectory = batch?.Directory ?? "";
+        task.CollectionTitle = batch?.CollectionTitle ?? "";
     }
 
     private static string GetResourceFileName(string url)

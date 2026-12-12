@@ -1,20 +1,12 @@
-using EasyGet.Models;
-
 namespace EasyGet.Services;
 
-internal sealed class ScheduledDownload : IDisposable
+internal sealed class ScheduledDownload(DownloadTask task, DateTimeOffset scheduledStartTimeUtc) : IDisposable
 {
     private static readonly TimeSpan MaximumScheduleDelay = TimeSpan.FromDays(20);
     private int _disposed;
 
-    public ScheduledDownload(DownloadTask task, DateTimeOffset scheduledStartTimeUtc)
-    {
-        Task = task;
-        ScheduledStartTimeUtc = scheduledStartTimeUtc;
-    }
-
-    public DownloadTask Task { get; }
-    public DateTimeOffset ScheduledStartTimeUtc { get; }
+    public DownloadTask Task { get; } = task;
+    public DateTimeOffset ScheduledStartTimeUtc { get; } = scheduledStartTimeUtc;
     public CancellationTokenSource Source { get; } = new();
 
     public async Task WaitUntilDueAsync()

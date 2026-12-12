@@ -2,13 +2,8 @@ using System.Collections.ObjectModel;
 using System.Collections.Specialized;
 using System.ComponentModel;
 using System.Diagnostics;
-using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows;
-using CommunityToolkit.Mvvm.ComponentModel;
-using CommunityToolkit.Mvvm.Input;
-using EasyGet.Models;
-using EasyGet.Services;
 
 namespace EasyGet.ViewModels;
 
@@ -27,10 +22,10 @@ public partial class BatchDownloadViewModel : ObservableObject
     private readonly DownloadDestinationViewModel _destination;
     private readonly Func<Task<List<DownloadHistory>>>? _loadDownloadHistoryAsync;
     private readonly Func<string?> _readClipboardText;
-    private readonly HashSet<BatchDownloadDraft> _trackedPendingItems = [];
+    private readonly HashSet<BatchDownloadDraft> _untitled = [];
+    private List<ParsedBatchInput> _parsedInput = [];
     private CancellationTokenSource? _nameResolutionCts;
     private int _inputRevision;
-    private bool _suppressDraftInvalidation;
     private bool _draftsAreExactCollectionImport;
     private string _draftCollectionTitle = "";
 
@@ -67,12 +62,15 @@ public partial class BatchDownloadViewModel : ObservableObject
         set => _destination.SelectedCollectionFolder = value;
     }
 
-    public ObservableCollection<BatchDownloadDraft> PendingItems { get; } = [];
+    public SnapshotCollection<BatchDownloadDraft> PendingItems { get; } = [];
     public ReadOnlyObservableCollection<ExistingCollectionFolder> ExistingCollectionFolders
         => _destination.ExistingCollectionFolders;
     public bool IsLoadingCollectionFolders => _destination.IsLoadingCollectionFolders;
     public bool IsBatchInputStep => !IsNameConfirmationStep;
-    public int MissingTitleCount => PendingItems.Count(item => string.IsNullOrWhiteSpace(item.Title));
+    public int MissingTitleCount
+    {
+        get { lock (_untitled) return _untitled.Count; }
+    }
     public bool CanLocateMissingTitle => CanEditPendingItems && MissingTitleCount > 0;
     public string BatchConfirmationSummary => IsResolvingNames
         ? $"正在解析名称 · 已就绪 {PendingItems.Count - MissingTitleCount}/{PendingItems.Count}"
@@ -211,10 +209,9 @@ public partial class BatchDownloadViewModel : ObservableObject
         _startProcess = startProcess;
         _readClipboardText = readClipboardText ?? ReadClipboardText;
         _queueRefresh = new CoalescedUiRefresh(FlushQueueRefresh, queueDispatcher);
-        QueueTasks.CollectionChanged += OnQueueTasksChanged;
-        PendingItems.CollectionChanged += OnPendingItemsChanged;
-        PlaylistEntries.CollectionChanged += OnPlaylistEntriesChanged;
-        SynchronizeQueueSubscriptions();
+        QueueTasks.ObserveItems(OnQueueTaskPropertyChanged, () => RequestQueueRefresh(refreshMembership: true));
+        PendingItems.ObserveItems(OnPendingItemPropertyChanged, OnPendingItemsChanged);
+        PlaylistEntries.ObserveItems(OnPlaylistEntryPropertyChanged, RefreshPlaylistPreview);
         RefreshQueueState();
     }
 
@@ -225,10 +222,7 @@ public partial class BatchDownloadViewModel : ObservableObject
             await CollectionUpdatesVM.InitializeAsync();
     }
 
-    public void RefreshRuntimeConfigDisplay()
-    {
-        _destination.RefreshFromConfiguration();
-    }
+    public void RefreshRuntimeConfigDisplay() => _destination.RefreshFromConfiguration();
 
     [RelayCommand(CanExecute = nameof(CanEditDestination))]
     private Task BrowseDirectory() => _destination.BrowseAsync();
@@ -268,29 +262,28 @@ public partial class BatchDownloadViewModel : ObservableObject
         }
     }
 
-    private void OnPendingItemsChanged(object? sender, NotifyCollectionChangedEventArgs e)
+    private void OnPendingItemsChanged()
     {
-        if (e.Action == NotifyCollectionChangedAction.Reset)
+        lock (_untitled)
         {
-            foreach (var item in _trackedPendingItems)
-                item.PropertyChanged -= OnPendingItemPropertyChanged;
-            _trackedPendingItems.Clear();
+            _untitled.Clear();
+            foreach (var item in PendingItems)
+                if (string.IsNullOrWhiteSpace(item.Title))
+                    _untitled.Add(item);
         }
-        if (e.OldItems is not null)
-            foreach (BatchDownloadDraft item in e.OldItems)
-                if (_trackedPendingItems.Remove(item))
-                    item.PropertyChanged -= OnPendingItemPropertyChanged;
-        if (e.NewItems is not null)
-            foreach (BatchDownloadDraft item in e.NewItems)
-                if (_trackedPendingItems.Add(item))
-                    item.PropertyChanged += OnPendingItemPropertyChanged;
         if (IsNameConfirmationStep)
             RefreshNameSummary();
     }
 
     private void OnPendingItemPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (e.PropertyName == nameof(BatchDownloadDraft.Title))
+        if (sender is not BatchDownloadDraft item || e.PropertyName != nameof(BatchDownloadDraft.Title))
+            return;
+        // Multiple resolver workers can finish together when no UI context is installed.
+        bool changed;
+        lock (_untitled)
+            changed = string.IsNullOrWhiteSpace(item.Title) ? _untitled.Add(item) : _untitled.Remove(item);
+        if (changed)
             RefreshNameSummary();
     }
 
@@ -304,18 +297,26 @@ public partial class BatchDownloadViewModel : ObservableObject
     partial void OnUrlsTextChanged(string value)
     {
         _inputRevision++;
-        if (!_suppressDraftInvalidation && IsNameConfirmationStep)
+        if (IsNameConfirmationStep)
             ResetNameConfirmation();
 
         if (!_updatingPlaylistSelection && PlaylistEntries.Count > 0)
             ClearPlaylistPreview();
 
-        LinkCount = BatchInputParser.Parse(value, out var summary).Count;
-        InputSummary = summary;
+        if (!_updatingPlaylistSelection)
+        {
+            _parsedInput = BatchInputParser.Parse(value, out var summary);
+            InputSummary = summary;
+        }
+        LinkCount = _parsedInput.Count;
         ResolveBatchNamesCommand.NotifyCanExecuteChanged();
     }
 
-    partial void OnIsDownloadingChanged(bool value)
+    partial void OnIsDownloadingChanged(bool value) => RefreshBatchActions();
+    partial void OnIsResolvingNamesChanged(bool value) => RefreshBatchActions();
+    partial void OnIsNameConfirmationStepChanged(bool value) => RefreshBatchActions();
+
+    private void RefreshBatchActions()
     {
         OnPropertyChanged(nameof(CanLocateMissingTitle));
         OnPropertyChanged(nameof(CanEditPlaylistPreview));
@@ -325,28 +326,6 @@ public partial class BatchDownloadViewModel : ObservableObject
         RemovePendingItemCommand.NotifyCanExecuteChanged();
         ImportPlaylistCommand.NotifyCanExecuteChanged();
         NotifyDestinationCommandsCanExecuteChanged();
-    }
-
-    partial void OnIsResolvingNamesChanged(bool value)
-    {
-        OnPropertyChanged(nameof(CanLocateMissingTitle));
-        ResolveBatchNamesCommand.NotifyCanExecuteChanged();
-        StartBatchDownloadCommand.NotifyCanExecuteChanged();
-        EditBatchInputCommand.NotifyCanExecuteChanged();
-        RemovePendingItemCommand.NotifyCanExecuteChanged();
-        ImportPlaylistCommand.NotifyCanExecuteChanged();
-        NotifyDestinationCommandsCanExecuteChanged();
-    }
-
-    partial void OnIsNameConfirmationStepChanged(bool value)
-    {
-        OnPropertyChanged(nameof(CanLocateMissingTitle));
-        OnPropertyChanged(nameof(CanEditPlaylistPreview));
-        ResolveBatchNamesCommand.NotifyCanExecuteChanged();
-        StartBatchDownloadCommand.NotifyCanExecuteChanged();
-        EditBatchInputCommand.NotifyCanExecuteChanged();
-        RemovePendingItemCommand.NotifyCanExecuteChanged();
-        ImportPlaylistCommand.NotifyCanExecuteChanged();
     }
 
     private void NotifyDestinationCommandsCanExecuteChanged()
@@ -383,21 +362,15 @@ public partial class BatchDownloadViewModel : ObservableObject
             return;
 
         var inputRevision = _inputRevision;
-        var parsedItems = BatchInputParser.Parse(UrlsText, out _);
-        var parsedUrls = parsedItems.Select(item => item.Url).ToList();
-        var isExactCollectionImport = _pendingCollectionUrls.Count > 0
-                                      && parsedUrls.Count == parsedUrls
-                                          .Distinct(StringComparer.Ordinal)
-                                          .Count()
-                                      && parsedUrls.All(url => _pendingCollectionUrls.Contains(
-                                          url,
-                                          StringComparer.Ordinal));
+        var parsedItems = _parsedInput;
+        var isExactCollectionImport = _collectionByUrl.Count != 0
+            && parsedItems.All(item => _collectionByUrl.ContainsKey(item.Url));
         var knownUrls = new HashSet<string>(
             _downloadManager.Tasks.Select(task => task.Url),
             StringComparer.Ordinal);
         var validItems = isExactCollectionImport && TrackCollectionUpdates
             ? parsedItems
-            : parsedItems.Where(item => knownUrls.Add(item.Url)).ToList();
+            : [.. parsedItems.Where(item => knownUrls.Add(item.Url))];
         if (validItems.Count == 0)
         {
             RequestShowNotification?.Invoke("没有新增任务：这些链接已经在下载队列中", false);
@@ -408,33 +381,13 @@ public partial class BatchDownloadViewModel : ObservableObject
         _draftsAreExactCollectionImport = isExactCollectionImport;
         _draftCollectionTitle = isExactCollectionImport ? _pendingCollectionTitle : "";
 
-        foreach (var item in validItems)
+        PendingItems.ReplaceWith(validItems.Select(item =>
         {
-            var collectionItemIndex = isExactCollectionImport
-                ? PlaylistEntries.FirstOrDefault(entry => string.Equals(
-                    entry.Url,
-                    item.Url,
-                    StringComparison.Ordinal))?.OriginalIndex
-                  ?? (_pendingCollectionUrls.FindIndex(url => string.Equals(
-                      url,
-                      item.Url,
-                      StringComparison.Ordinal)) + 1)
-                : 0;
-            var playlistEntry = isExactCollectionImport
-                ? PlaylistEntries.FirstOrDefault(entry => string.Equals(
-                    entry.Url,
-                    item.Url,
-                    StringComparison.Ordinal))
-                : null;
-            PendingItems.Add(new BatchDownloadDraft(
-                item.Url,
-                item.Title,
-                item.HasProvidedTitle,
-                collectionItemIndex,
-                isExactCollectionImport ? _pendingCollectionUrls.Count : 0,
-                playlistEntry?.StableKey ?? "",
-                playlistEntry?.Resources));
-        }
+            var entry = isExactCollectionImport ? _collectionByUrl[item.Url] : null;
+            return new BatchDownloadDraft(item.Url, item.Title, item.HasProvidedTitle,
+                entry?.OriginalIndex ?? 0, entry is null ? 0 : _collectionByUrl.Count,
+                entry?.StableKey ?? "", entry?.Resources);
+        }));
 
         IsNameConfirmationStep = true;
         IsResolvingNames = true;
@@ -447,7 +400,7 @@ public partial class BatchDownloadViewModel : ObservableObject
             if (inputRevision != _inputRevision || !IsNameConfirmationStep)
                 return;
 
-            var unresolvedCount = PendingItems.Count(item => string.IsNullOrWhiteSpace(item.Title));
+            var unresolvedCount = MissingTitleCount;
             if (unresolvedCount > 0)
             {
                 RequestShowNotification?.Invoke(

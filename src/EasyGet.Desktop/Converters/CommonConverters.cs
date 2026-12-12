@@ -2,9 +2,7 @@ using System.Globalization;
 using System.Windows;
 using System.Windows.Data;
 using System.Windows.Media;
-using EasyGet.Models;
 using Color = System.Windows.Media.Color;
-using Brushes = System.Windows.Media.Brushes;
 
 namespace EasyGet.Converters;
 
@@ -26,10 +24,10 @@ public class InverseBooleanConverter : IValueConverter
 public class BoolToVisibilityConverter : IValueConverter
 {
     public object Convert(object value, Type targetType, object parameter, CultureInfo culture)
-        => value is true ? Visibility.Visible : Visibility.Collapsed;
+        => (value is true) != (parameter is "Invert") ? Visibility.Visible : Visibility.Collapsed;
 
     public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture)
-        => value is Visibility.Visible;
+        => (value is Visibility.Visible) != (parameter is "Invert");
 }
 
 /// <summary>
@@ -45,23 +43,15 @@ public class StatusToColorConverter : IValueConverter
     private static readonly Brush FallbackBrush = ConverterBrushFactory.Create(0xFF, 0xFF, 0xFF);
 
     public object Convert(object value, Type targetType, object parameter, CultureInfo culture)
-    {
-        if (value is DownloadStatus status)
+        => value switch
         {
-            return status switch
-            {
-                DownloadStatus.Completed => CompletedBrush,
-                DownloadStatus.Downloading => DownloadingBrush,
-                DownloadStatus.Failed => FailedBrush,
-                DownloadStatus.Waiting => MutedBrush,
-                DownloadStatus.Scheduled => DefaultBrush,
-                DownloadStatus.Cancelled => MutedBrush,
-                _ => DefaultBrush
-            };
-        }
-
-        return FallbackBrush;
-    }
+            DownloadStatus.Completed => CompletedBrush,
+            DownloadStatus.Downloading => DownloadingBrush,
+            DownloadStatus.Failed => FailedBrush,
+            DownloadStatus.Waiting or DownloadStatus.Cancelled => MutedBrush,
+            DownloadStatus => DefaultBrush,
+            _ => FallbackBrush
+        };
 
     public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture)
         => throw new NotImplementedException();
@@ -72,22 +62,19 @@ public class StatusToColorConverter : IValueConverter
 /// </summary>
 public class StatusToTextConverter : IValueConverter
 {
-    public object Convert(object value, Type targetType, object parameter, CultureInfo culture)
+    public object Convert(object value, Type targetType, object parameter, CultureInfo culture) => value is DownloadStatus status ? status switch
     {
-        return value is DownloadStatus status ? status switch
-        {
-            DownloadStatus.Waiting => "等待中",
-            DownloadStatus.Resolving => "解析中",
-            DownloadStatus.Downloading => "下载中",
-            DownloadStatus.Merging => "合并中",
-            DownloadStatus.Completed => "已完成",
-            DownloadStatus.Failed => "失败",
-            DownloadStatus.Cancelled => "已取消",
-            DownloadStatus.Paused => "已暂停",
-            DownloadStatus.Scheduled => "计划下载",
-            _ => ""
-        } : "";
-    }
+        DownloadStatus.Waiting => "等待中",
+        DownloadStatus.Resolving => "解析中",
+        DownloadStatus.Downloading => "下载中",
+        DownloadStatus.Merging => "合并中",
+        DownloadStatus.Completed => "已完成",
+        DownloadStatus.Failed => "失败",
+        DownloadStatus.Cancelled => "已取消",
+        DownloadStatus.Paused => "已暂停",
+        DownloadStatus.Scheduled => "计划下载",
+        _ => ""
+    } : "";
 
     public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture)
         => throw new NotImplementedException();
@@ -121,30 +108,9 @@ public class PlatformToColorConverter : IValueConverter
             ["kuaishou"] = KuaishouBrush
         };
 
-    public object Convert(object value, Type targetType, object parameter, CultureInfo culture)
-    {
-        return value is string platform && PlatformBrushes.TryGetValue(platform, out var brush)
+    public object Convert(object value, Type targetType, object parameter, CultureInfo culture) => value is string platform && PlatformBrushes.TryGetValue(platform, out var brush)
             ? brush
             : DefaultPlatformBrush;
-    }
-
-    public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture)
-        => throw new NotImplementedException();
-}
-
-/// <summary>
-/// Cookie 内容 → 状态文本转换器
-/// </summary>
-public class CookieStatusConverter : IValueConverter
-{
-    public object Convert(object value, Type targetType, object parameter, CultureInfo culture)
-    {
-        var content = value as string ?? "";
-        if (string.IsNullOrWhiteSpace(content)) return "未配置 Cookie";
-        var count = content.Split(';', StringSplitOptions.RemoveEmptyEntries)
-                           .Count(p => p.Contains('='));
-        return $"已配置 {count} 个 Cookie 项";
-    }
 
     public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture)
         => throw new NotImplementedException();
@@ -156,23 +122,8 @@ public class CookieStatusConverter : IValueConverter
 public class StringToVisibilityConverter : IValueConverter
 {
     public object Convert(object value, Type targetType, object parameter, CultureInfo culture)
-        => string.IsNullOrWhiteSpace(value as string) ? Visibility.Collapsed : Visibility.Visible;
-
-    public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture)
-        => throw new NotImplementedException();
-}
-
-/// <summary>
-/// HTTP(S) URL -> true; other values -> false.
-/// </summary>
-public class HttpUrlToBooleanConverter : IValueConverter
-{
-    public object Convert(object value, Type targetType, object parameter, CultureInfo culture)
-    {
-        return value is string url
-            && Uri.TryCreate(url, UriKind.Absolute, out var uri)
-            && (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps);
-    }
+        => string.IsNullOrWhiteSpace(value as string) == (parameter is "Empty")
+            ? Visibility.Visible : Visibility.Collapsed;
 
     public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture)
         => throw new NotImplementedException();
@@ -196,37 +147,6 @@ public class IntToBoolConverter : IValueConverter
             return target;
         return System.Windows.Data.Binding.DoNothing;
     }
-}
-
-/// <summary>
-/// 导航索引 → 选中状态颜色
-/// </summary>
-public class NavIndexToBackgroundConverter : IMultiValueConverter
-{
-    public object Convert(object[] values, Type targetType, object parameter, CultureInfo culture)
-    {
-        if (values.Length == 2 && values[0] is int selected && parameter is string indexStr && int.TryParse(indexStr, out int index))
-        {
-            if (selected == index)
-                return new SolidColorBrush(Color.FromArgb(0x20, 0x89, 0xB4, 0xFA)); // bg-hover with accent tint
-        }
-        return Brushes.Transparent;
-    }
-
-    public object[] ConvertBack(object value, Type[] targetTypes, object parameter, CultureInfo culture)
-        => throw new NotImplementedException();
-}
-
-/// <summary>
-/// 文件存在 → 透明度转换器（不存在时变灰）
-/// </summary>
-public class FileExistsToOpacityConverter : IValueConverter
-{
-    public object Convert(object value, Type targetType, object parameter, CultureInfo culture)
-        => value is true ? 1.0 : 0.4;
-
-    public object ConvertBack(object value, Type targetType, object parameter, CultureInfo culture)
-        => throw new NotImplementedException();
 }
 
 /// <summary>

@@ -1,123 +1,68 @@
 using System.Diagnostics;
-using EasyGet.Models;
-using EasyGet.Services;
 
 namespace EasyGet.ViewModels;
 
 /// <summary>The collection title is captured once so changing the active draft cannot rename prior work.</summary>
 internal sealed class BatchNameResolver(IVideoInfoProvider videoInfoProvider, string? collectionTitle)
 {
-    private const int MetadataResolutionConcurrency = 4;
-    private const int MetadataRetryConcurrency = 1;
-    private static readonly TimeSpan MetadataRetryDelay = TimeSpan.FromMilliseconds(500);
+    private const string MissingTitle = "自动重试后仍未解析名称，请手动输入后继续";
 
-    internal async Task ResolveAsync(
-        IReadOnlyCollection<BatchDownloadDraft> drafts,
-        CancellationToken cancellationToken)
+    internal async Task ResolveAsync(IReadOnlyList<BatchDownloadDraft> drafts, CancellationToken token)
     {
-        await ResolvePendingNamesAttemptAsync(
-            drafts,
-            MetadataResolutionConcurrency,
-            reportFailures: false,
-            cancellationToken);
-
-        var retryDrafts = drafts
-            .Where(draft => !draft.HasProvidedTitle && string.IsNullOrWhiteSpace(draft.Title))
-            .ToArray();
-        if (retryDrafts.Length == 0)
+        // Use a fixed number of workers instead of allocating a waiting task for every link.
+        var index = -1;
+        await Task.WhenAll(Enumerable.Range(0, Math.Min(4, drafts.Count)).Select(_ => WorkerAsync()));
+        var retry = drafts.Where(d => !d.HasProvidedTitle && string.IsNullOrWhiteSpace(d.Title)).ToArray();
+        if (retry.Length == 0)
             return;
+        await Task.Delay(TimeSpan.FromMilliseconds(500), token);
+        foreach (var draft in retry)
+            await ResolveOneAsync(draft, true, token);
 
-        await Task.Delay(MetadataRetryDelay, cancellationToken);
-        await ResolvePendingNamesAttemptAsync(
-            retryDrafts,
-            MetadataRetryConcurrency,
-            reportFailures: true,
-            cancellationToken);
-    }
-
-    private async Task ResolvePendingNamesAttemptAsync(
-        IReadOnlyCollection<BatchDownloadDraft> drafts,
-        int maxConcurrency,
-        bool reportFailures,
-        CancellationToken cancellationToken)
-    {
-        using var gate = new SemaphoreSlim(maxConcurrency, maxConcurrency);
-        var resolutions = drafts.Select(async draft =>
+        async Task WorkerAsync()
         {
-            if (draft.HasProvidedTitle)
+            int next;
+            while ((next = Interlocked.Increment(ref index)) < drafts.Count)
             {
-                if (!string.IsNullOrWhiteSpace(collectionTitle))
-                {
-                    draft.Title = CollectionNamingService.BuildItemTitle(
-                        draft.Title,
-                        collectionTitle,
-                        draft.CollectionItemIndex,
-                        draft.CollectionItemCount);
-                }
-
-                draft.ResolvedInfo = DownloadRouteResolver.TryCreateLocalVideoInfo(
-                    draft.Url,
-                    out var localInfo)
-                        ? localInfo
-                        : new VideoInfo { Url = draft.Url, Title = draft.Title.Trim() };
-                return;
-            }
-
-            await gate.WaitAsync(cancellationToken);
-            draft.IsResolving = true;
-            try
-            {
-                var info = await videoInfoProvider.GetVideoInfoAsync(draft.Url, cancellationToken);
-                cancellationToken.ThrowIfCancellationRequested();
-                draft.ResolvedInfo = info;
-                if (info is null)
-                {
-                    if (reportFailures)
-                        draft.ResolutionMessage = "自动重试后仍未解析名称，请手动输入后继续";
-                    return;
-                }
-
+                token.ThrowIfCancellationRequested();
+                var draft = drafts[next];
                 if (!draft.HasProvidedTitle)
                 {
-                    var resolvedTitle = info.Title?.Trim() ?? "";
-                    draft.Title = !string.IsNullOrWhiteSpace(collectionTitle)
-                            ? CollectionNamingService.BuildItemTitle(
-                                resolvedTitle,
-                                collectionTitle,
-                                draft.CollectionItemIndex,
-                                draft.CollectionItemCount)
-                            : resolvedTitle;
+                    await ResolveOneAsync(draft, false, token);
+                    continue;
                 }
+                draft.Title = FormatTitle(draft, draft.Title);
+                draft.ResolvedInfo = DownloadRouteResolver.TryCreateLocalVideoInfo(draft.Url, out var info)
+                    ? info : new VideoInfo { Url = draft.Url, Title = draft.Title.Trim() };
+            }
+        }
+    }
 
-                if (string.IsNullOrWhiteSpace(draft.Title))
-                {
-                    if (reportFailures)
-                        draft.ResolutionMessage = "自动重试后仍未解析名称，请手动输入后继续";
-                }
-                else
-                {
-                    draft.ResolutionMessage = "";
-                }
-            }
-            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                Debug.WriteLine($"[BatchNameResolver] Name resolution failed ({ex.GetType().Name})");
-                if (reportFailures)
-                    draft.ResolutionMessage = ex is VideoInfoFetchException
-                        ? $"解析失败: {ex.Message}"
-                        : "自动重试后仍未解析名称，请手动输入后继续";
-            }
-            finally
-            {
-                draft.IsResolving = false;
-                gate.Release();
-            }
-        });
+    private string FormatTitle(BatchDownloadDraft draft, string title)
+        => string.IsNullOrWhiteSpace(collectionTitle) || string.IsNullOrWhiteSpace(title)
+            ? title : CollectionNamingService.BuildItemTitle(title, collectionTitle,
+                draft.CollectionItemIndex, draft.CollectionItemCount);
 
-        await Task.WhenAll(resolutions);
+    private async Task ResolveOneAsync(BatchDownloadDraft draft, bool retry, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        draft.IsResolving = true;
+        try
+        {
+            var info = await videoInfoProvider.GetVideoInfoAsync(draft.Url, token);
+            token.ThrowIfCancellationRequested();
+            draft.ResolvedInfo = info;
+            if (info != null)
+                draft.Title = FormatTitle(draft, info.Title?.Trim() ?? "");
+            if (retry && string.IsNullOrWhiteSpace(draft.Title))
+                draft.ResolutionMessage = MissingTitle;
+        }
+        catch (Exception ex) when (!token.IsCancellationRequested)
+        {
+            Debug.WriteLine($"[BatchNameResolver] Name resolution failed ({ex.GetType().Name})");
+            if (retry)
+                draft.ResolutionMessage = ex is MediaMetadataException ? $"解析失败: {ex.Message}" : MissingTitle;
+        }
+        finally { draft.IsResolving = false; }
     }
 }

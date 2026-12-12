@@ -385,17 +385,35 @@ public class ThemeStyleTests
     {
         var document = XDocument.Load(GetThemePath("Generic.xaml"));
         XNamespace x = "http://schemas.microsoft.com/winfx/2006/xaml";
+        var template = FindButtonTemplate(document, x, styleKey);
+        var press = Assert.Single(template.Descendants(), node => node.Attribute("Property")?.Value == "IsPressed");
+        foreach (var action in new[] { "Trigger.EnterActions", "Trigger.ExitActions" })
+        {
+            var start = press.Elements().Single(node => node.Name.LocalName == action)
+                .Elements().Single(node => node.Name.LocalName == "BeginStoryboard");
+            var storyboard = document.Root!.Elements().Single(node => node.Name.LocalName == "Storyboard"
+                && $"{{StaticResource {node.Attribute(x + "Key")?.Value}}}" == start.Attribute("Storyboard")?.Value);
+            var animations = storyboard.Elements().ToList();
+            Assert.Equal(["ScaleX", "ScaleY"], animations.Select(node => node.Attribute("Storyboard.TargetProperty")?.Value));
+            foreach (var animation in animations)
+            {
+                Assert.Equal("{StaticResource MotionEaseOut}", animation.Attribute("EasingFunction")?.Value);
+                Assert.Contains(template.Descendants(), node => node.Name.LocalName == "ScaleTransform"
+                    && node.Attribute(x + "Name")?.Value == animation.Attribute("Storyboard.TargetName")!.Value);
+            }
+        }
+    }
 
-        var style = document
-            .Descendants()
-            .FirstOrDefault(element =>
-                element.Name.LocalName == "Style"
-                && element.Attribute(x + "Key")?.Value == styleKey);
-
-        Assert.NotNull(style);
-        Assert.Contains(style!.Descendants(), element => element.Name.LocalName == "Storyboard");
-        Assert.Contains(style.Descendants().Attributes("EasingFunction"), attribute =>
-            attribute.Value.Contains("MotionEaseOut", StringComparison.Ordinal));
+    private static XElement FindButtonTemplate(XDocument document, XNamespace x, string key)
+    {
+        var style = FindStyle(document, x, key);
+        if (key == "AccentButton")
+        {
+            Assert.Equal("{StaticResource SurfaceButton}", style.Attribute("BasedOn")?.Value);
+            Assert.DoesNotContain(style.Elements(), node => node.Attribute("Property")?.Value == "Template");
+            style = FindStyle(document, x, "SurfaceButton");
+        }
+        return Assert.Single(style.Descendants(), node => node.Name.LocalName == "ControlTemplate");
     }
 
     [Theory]
@@ -468,15 +486,7 @@ public class ThemeStyleTests
         var document = XDocument.Load(GetThemePath("Generic.xaml"));
         XNamespace x = "http://schemas.microsoft.com/winfx/2006/xaml";
 
-        var style = document
-            .Descendants()
-            .FirstOrDefault(element =>
-                element.Name.LocalName == "Style"
-                && element.Attribute(x + "Key")?.Value == styleKey);
-
-        Assert.NotNull(style);
-
-        var disabledTrigger = style!
+        var disabledTrigger = FindButtonTemplate(document, x, styleKey)
             .Descendants()
             .FirstOrDefault(element =>
                 element.Name.LocalName == "Trigger"
