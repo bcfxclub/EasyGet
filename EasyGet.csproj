@@ -2,6 +2,7 @@
 
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
+    <StartupObject>EasyGet.Program</StartupObject>
     <TargetFramework>net8.0-windows</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
@@ -14,7 +15,10 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <SatelliteResourceLanguages>zh-Hans</SatelliteResourceLanguages>
-    <DefaultItemExcludes>$(DefaultItemExcludes);test_*/**</DefaultItemExcludes>
+    <!-- Only desktop sources belong in the host. Keep the root entry point used by the installer. -->
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <EnableDefaultApplicationDefinition>false</EnableDefaultApplicationDefinition>
+    <EnableDefaultPageItems>false</EnableDefaultPageItems>
   </PropertyGroup>
 
   <PropertyGroup Condition="'$(Configuration)' == 'Release'">
@@ -25,25 +29,22 @@
 
   <ItemGroup>
     <PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.2" />
-    <PackageReference Include="Microsoft.Data.Sqlite" Version="8.0.27" />
     <PackageReference Include="Microsoft.Extensions.DependencyInjection" Version="8.0.1" />
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4078.44" />
-    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0" />
-    <PackageReference Include="WTelegramClient" Version="4.4.6" />
+    <ProjectReference Include="src\EasyGet.Core\EasyGet.Core.csproj" />
+    <ProjectReference Include="src\EasyGet.Application\EasyGet.Application.csproj" />
+    <ProjectReference Include="src\EasyGet.Infrastructure\EasyGet.Infrastructure.csproj" />
+    <ProjectReference Include="agent\src\EasyGet.Agent\EasyGet.Agent.csproj" />
   </ItemGroup>
 
   <ItemGroup>
-    <None Remove="Assets\app.png" />
+    <ApplicationDefinition Include="src\EasyGet.Desktop\App.xaml" Link="App.xaml" />
+    <Page Include="src\EasyGet.Desktop\**\*.xaml" Exclude="src\EasyGet.Desktop\App.xaml"
+          Link="%(RecursiveDir)%(Filename)%(Extension)" />
+    <Compile Include="src\EasyGet.Desktop\**\*.cs" />
+    <EmbeddedResource Include="Resources\PlatformIcons.resx" />
     <Resource Include="Assets\app.png" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <Compile Remove="EasyGet.Tests\**\*.cs" />
-    <Compile Remove="handoff\**\*.cs" />
-    <EmbeddedResource Remove="EasyGet.Tests\**\*" />
-    <EmbeddedResource Remove="handoff\**\*" />
-    <None Remove="EasyGet.Tests\**\*" />
-    <None Remove="handoff\**\*" />
+    <InternalsVisibleTo Include="EasyGet.Tests" />
   </ItemGroup>
 
 </Project>

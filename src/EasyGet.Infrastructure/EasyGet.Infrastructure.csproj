@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0-windows</TargetFramework>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\EasyGet.Core\EasyGet.Core.csproj" />
+    <ProjectReference Include="..\EasyGet.Application\EasyGet.Application.csproj" />
+    <PackageReference Include="Microsoft.Data.Sqlite" Version="8.0.27" />
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="8.0.0" />
+    <PackageReference Include="WTelegramClient" Version="4.4.6" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="EasyGet" />
+    <InternalsVisibleTo Include="easyget-agent" />
+  </ItemGroup>
+</Project>

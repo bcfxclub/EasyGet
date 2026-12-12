@@ -1,0 +1,8 @@
+<Project>
+  <PropertyGroup>
+    <!-- Exported source carries the same shared projects under shared/. -->
+    <EngineRoot Condition="Exists('$(MSBuildThisFileDirectory)..\shared\Directory.Build.props')">$(MSBuildThisFileDirectory)..\shared</EngineRoot>
+    <EngineRoot Condition="'$(EngineRoot)' == ''">$(MSBuildThisFileDirectory)..\..\src</EngineRoot>
+  </PropertyGroup>
+  <Import Project="$(EngineRoot)\Directory.Build.props" />
+</Project>

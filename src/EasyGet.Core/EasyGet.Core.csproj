@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.2" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="EasyGet.Application" />
+    <InternalsVisibleTo Include="EasyGet.Infrastructure" />
+    <InternalsVisibleTo Include="EasyGet.Agent" />
+    <InternalsVisibleTo Include="EasyGet" />
+  </ItemGroup>
+</Project>

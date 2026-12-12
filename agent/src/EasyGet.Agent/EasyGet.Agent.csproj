@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <ProjectReference Include="$(EngineRoot)\EasyGet.Core\EasyGet.Core.csproj" />
+    <ProjectReference Include="$(EngineRoot)\EasyGet.Application\EasyGet.Application.csproj" />
+  </ItemGroup>
+</Project>

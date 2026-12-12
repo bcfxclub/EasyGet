@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <ProjectReference Include="..\EasyGet.Core\EasyGet.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="EasyGet.Infrastructure" />
+    <InternalsVisibleTo Include="EasyGet.Agent" />
+    <InternalsVisibleTo Include="EasyGet" />
+  </ItemGroup>
+</Project>

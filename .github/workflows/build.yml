@@ -54,3 +54,16 @@ jobs:
           path: |
             artifacts/publish/Release/EasyGet-Setup-*.exe
             artifacts/publish/Release/EasyGet-win-x64-Release.zip
+
+      - name: Check standalone Agent without the desktop host
+        shell: pwsh
+        run: |
+          $env:EASYGET_AGENT_EXE = (Resolve-Path 'artifacts/publish/Release/win-x64/agent/runtime/easyget-agent.exe').Path
+          python -B agent/tests/test-agent.py AgentProtocol
+
+      - name: Upload standalone Agent
+        uses: actions/upload-artifact@v4
+        with:
+          name: EasyGet-Agent-win-x64
+          path: artifacts/publish/Release/win-x64/agent/
+          if-no-files-found: error

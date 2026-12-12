@@ -170,19 +170,35 @@ if ($exeInfo.Length -le 0) {
     throw "Publish smoke check failed: EasyGet.exe is empty."
 }
 
-$requiredWebView2Files = @(
+$requiredRuntimeFiles = @(
+    "EasyGet.Core.dll",
+    "EasyGet.Application.dll",
+    "EasyGet.Infrastructure.dll",
+    "EasyGet.Agent.dll",
     "Microsoft.Web.WebView2.Core.dll",
     "Microsoft.Web.WebView2.Wpf.dll",
     "WebView2Loader.dll"
 )
-foreach ($fileName in $requiredWebView2Files) {
+foreach ($fileName in $requiredRuntimeFiles) {
     $filePath = Join-Path $publishDir $fileName
     if (-not (Test-Path -LiteralPath $filePath -PathType Leaf)) {
-        throw "Publish smoke check failed: required WebView2 asset was not found: $fileName"
+        throw "Publish smoke check failed: required runtime asset was not found: $fileName"
     }
     if ((Get-Item -LiteralPath $filePath).Length -le 0) {
-        throw "Publish smoke check failed: required WebView2 asset is empty: $fileName"
+        throw "Publish smoke check failed: required runtime asset is empty: $fileName"
     }
+}
+
+# A user can copy the entire agent folder to a machine without the desktop installation.
+$agentDirectory = Join-Path $publishDir "agent"
+& (Join-Path $repoRoot "agent/publish.ps1") -OutputDirectory $agentDirectory -Runtime $Runtime -Configuration $Configuration
+Assert-NativeCommandSucceeded "publish standalone agent"
+$agentFiles = @(Get-ChildItem -LiteralPath $agentDirectory -File -Recurse | ForEach-Object {
+    $_.FullName.Substring($publishDir.TrimEnd('\', '/').Length + 1).Replace('\', '/')
+})
+if ($agentFiles -notcontains "agent/runtime/easyget-agent.exe" -or
+    $agentFiles -notcontains "agent/skills/easyget-download/SKILL.md") {
+    throw "Standalone Agent runtime or Skill was not staged."
 }
 
 Write-Host "[EasyGet] Smoke check passed: $exePath"
@@ -760,7 +776,12 @@ else {
         throw "Douyin sidecar build script was not found at $sidecarBuildScriptPath"
     }
 
-    $sidecarOutputRoot = Join-Path $repoRoot "artifacts\sidecar"
+    # Keep an isolated preview build from cleaning the default staging directory.
+    $sidecarOutputRoot = if ($PSBoundParameters.ContainsKey("OutputRoot")) {
+        Join-Path $OutputRoot "sidecar"
+    } else {
+        Join-Path $repoRoot "artifacts\sidecar"
+    }
     $sidecarBuildArgs = @{
         Configuration = $Configuration
         Runtime = $Runtime
@@ -858,6 +879,18 @@ function Test-PortableZipContent {
         $rootExe = $entries | Where-Object { $_.FullName -eq "EasyGet.exe" } | Select-Object -First 1
         if (-not $rootExe) {
             throw "Portable zip smoke check failed: EasyGet.exe was not found at the zip root."
+        }
+
+        foreach ($requiredFile in $requiredRuntimeFiles) {
+            if (-not ($entries | Where-Object { $_.FullName -eq $requiredFile -and $_.Length -gt 0 })) {
+                throw "Portable zip smoke check failed: missing runtime file $requiredFile."
+            }
+        }
+
+        foreach ($agentFile in $agentFiles) {
+            if (-not ($entries | Where-Object { $_.FullName.Replace('\', '/') -eq $agentFile -and $_.Length -gt 0 })) {
+                throw "Portable zip smoke check failed: missing agent skill file $agentFile."
+            }
         }
 
         foreach ($pattern in $blockedZipEntryPatterns) {

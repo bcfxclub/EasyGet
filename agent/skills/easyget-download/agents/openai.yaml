@@ -1,0 +1,4 @@
+interface:
+  display_name: "EasyGet 下载"
+  short_description: "用独立的 EasyGet Agent 解析媒体、下载单条或批量资源并核对文件"
+  default_prompt: "用 $easyget-download 下载我提供的媒体链接，并列出实际保存的文件。"

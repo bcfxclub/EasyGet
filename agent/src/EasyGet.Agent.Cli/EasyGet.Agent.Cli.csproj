@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <AssemblyName>easyget-agent</AssemblyName>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <RootNamespace>EasyGet.Agent.Cli</RootNamespace>
+    <PublishTrimmed>false</PublishTrimmed>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\EasyGet.Agent\EasyGet.Agent.csproj" />
+    <ProjectReference Include="$(EngineRoot)\EasyGet.Infrastructure\EasyGet.Infrastructure.csproj" />
+  </ItemGroup>
+</Project>

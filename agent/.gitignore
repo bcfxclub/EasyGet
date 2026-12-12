@@ -1,0 +1,21 @@
+# Local builds, exported shared sources and agent-specific state
+/bin/
+/obj/
+**/bin/
+**/obj/
+/runtime/
+/artifacts/
+.venv/
+__pycache__/
+*.py[cod]
+*.session
+*.session-journal
+*.log
+.env
+/config.json
+/config.backup.json
+/manual-cookies/
+/cookie-health.json
+/tools/
+/temp/
+/sessions/
